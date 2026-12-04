@@ -1566,7 +1566,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     if (!prot.empty()) {
         const int64_t np = (int64_t)prot.size();
         int64_t wp = c.n_ff_exp;
-        int     psh_row = RAD_SHARD_NONE, psh_col = RAD_SHARD_NONE, pparts = 0;
+        const int pparts = !ep && g.world > 1 ? (int)gu : 0;
         /* This rank's range within one plain expert, in model numbering; `phi` 0 is the even split,
          * which the loader divides itself. */
         int64_t plo = 0, phi = 0;
@@ -1581,9 +1581,6 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
              * tiles, which four ranks take as 3, 3, 2, 2 (lower ranks take the extra). Each tile
              * has one owner and the all-reduce sums the partials. An evenly divisible width uses
              * the plain even split with no span. */
-            psh_row = RAD_SHARD_ROW;
-            psh_col = RAD_SHARD_COL;
-            pparts  = (int)gu;
             if (full % g.world == 0 && (full / g.world) % 64 == 0) {
                 wp = full / g.world;
             } else if (full % 64 || full / 64 < g.world) {
@@ -1606,14 +1603,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             w_pgu[(size_t)j] = decl_w_n(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
                                                 gid(prot[(size_t)j])),
                                         RAD_BF16, {gu * wp, g.n_embd}, RAD_ACCESS_PER_TOKEN,
-                                        psh_row, grp_layer(l), 0, parts, pparts);
+                                        sh_row, grp_layer(l), 0, parts, pparts);
             if (!w_pgu[(size_t)j]) return RAD_E_INVAL;
             if (phi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w_pgu[(size_t)j], plo, phi));
         }
         for (int64_t j = 0; j < np; ++j) {
             w_pdn[(size_t)j] = decl_w(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l,
                                               gid(prot[(size_t)j])),
-                                      RAD_BF16, {g.n_embd, wp}, RAD_ACCESS_PER_TOKEN, psh_col,
+                                      RAD_BF16, {g.n_embd, wp}, RAD_ACCESS_PER_TOKEN, sh_col,
                                       grp_layer(l));
             if (!w_pdn[(size_t)j]) return RAD_E_INVAL;
             if (phi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w_pdn[(size_t)j], plo, phi));
