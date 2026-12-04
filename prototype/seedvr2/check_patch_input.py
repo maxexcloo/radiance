@@ -22,20 +22,26 @@ def launch(library, name, tensors, parameters):
         raise RuntimeError(f"{name} returned {status}")
 
 
-def replay(trace, plugin, library, converted, noise, encoded):
-    _, height, width, _ = noise.shape
-    rows = height * width // 4
-    capacity = rows + 1
+def resolve_params(params, count, capacity):
+    resolved = []
+    for param in params:
+        key, value = param.split("=")
+        if key == "M":
+            low, high = map(int, value.split(".."))
+            assert low == 1 and high == capacity
+            resolved.append(Param.parse(f"M={count}"))
+        elif key == "value":
+            resolved.append(Param(b"value", 4, 0, 0, None, float(value)))
+        elif key in ("mode", "tpad"):
+            resolved.append(Param(key.encode(), 2, 0, 0, value.encode(), 0))
+        else:
+            resolved.append(Param.parse(param))
+    return resolved
 
-    def command(limit):
-        return [trace, plugin, "--denoise", str(limit), str(rows), str(8 * height), str(8 * width)]
 
-    rejected = subprocess.run(command(rows - 1), check=False, capture_output=True, text=True)
-    assert rejected.returncode != 0 and "patch capacity" in rejected.stderr
-    assert "issue\t" not in rejected.stdout and "upload\t" not in rejected.stdout
-    lines = subprocess.check_output(command(capacity), text=True).splitlines()
+def replay_ops(lines, library, converted, inputs, row_limits, pixels=None):
     maps, ops, names = {}, {}, {}
-    tensors = {("n", "0"): None}
+    tensors = {("n", "0"): None, ("p", "0"): pixels}
     issued = []
     for line in lines:
         kind, *fields = line.split("\t")
@@ -54,9 +60,9 @@ def replay(trace, plugin, library, converted, noise, encoded):
             else:
                 tensor = torch.zeros(shape, dtype=dt)
                 tensors["b", key] = names[name] = tensor
-                if name in ("dit.x_t", "dit.encoded_lq"):
-                    value = noise if name == "dit.x_t" else encoded
-                    tensor[:4 * rows].copy_(value.reshape(-1, 16))
+                if name in inputs:
+                    value = inputs[name]
+                    tensor[:value.shape[0]].copy_(value)
         elif kind == "upload":
             key, data = fields
             tensor = tensors["b", key]
@@ -67,7 +73,8 @@ def replay(trace, plugin, library, converted, noise, encoded):
         elif kind == "issue":
             key, count, *operands = fields
             name, params = ops[key]
-            assert int(count) == (4 * rows if name in ("cast", "fill") else rows)
+            active, capacity = row_limits[name]
+            assert int(count) == active
             args = []
             for operand in operands:
                 form, key, offset, length, cols = operand.split(",")
@@ -82,26 +89,32 @@ def replay(trace, plugin, library, converted, noise, encoded):
                 else:
                     assert offset == 0
                 args.append(tensor)
-            resolved = []
-            for param in params:
-                key, value = param.split("=")
-                if key == "M":
-                    low, high = map(int, value.split(".."))
-                    assert low == 1 and high == (4 * capacity if name in ("cast", "fill") else capacity)
-                    resolved.append(Param.parse(f"M={count}"))
-                elif key == "value":
-                    resolved.append(Param(b"value", 4, 0, 0, None, float(value)))
-                elif key == "mode":
-                    resolved.append(Param(b"mode", 2, 0, 0, value.encode(), 0))
-                else:
-                    resolved.append(Param.parse(param))
-            launch(library, name, args, resolved)
+            launch(library, name, args, resolve_params(params, count, capacity))
             issued.append(name)
         else:
             raise ValueError(f"unexpected trace record {kind}")
+    assert set(maps.values()) == set(converted)
+    return names, issued
+
+
+def replay(trace, plugin, library, converted, noise, encoded):
+    _, height, width, _ = noise.shape
+    rows = height * width // 4
+    capacity = rows + 1
+
+    def command(limit):
+        return [trace, plugin, "--denoise", str(limit), str(rows), str(8 * height), str(8 * width)]
+
+    rejected = subprocess.run(command(rows - 1), check=False, capture_output=True, text=True)
+    assert rejected.returncode != 0 and "patch capacity" in rejected.stderr
+    assert "issue\t" not in rejected.stdout and "upload\t" not in rejected.stdout
+    lines = subprocess.check_output(command(capacity), text=True).splitlines()
+    inputs = {"dit.x_t": noise.reshape(-1, 16), "dit.encoded_lq": encoded.reshape(-1, 16)}
+    limits = dict.fromkeys(("cast", "fill"), (4 * rows, 4 * capacity))
+    limits.update(dict.fromkeys(("s2d3d", "gemm_nt_bias"), (rows, capacity)))
+    names, issued = replay_ops(lines, library, converted, inputs, limits)
     assert issued == ["cast", "cast", "fill", "s2d3d", "gemm_nt_bias"]
     assert names["dit.latent_grid"].tolist() == [1, height, width]
-    assert set(maps.values()) == set(converted)
     assert names["dit.hidden"].shape == (capacity, 2560)
     assert names["dit.hidden"][rows:].count_nonzero() == 0
     return names["dit.input_latent"][:4 * rows], names["dit.hidden"][:rows]

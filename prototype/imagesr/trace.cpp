@@ -12,7 +12,7 @@ struct RadCtx {};
 
 static uint16_t source[1024 * 1024 * 3];
 static int32_t bounds[2];
-static bool denoise_only;
+static bool single_pass;
 
 extern "C" long long rad_meta_geti(const RadModelMeta* meta, const char* name, long long fallback) {
     const auto& b = *reinterpret_cast<const RadBuilder*>(meta);
@@ -49,7 +49,7 @@ extern "C" rad_weight rad_decl_weight(RadBuilder* b, const char* name, const Rad
 
 extern "C" int rad_decl_name_map(RadBuilder*, const RadNameMap* m) {
     if (m->n_src != 1) std::abort();
-    if (denoise_only && m->mode != RAD_MAP_COPY) std::abort();
+    if (single_pass && m->mode != RAD_MAP_COPY) std::abort();
     std::printf("map\t%s\t%s\t%d\t%lld\n", m->declared, m->src[0], m->src_index[0], (long long)m->src_rows[0]);
     return RAD_OK;
 }
@@ -85,7 +85,7 @@ extern "C" rad_op rad_decl_op(RadBuilder* b, const char* name, const RadParam* p
     std::printf("op\t%u\t%s", id, name);
     for (int i = 0; i < count; ++i) {
         if (p[i].kind == RAD_P_STR) std::printf("\t%s=%s", p[i].key, p[i].sval);
-        else if (denoise_only && p[i].kind == RAD_P_RANGE)
+        else if (single_pass && p[i].kind == RAD_P_RANGE)
             std::printf("\t%s=%lld..%lld", p[i].key, p[i].ival, p[i].ihi);
         else if (p[i].kind == RAD_P_F64) std::printf("\t%s=%.17g", p[i].key, p[i].dval);
         else std::printf("\t%s=%lld", p[i].key, p[i].ival);
@@ -119,8 +119,9 @@ extern "C" int rad_issue(RadCtx*, rad_op op, const RadOperand* operands, int cou
 }
 
 int main(int argc, char** argv) {
-    denoise_only = argc > 2 && !std::strcmp(argv[2], "--denoise");
-    if (denoise_only ? argc != 7 : (argc != 5 && argc != 6)) return 2;
+    const bool encode = argc > 2 && !std::strcmp(argv[2], "--encode");
+    single_pass = encode || (argc > 2 && !std::strcmp(argv[2], "--denoise"));
+    if (single_pass ? argc != 7 : (argc != 5 && argc != 6)) return 2;
     void* plugin = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!plugin) { std::fprintf(stderr, "%s\n", dlerror()); return 1; }
     auto declare = reinterpret_cast<decltype(&rad_arch_declare)>(dlsym(plugin, "rad_arch_declare"));
@@ -130,21 +131,27 @@ int main(int argc, char** argv) {
     RadBuilder builder;
     builder.layers = std::atoi(argv[2]);
     RadBuildCtx build{};
-    if (denoise_only) {
+    if (single_pass) {
         build.max_tok = std::atoi(argv[3]);
         build.world_size = 1;
     }
     RadModelMeta meta{};
-    if (declare(&builder, denoise_only ? &meta : reinterpret_cast<const RadModelMeta*>(&builder),
+    if (declare(&builder, single_pass ? &meta : reinterpret_cast<const RadModelMeta*>(&builder),
                 &build) != RAD_OK) return 1;
     RadGenBatch tile{};
     RadBatch batch{};
     RadCtx ctx{};
-    if (denoise_only) {
-        batch.gen = RAD_GEN_PASS_DENOISE;
+    if (single_pass) {
+        batch.gen = encode ? RAD_GEN_PASS_COND : RAD_GEN_PASS_DENOISE;
         batch.n_tok = std::atoi(argv[4]);
         tile.dec_height = std::atoi(argv[5]);
         tile.dec_width = std::atoi(argv[6]);
+        int32_t geometry[] = {0, tile.dec_height, tile.dec_width};
+        if (encode) {
+            tile.n_px = 1;
+            tile.px = source;
+            tile.px_h = geometry;
+        }
         batch.gen_b = &tile;
         step(&ctx, &batch);
         return 0;
