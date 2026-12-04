@@ -24,17 +24,11 @@ def read_range(start, end):
         return data
 
 
-def fetch_into(directory):
+def fetch_tensors(output, names):
     size, = struct.unpack("<Q", read_range(0, 7))
+    if not 0 < size < 2 << 20:
+        raise ValueError("unexpected SeedVR2 tensor header size")
     header = json.loads(read_range(8, size + 7))
-    names = [f"{p}.{suffix}" for p in ("emb_in.proj_in", "emb_in.proj_hid", "emb_in.proj_out",
-                                       "txt_in", "vid_in.proj") for suffix in ("weight", "bias")]
-    for branch in ("vid", "txt"):
-        names.extend([f"blocks.0.attn.proj_qkv.{branch}.weight", f"blocks.0.ada.{branch}.attn_shift",
-                      f"blocks.0.ada.{branch}.attn_scale"])
-    names.append("blocks.0.attn.rope.rope.freqs")
-    names.extend(f"blocks.0.attn.norm_{qk}.{branch}.weight"
-                 for qk in ("q", "k") for branch in ("vid", "txt"))
     local, ranges, offset = {}, [], 0
     for name in sorted(names, key=lambda key: header[key]["data_offsets"][0]):
         tensor = header[name]
@@ -47,11 +41,23 @@ def fetch_into(directory):
             ranges.append([start, stop])
     encoded = json.dumps(local, separators=(",", ":")).encode()
     encoded += b" " * (-len(encoded) % 8)
-    with (directory / "source.safetensors").open("xb") as out:
+    with output.open("xb") as out:
         out.write(struct.pack("<Q", len(encoded)) + encoded)
         for start, stop in ranges:
             for pos in range(start, stop, 8 << 20):
                 out.write(read_range(size + 8 + pos, size + 7 + min(stop, pos + (8 << 20))))
+
+
+def fetch_into(directory):
+    names = [f"{p}.{suffix}" for p in ("emb_in.proj_in", "emb_in.proj_hid", "emb_in.proj_out",
+                                       "txt_in", "vid_in.proj") for suffix in ("weight", "bias")]
+    for branch in ("vid", "txt"):
+        names.extend([f"blocks.0.attn.proj_qkv.{branch}.weight", f"blocks.0.ada.{branch}.attn_shift",
+                      f"blocks.0.ada.{branch}.attn_scale"])
+    names.append("blocks.0.attn.rope.rope.freqs")
+    names.extend(f"blocks.0.attn.norm_{qk}.{branch}.weight"
+                 for qk in ("q", "k") for branch in ("vid", "txt"))
+    fetch_tensors(directory / "source.safetensors", names)
     with urlopen(POSITIVE, timeout=60) as response:
         data = response.read(595101)
     if len(data) != 595100:
@@ -62,11 +68,19 @@ def fetch_into(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    directory = parser.parse_args().directory
+    parser.add_argument("--residual", action="store_true", help="fetch only output projections and attention gates")
+    args = parser.parse_args()
+    directory = args.directory
     if directory.exists():
         raise FileExistsError(directory)
     with TemporaryDirectory(dir=directory.parent) as scratch:
         staged = Path(scratch) / "fixture"
         staged.mkdir()
-        fetch_into(staged)
+        if args.residual:
+            names = [f"blocks.0.attn.proj_out.{branch}.{suffix}" for branch in ("vid", "txt")
+                     for suffix in ("weight", "bias")]
+            names.extend(f"blocks.0.ada.{branch}.attn_gate" for branch in ("vid", "txt"))
+            fetch_tensors(staged / "source.safetensors", names)
+        else:
+            fetch_into(staged)
         staged.rename(directory)

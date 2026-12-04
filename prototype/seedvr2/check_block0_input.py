@@ -14,6 +14,17 @@ from prototype.seedvr2.check_patch_input import replay, replay_ops
 from prototype.seedvr2.prepare_patch_input import convert as convert_patch
 
 
+def reference_timestep(source):
+    def linear(x, name):
+        return F.linear(x, source[name + ".weight"].bfloat16(), source[name + ".bias"].bfloat16())
+
+    phases = (torch.arange(128).float() * (-math.log(10000) / 128)).exp() * 1000
+    time = torch.stack((phases.sin(), phases.cos())).reshape(1, 256).bfloat16()
+    for layer in ("emb_in.proj_in", "emb_in.proj_hid"):
+        time = F.silu(linear(time, layer))
+    return linear(time, "emb_in.proj_out").flatten()
+
+
 def check(directory, shard, libref, trace, plugin, patch_plugin, rotary_fixture, full_qkv=None, residual_fixture=None):
     source = load_file(directory / "source.safetensors")
     text = torch.load(directory / "pos_emb.pt", map_location="cpu", weights_only=True)
@@ -48,11 +59,7 @@ def check(directory, shard, libref, trace, plugin, patch_plugin, rotary_fixture,
 
     # The reference computes the phases in FP32, then the MLP in BF16. Interleaving is
     # [attn shift, scale, gate, MLP shift, scale, gate] for each channel.
-    phases = (torch.arange(128).float() * (-math.log(10000) / 128)).exp() * 1000
-    time = torch.stack((phases.sin(), phases.cos())).reshape(1, 256).bfloat16()
-    for layer in ("emb_in.proj_in", "emb_in.proj_hid"):
-        time = F.silu(linear(time, layer))
-    time = linear(time, "emb_in.proj_out").flatten()
+    time = reference_timestep(source)
     text_hidden = linear(text, "txt_in")
     assert torch.equal(names["dit.txt_hidden"], text_hidden)
     for branch, x in (("vid", visual), ("txt", text_hidden)):
