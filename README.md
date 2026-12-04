@@ -1,4 +1,10 @@
-# radiance
+# Radiance Downstream
+
+This repository carries a downstream patch series based on Radiance v2.4.1
+(`fe12b49a610b`). The original project and its releases are hosted on
+[Codeberg](https://codeberg.org/StillDeadcode/radiance). The instructions below
+describe the upstream release unless the downstream patch series specifies a
+change.
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 
