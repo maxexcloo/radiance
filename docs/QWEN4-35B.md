@@ -29,8 +29,11 @@ This example uses 8,192 trunk tokens and 8,160 adjacent teacher-forced pairs for
 export CALIB="$(realpath "$RESULTS/bf16-grams")"
 build/bin/rad-convert "$CHECKPOINT" --cpu --max-spec 3 \
     --kernels libr4d:libavx:libref --kv-cache-dtype i8 \
+    --recipe data/recipes/qwen4-35b-a3b-iqr-v4-protected.recipe \
     --recipe data/recipes/qwen4-35b-a3b-iqr-v4.recipe \
     -o qwen4-35b-a3b-iqr-v4.rad
 ```
+
+The [BF16 protection overlay](../data/recipes/qwen4-35b-a3b-iqr-v4-protected.recipe) used for the local export keeps ten routed experts from five layers in BF16. These five pairs accounted for 32.81–47.38% of the measured pre-down energy in their respective layers. Sixty-six expert down projections reached the 2,048-row threshold for individual Grams across the 40 trunk layers and one MTP layer. The remaining ones used pooled Grams.
 
 The model has eight query heads per KV head and uses four-token QSA pages. The RDNA4 kernel catalogue provides this combination for BF16 and int8 KV caches. With `--max-ctx 4096 --max-tok 128 --max-spec 3 --plan-only`, both cache types resolve offline. The base recipe plans 22,149 logical weights, including 21,353 assigned a quantization rule, and estimates 39.14 GiB before expert protection. For GPU packing, replace `--cpu` with `--gpus 0` for one visible GPU or `--gpus 0,1` for two. This enables the trellis quantizer on those GPUs. Host-only quantizers still run on CPU. The 1,024 × 2,048 gate/up matrix of expert 0 in layer 0 was also checked with the Gram from 8,192 real calibration tokens. The CPU and R9700 produced identical bytes in all five planes. With OpenBLAS enabled at build time, one conversion including Hessian factorization took 7.24 seconds on CPU and 1.58 seconds on the R9700. The eight GQA8 kernel entries passed the device numerical checks for prefill, decode and both fused gate variants. See [MoE calibration](MOE-W4.md#calibration) for the Gram file format and per-expert down-projection fallback.
