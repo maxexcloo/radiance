@@ -5,19 +5,25 @@ import torch
 import torch.nn.functional as F
 
 
-def check_outputs(qkv, cu, names, visual_order, visual_lengths):
+def attend_window(qkv, high_precision):
+    q, k, v = qkv.permute(1, 2, 0, 3).unbind(0)
+    if high_precision:
+        scores = q.double() @ k.double().transpose(-1, -2) / q.shape[-1]**0.5
+        return (scores.softmax(-1) @ v.double()).transpose(0, 1).bfloat16()
+    return F.scaled_dot_product_attention(q[None], k[None], v[None], dropout_p=0.0,
+                                          is_causal=False)[0].transpose(0, 1)
+
+
+def check_outputs(qkv, cu, names, visual_order, visual_lengths, prefix="dit.block0", roundoff=2e-6):
     joint, _, heads, lanes = qkv.shape
     rows, windows = len(visual_order), len(visual_lengths)
-    actual = names["dit.block0.attended"][:joint].view(joint, heads, lanes)
+    actual = names[prefix + ".attended"][:joint].view(joint, heads, lanes)
     assert cu.dtype == torch.int32 and cu.ndim == 1
     high, cpu = [], []
     for begin, end in pairwise(cu.tolist()):
-        q, k, v = qkv[begin:end].permute(1, 2, 0, 3).unbind(0)
-        scores = q.double() @ k.double().transpose(-1, -2) / lanes**0.5
-        high.append((scores.softmax(-1) @ v.double()).transpose(0, 1))
-        cpu.append(F.scaled_dot_product_attention(q[None], k[None], v[None], dropout_p=0.0,
-                                                  is_causal=False)[0].transpose(0, 1))
-    exact = torch.cat(high).bfloat16()
+        high.append(attend_window(qkv[begin:end], True))
+        cpu.append(attend_window(qkv[begin:end], False))
+    exact = torch.cat(high)
     bf16 = torch.cat(cpu)
     error = (actual.float() - exact.float()).abs()
     adjacent = (actual == exact) | (torch.nextafter(exact, actual) == actual)
@@ -30,7 +36,7 @@ def check_outputs(qkv, cu, names, visual_order, visual_lengths):
           f"relative L2 {float(cpu_rel):.6g}.")
     # FP32 dot products and value sums can cross a BF16 midpoint. Cancellation near zero
     # makes a small absolute difference span multiple BF16 values.
-    assert torch.all(adjacent | (error <= 2e-6))
+    assert torch.all(adjacent | (error <= roundoff))
     assert (actual != exact).sum() <= actual.numel() // 1000
     torch.testing.assert_close(actual.float(), bf16.float(), rtol=0.012, atol=0.01)
     assert cpu_rel < 0.004
@@ -43,10 +49,10 @@ def check_outputs(qkv, cu, names, visual_order, visual_lengths):
     vid, txt = actual[tgt_ids.argsort()].split((rows, windows * text))
     expected_vid = vid[visual_order.argsort()]
     expected_txt = txt.reshape(text, windows, heads, lanes).mean(1)
-    restored = names["dit.block0.restored"][:rows].view_as(expected_vid)
-    pooled = names["dit.block0.pooled_text"].view_as(expected_txt)
+    restored = names[prefix + ".restored"][:rows].view_as(expected_vid)
+    pooled = names[prefix + ".pooled_text"].view_as(expected_txt)
     assert torch.equal(restored.view(torch.int16), expected_vid.view(torch.int16))
     assert torch.equal(pooled.view(torch.int16), expected_txt.view(torch.int16))
-    assert not names["dit.block0.attended"][joint:].count_nonzero()
-    assert not names["dit.block0.restored"][joint:].count_nonzero()
+    assert not names[prefix + ".attended"][joint:].count_nonzero()
+    assert not names[prefix + ".restored"][joint:].count_nonzero()
     return {"vid.attended": restored, "txt.attended": pooled}

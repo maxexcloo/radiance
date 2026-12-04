@@ -1,5 +1,6 @@
 """Fetch the pinned SeedVR2 block-0 test tensors into a new directory."""
 import argparse
+import hashlib
 import json
 import struct
 from pathlib import Path
@@ -8,6 +9,7 @@ from urllib.request import Request, urlopen
 
 MODEL = ("https://huggingface.co/numz/SeedVR2_comfyUI/resolve/"
          "09ced71023636e9bc8cdf9cdecfb2625d1e691e8/seedvr2_ema_3b_fp8_e4m3fn.safetensors")
+BLOCK1_SHA256 = "543d58662e732467bf8066b95fedb69d17e19f876742f9876eb15143b5f3833f"
 POSITIVE = ("https://raw.githubusercontent.com/numz/ComfyUI-SeedVR2_VideoUpscaler/"
             "f7362118d67db1045f4374428a0f5c814c7d0b7a/pos_emb.pt")
 
@@ -24,11 +26,15 @@ def read_range(start, end):
         return data
 
 
-def fetch_tensors(output, names):
+def fetch_tensors(output, names, *, block=None):
     size, = struct.unpack("<Q", read_range(0, 7))
     if not 0 < size < 2 << 20:
         raise ValueError("unexpected SeedVR2 tensor header size")
     header = json.loads(read_range(8, size + 7))
+    if block is not None:
+        names = [name for name in header if name.startswith(f"blocks.{block}.")]
+        if len(names) != 29:
+            raise ValueError("expected the 29 separate-modality tensors")
     local, ranges, offset = {}, [], 0
     for name in sorted(names, key=lambda key: header[key]["data_offsets"][0]):
         tensor = header[name]
@@ -71,6 +77,7 @@ if __name__ == "__main__":
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument("--residual", action="store_true", help="fetch only output projections and attention gates")
     stage.add_argument("--feedforward", action="store_true", help="fetch the SwiGLU projections and Ada inputs per stream")
+    stage.add_argument("--block", type=int, choices=range(10), help="fetch one separate-modality transformer block")
     args = parser.parse_args()
     directory = args.directory
     if directory.exists():
@@ -78,7 +85,14 @@ if __name__ == "__main__":
     with TemporaryDirectory(dir=directory.parent) as scratch:
         staged = Path(scratch) / "fixture"
         staged.mkdir()
-        if args.residual:
+        if args.block is not None:
+            shard = staged / "source.safetensors"
+            fetch_tensors(shard, None, block=args.block)
+            if args.block == 1:
+                with shard.open("rb") as file:
+                    if hashlib.file_digest(file, "sha256").hexdigest() != BLOCK1_SHA256:
+                        raise ValueError("block-one shard digest mismatch")
+        elif args.residual:
             names = [f"blocks.0.attn.proj_out.{branch}.{suffix}" for branch in ("vid", "txt")
                      for suffix in ("weight", "bias")]
             names.extend(f"blocks.0.ada.{branch}.attn_gate" for branch in ("vid", "txt"))

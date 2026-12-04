@@ -9,21 +9,27 @@ from safetensors.torch import save
 from prototype.seedvr2.prepare_block0_input import timestep, weight
 
 
+def mlp_weights(checkpoint, time, index):
+    time = time[:, 1]
+    tensors = {}
+    for branch in ("vid", "txt"):
+        prefix = f"dit.block{index}.{branch}.mlp"
+        for coord, mode in enumerate(("shift", "scale", "gate")):
+            learned = weight(checkpoint, f"blocks.{index}.ada.{branch}.mlp_{mode}", (2560,))
+            effective = time[:, coord] + learned
+            tensors[f"{prefix}.{mode}"] = effective[None] if mode == "shift" else effective
+        matrices = [weight(checkpoint, f"blocks.{index}.mlp.{branch}.{proj}.weight", (6912, 2560))
+                    for proj in ("proj_in_gate", "proj_in")]
+        tensors[prefix + ".gate_up.weight"] = torch.cat(matrices)
+        tensors[prefix + ".out.weight"] = weight(checkpoint, f"blocks.{index}.mlp.{branch}.proj_out.weight", (2560, 6912))
+    return tensors
+
+
 def convert(source, time_source, output):
     with safe_open(time_source, framework="pt", device="cpu") as checkpoint:
-        time = timestep(checkpoint)[:, 1]
-    tensors = {}
+        time = timestep(checkpoint)
     with safe_open(source, framework="pt", device="cpu") as checkpoint:
-        for branch in ("vid", "txt"):
-            prefix = f"dit.block0.{branch}.mlp"
-            for index, mode in enumerate(("shift", "scale", "gate")):
-                learned = weight(checkpoint, f"blocks.0.ada.{branch}.mlp_{mode}", (2560,))
-                effective = time[:, index] + learned
-                tensors[f"{prefix}.{mode}"] = effective[None] if mode == "shift" else effective
-            matrices = [weight(checkpoint, f"blocks.0.mlp.{branch}.{proj}.weight", (6912, 2560))
-                        for proj in ("proj_in_gate", "proj_in")]
-            tensors[prefix + ".gate_up.weight"] = torch.cat(matrices)
-            tensors[prefix + ".out.weight"] = weight(checkpoint, f"blocks.0.mlp.{branch}.proj_out.weight", (2560, 6912))
+        tensors = mlp_weights(checkpoint, time, 0)
     with output.open("xb") as file:
         file.write(save(tensors))
 

@@ -53,4 +53,31 @@ struct ModulatedProjection {
     }
 };
 
+struct WindowQKV {
+    ModulatedProjection vid, txt;
+    WindowAttentionRows window;
+
+    int declare(RadBuilder* b, const char* prefix, int64_t capacity, int64_t text_rows,
+                rad_buf visual, rad_buf text) {
+        using namespace rad::arch;
+        constexpr int width = 3 * WindowAttentionRows::hidden;
+        Names names(prefix);
+        RAD_ARCH_TRY(vid.declare(b, names.f("vid"), capacity, visual, "qkv", width));
+        RAD_ARCH_TRY(txt.declare(b, names.f("txt"), text_rows, text, "qkv", width));
+        window.indices = decl_b(b, names.f("indices"), RAD_I32, {capacity}, RAD_BUF_PERSIST);
+        window.visual_qkv = vid.output;
+        window.packed_qkv = decl_b(b, names.f("window_qkv"), RAD_BF16, {capacity, width});
+        if (!window.indices || !window.packed_qkv) return RAD_E_INVAL;
+        return window.declare_partition(b, capacity);
+    }
+
+    int run(RadCtx* c, const StillWindows& layout, rad_buf visual, rad_buf text, int64_t text_rows) const {
+        int status = vid.step(c, visual, layout.rows.size());
+        if (status < 0) return status;
+        status = txt.step(c, text, text_rows);
+        if (status < 0) return status;
+        return window.partition(c, layout);
+    }
+};
+
 } // namespace seedvr2

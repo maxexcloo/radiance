@@ -32,6 +32,18 @@ def timestep(checkpoint):
     return linear(checkpoint, time, "emb_in.proj_out", 15360).reshape(2560, 2, 3)
 
 
+def qkv_weights(checkpoint, time, index):
+    shard = {}
+    for branch in ("vid", "txt"):
+        prefix = f"dit.block{index}.{branch}"
+        for i, mode in enumerate(("shift", "scale")):
+            learned = weight(checkpoint, f"blocks.{index}.ada.{branch}.attn_{mode}", (2560,))
+            affine = time[:, 0, i] + learned
+            shard[f"{prefix}.{mode}"] = affine[None] if mode == "shift" else affine
+        shard[f"{prefix}.qkv.weight"] = weight(checkpoint, f"blocks.{index}.attn.proj_qkv.{branch}.weight", (7680, 2560))
+    return shard
+
+
 def convert(source, positive, output):
     data = positive.read_bytes()
     expected = "fa07a14844314772266b66c3b95deb0027696d8fe7065721263db5176f45d799"
@@ -41,13 +53,7 @@ def convert(source, positive, output):
     with safe_open(source, framework="pt", device="cpu") as checkpoint:
         time = timestep(checkpoint)
         shard = {"dit.positive_hidden": linear(checkpoint, text, "txt_in", 2560)}
-        for branch in ("vid", "txt"):
-            prefix = f"dit.block0.{branch}"
-            for i, mode in enumerate(("shift", "scale")):
-                learned = weight(checkpoint, f"blocks.0.ada.{branch}.attn_{mode}", (2560,))
-                affine = time[:, 0, i] + learned
-                shard[f"{prefix}.{mode}"] = affine[None] if mode == "shift" else affine
-            shard[f"{prefix}.qkv.weight"] = weight(checkpoint, f"blocks.0.attn.proj_qkv.{branch}.weight", (7680, 2560))
+        shard.update(qkv_weights(checkpoint, time, 0))
     encoded = save(shard)
     with output.open("xb") as file:
         file.write(encoded)

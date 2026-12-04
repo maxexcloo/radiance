@@ -10,8 +10,7 @@ struct Block {
     rad_buf visual, text, ids;
     rad_weight positive;
     rad_op iota, lookup;
-    seedvr2::ModulatedProjection vid, txt;
-    seedvr2::WindowAttentionRows window;
+    seedvr2::WindowQKV qkv;
     seedvr2::StillWindows layout;
 };
 static Block models[RAD_MAX_SLOTS];
@@ -33,20 +32,14 @@ static int declare(RadBuilder* b, const RadModelMeta*, const RadBuildCtx* ctx) {
                   RAD_INT("n_vocab", text_rows), RAD_INT("n_embd", hidden), RAD_STR("dtype", "bf16")),
                   RAD_WEIGHTS(m.positive)), {m.ids}, {m.text});
     if (!m.iota || !m.lookup) return RAD_E_NOKERNEL;
-    RAD_ARCH_TRY(m.vid.declare(b, "dit.block0.vid", rows, m.visual, "qkv", 3 * hidden));
-    RAD_ARCH_TRY(m.txt.declare(b, "dit.block0.txt", text_rows, m.text, "qkv", 3 * hidden));
-    m.window.indices = decl_b(b, "dit.block0.indices", RAD_I32, {rows}, RAD_BUF_PERSIST);
-    m.window.visual_qkv = m.vid.output;
-    m.window.packed_qkv = decl_b(b, "dit.block0.window_qkv", RAD_BF16, {rows, 3 * hidden});
-    if (!m.window.indices || !m.window.packed_qkv) return RAD_E_INVAL;
-    return m.window.declare_partition(b, rows);
+    return m.qkv.declare(b, "dit.block0", rows, text_rows, m.visual, m.text);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = models[rad_slot(c)];
     const auto* tile = batch->gen_b;
     const int64_t rows = batch->n_tok;
-    if (batch->gen != RAD_GEN_PASS_DENOISE || !tile || rows < 1 || rows > m.window.capacity ||
+    if (batch->gen != RAD_GEN_PASS_DENOISE || !tile || rows < 1 || rows > m.qkv.window.capacity ||
         tile->dec_height < 1 || tile->dec_width < 1 || tile->dec_height % patch_pixels ||
         tile->dec_width % patch_pixels ||
         int64_t(tile->dec_height / patch_pixels) * (tile->dec_width / patch_pixels) != rows) {
@@ -60,9 +53,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
     if (RAD_ISSUE_N(c, m.iota, text_rows, brows(m.ids, text_rows)) < 0 ||
         RAD_ISSUE_N(c, m.lookup, text_rows, brows(m.ids, text_rows), RAD_W(m.positive),
-                    brows(m.text, text_rows)) < 0 ||
-        m.vid.step(c, m.visual, rows) < 0 || m.txt.step(c, m.text, text_rows) < 0) return;
-    if (m.window.partition(c, m.layout) < 0) rad_step_fail(c, "SeedVR2 visual QKV partition failed");
+                    brows(m.text, text_rows)) < 0) return;
+    if (m.qkv.run(c, m.layout, m.visual, m.text, text_rows) < 0) rad_step_fail(c, "SeedVR2 visual QKV partition failed");
 }
 } // namespace seedvr2_block0_input
 

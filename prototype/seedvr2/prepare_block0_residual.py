@@ -8,17 +8,23 @@ from safetensors.torch import save
 from prototype.seedvr2.prepare_block0_input import timestep, weight
 
 
+def residual_weights(checkpoint, time, index):
+    time_gate = time[:, 0, 2]
+    tensors = {}
+    for branch in ("vid", "txt"):
+        prefix = f"dit.block{index}.{branch}"
+        for suffix, shape in (("weight", (2560, 2560)), ("bias", (2560,))):
+            tensors[f"{prefix}.out.{suffix}"] = weight(checkpoint, f"blocks.{index}.attn.proj_out.{branch}.{suffix}", shape)
+        gate = weight(checkpoint, f"blocks.{index}.ada.{branch}.attn_gate", (2560,))
+        tensors[f"{prefix}.attn_gate"] = time_gate + gate
+    return tensors
+
+
 def convert(source, time_source, output):
     with safe_open(time_source, framework="pt", device="cpu") as checkpoint:
-        time_gate = timestep(checkpoint)[:, 0, 2]
-    tensors = {}
+        time = timestep(checkpoint)
     with safe_open(source, framework="pt", device="cpu") as checkpoint:
-        for branch in ("vid", "txt"):
-            prefix = f"dit.block0.{branch}"
-            for suffix, shape in (("weight", (2560, 2560)), ("bias", (2560,))):
-                tensors[f"{prefix}.out.{suffix}"] = weight(checkpoint, f"blocks.0.attn.proj_out.{branch}.{suffix}", shape)
-            gate = weight(checkpoint, f"blocks.0.ada.{branch}.attn_gate", (2560,))
-            tensors[f"{prefix}.attn_gate"] = time_gate + gate
+        tensors = residual_weights(checkpoint, time, 0)
     with output.open("xb") as file:
         file.write(save(tensors))
 
