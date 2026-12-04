@@ -448,6 +448,19 @@ int     r4d_rad_attn_decode_h128_gqa16_i8 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa16_bf16 (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa16_scratch(const RadArgs*);
+/* Qwen4-35B-A3B has the GQA8 head layout and four-token QSA pages. */
+int     r4d_rad_attn_prefill_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_gq_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h256_gqa8_bs4_bf16(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa8_bs4_scratch(const RadArgs*);
+int64_t r4d_rad_attn_decode_h256_gqa8_bs4_scratch(const RadArgs*);
+int     r4d_rad_attn_prefill_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_gq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int     r4d_rad_attn_decode_ghq_h256_gqa8_bs4_i8(const RadArgs*, RadStream);
+int64_t r4d_rad_attn_prefill_h256_gqa8_bs4_i8_scratch(const RadArgs*);
+int64_t r4d_rad_attn_decode_h256_gqa8_bs4_i8_scratch(const RadArgs*);
 /* Twelve queries per KV head, head_dim 256 only: Qwen3.8-Flash-Next's QSA layers. Same body,
  * another instantiation (r4d_attn_paged_h256_gqa12.hip). */
 int     r4d_rad_attn_prefill_h256_gqa12_bf16(const RadArgs*, RadStream);
