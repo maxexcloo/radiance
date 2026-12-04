@@ -437,7 +437,7 @@ json Server::capabilities() const {
             restoration["video"] = {{"max_frames", deps_.restoration->clip_frames()},
                                     {"max_output_side", deps_.restoration->geometry().tile_side},
                                     {"size_multiple", deps_.restoration->geometry().latent_scale},
-                                    {"constant_frame_rate", true}, {"audio", false}};
+                                    {"constant_frame_rate", true}, {"audio", true}, {"audio_codec", "aac-lc"}};
         }
     }
     if (deps_.videos) video_caps(caps, deps_.videos);

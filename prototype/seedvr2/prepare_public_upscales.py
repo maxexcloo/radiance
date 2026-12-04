@@ -20,6 +20,13 @@ def prepare(requests, output):
 
     ffmpeg("audio.mov", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-map", "0:v", "-map", "1:a",
            "-c:v", "copy", "-c:a", "pcm_s16le", "-shortest")
+    tone = "sine=frequency=997:sample_rate=48000:duration=0.583333"
+    ffmpeg("aac.mov", "-f", "lavfi", "-i", tone, "-map", "1:a", "-map", "0:v",
+           "-c:v", "copy", "-c:a", "aac", "-metadata:s:a", "language=eng")
+    ffmpeg("aac-last.mov", "-f", "lavfi", "-i", "sine=frequency=739:sample_rate=44100:duration=0.5",
+           "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-ac", "2", "-metadata:s:a", "language=eng")
+    ffmpeg("ambiguous.mov", "-i", output / "aac.mov", "-map", "0:v", "-map", "1:a", "-map", "1:a", "-c", "copy")
+    ffmpeg("offset.mov", "-itsoffset", "0.125", "-i", output / "aac.mov", "-map", "0:v", "-map", "1:a", "-c", "copy")
     ffmpeg("vfr.mov", "-vf", "settb=1/12288,setpts='if(eq(N,2),PTS+512,PTS)'", "-enc_time_base", "1/12288",
            "-fps_mode", "passthrough", "-c:v", "png", "-threads", "1")
     ffmpeg("long.mov", "-vf", "tpad=stop_mode=clone:stop=1", "-c:v", "png", "-threads", "1")

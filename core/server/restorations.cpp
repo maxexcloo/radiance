@@ -76,6 +76,7 @@ struct Server::RestorationJob {
     std::shared_ptr<gen::RestorationTicket> ticket;
     std::thread worker;
     std::shared_ptr<gen::VideoTicket> clip;
+    std::shared_ptr<mm::AacTrack> audio;
     std::string content;
     int frames = 0, fps_num = 0, fps_den = 0;
     std::atomic<bool> clip_started{false};
@@ -162,7 +163,7 @@ HttpResponse Server::handle_restoration_create(const HttpRequest& request) {
     if (video && !mm::h264_roundtrip_available())
         return error_response(err_not_implemented("this build cannot encode a restored H.264 video"), request.peer);
     if (!source || (!video && !supported_image(source->data)))
-        return error_response(err_bad("source", "expected PNG, JPEG, WebP or a silent constant-rate MP4/MOV clip"), request.peer);
+        return error_response(err_bad("source", "expected PNG, JPEG, WebP or a constant-rate MP4/MOV clip with optional AAC-LC audio"), request.peer);
     const auto requested_scale = field(request, "scale");
     const auto target = field(request, "size");
     int scale = 1, width = 0, height = 0;
@@ -205,12 +206,13 @@ HttpResponse Server::handle_restoration_create(const HttpRequest& request) {
     mm::Frame frame;
     std::string why;
     gen::ClipRestorationRequest clip;
+    std::shared_ptr<mm::AacTrack> audio;
     int fps_num = 0, fps_den = 0;
     const auto* data = reinterpret_cast<const uint8_t*>(source->data.data());
     if (video) {
         const auto& geometry = deps_.restoration->geometry();
         const int status = mm::decode_restoration_clip(data, source->data.size(), deps_.restoration->clip_frames(),
-            geometry.tile_side / scale, gen::restoration_max_pixels, &clip.frames, &fps_num, &fps_den, &why);
+            geometry.tile_side / scale, gen::restoration_max_pixels, &clip.frames, &fps_num, &fps_den, &why, &audio);
         if (status < 0) return error_response(err_bad("source", why), request.peer);
         frame.w = clip.frames.front().w;
         frame.h = clip.frames.front().h;
@@ -253,6 +255,7 @@ HttpResponse Server::handle_restoration_create(const HttpRequest& request) {
     job->height = height ? height : frame.h * scale;
     job->created = now;
     if (video) {
+        job->audio = std::move(audio);
         job->clip = clip.ticket = std::make_shared<gen::VideoTicket>();
         job->frames = clip.frames.size();
         job->fps_num = fps_num;
@@ -326,6 +329,7 @@ void Server::restore_work(const std::shared_ptr<RestorationJob>& job, gen::Resto
 }
 
 void Server::restore_work(const std::shared_ptr<RestorationJob>& job, gen::ClipRestorationRequest clip) {
+    auto audio = std::move(job->audio);
     std::string why, content;
     int status;
     try {
@@ -343,7 +347,7 @@ void Server::restore_work(const std::shared_ptr<RestorationJob>& job, gen::ClipR
                     status = RAD_E_STATE;
                     why = "the restoration engine returned an incomplete clip";
                 } else {
-                    mm::Mp4Writer writer;
+                    mm::Mp4Writer writer(std::move(audio));
                     status = writer.open(job->width, job->height, job->fps_num, job->fps_den, 0, 0, &why);
                     if (status == RAD_OK) status = writer.add_frames(frames.rgb.data(), frames.n, &why);
                     if (status == RAD_OK) status = writer.finish(&content, &why);

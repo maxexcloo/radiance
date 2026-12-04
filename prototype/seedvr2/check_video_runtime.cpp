@@ -198,7 +198,8 @@ static int public_api(Program& program, Ctx* ctx, RadStream stream, EncodeGeomFn
     http::Server server(deps, options);
     const auto& router = server.router();
     const auto caps = Json::parse(server.capabilities_json())["restoration"]["video"];
-    if (caps["max_frames"] != 7 || caps["size_multiple"] != 16 || caps["audio"] != false) return 1;
+    if (caps["max_frames"] != 7 || caps["size_multiple"] != 16 ||
+        caps["audio"] != true || caps["audio_codec"] != "aac-lc") return 1;
     auto submit = [&](const char* file, const char* key, int scale = 2) {
         const auto bytes = read(dir / file);
         http::HttpRequest req;
@@ -219,7 +220,8 @@ static int public_api(Program& program, Ctx* ctx, RadStream stream, EncodeGeomFn
     };
     const auto expected = read(dir / "expected.rgb");
     const auto still_rgb = read(dir / "still.rgb");
-    for (auto [source, reason] : {std::pair{"audio.mov", "audio"}, {"vfr.mov", "timing"}, {"long.mov", "limit"}}) {
+    for (auto [source, reason] : {std::pair{"audio.mov", "audio"}, {"vfr.mov", "timing"}, {"long.mov", "limit"},
+                                  {"ambiguous.mov", "AAC"}, {"offset.mov", "zero-based"}}) {
         auto r = submit(source, source);
         if (r.status != 400 || r.body.find(reason) == std::string::npos) {
             std::fprintf(stderr, "%s: %s\n", source, r.body.c_str());
@@ -229,11 +231,11 @@ static int public_api(Program& program, Ctx* ctx, RadStream stream, EncodeGeomFn
     if (submit("source.mov", "unaligned", 1).status != 400 || submit("source.mov", "too-wide", 4).status != 400)
         return 1;
     for (auto [file, key] : {std::pair{"fractional.mov", "cancel"}, {"fractional.mov", "fractional"},
-                             {"source.mov", "video"}, {"source.png", "image"}}) {
+                             {"source.mov", "video"}, {"aac.mov", "aac"}, {"aac-last.mov", "aac-last"}, {"source.png", "image"}}) {
         const bool cancel = std::string_view(key) == "cancel";
         const bool fractional = std::string_view(key) == "fractional";
         const bool image = std::string_view(file) == "source.png";
-        if (fractional && ctx) continue;
+        if (ctx && (fractional || std::string_view(key) == "aac-last")) continue;
         const auto accepted = submit(file, key);
         if (accepted.status != 202) { std::fprintf(stderr, "%s\n", accepted.body.c_str()); return 1; }
         const auto job = Json::parse(accepted.body);
@@ -278,6 +280,9 @@ static int public_api(Program& program, Ctx* ctx, RadStream stream, EncodeGeomFn
             mm::Frame restored;
             if (mm::decode_image(bytes, content.body.size(), gen::restoration_max_pixels, &restored, &why) < 0 ||
                 restored.w != 32 || restored.h != 32 || restored.rgb != still_rgb) return 1;
+        } else if (std::string_view(key).starts_with("aac")) {
+            if (job["frames"] != 7 || job["fps_num"] != 12 || job["fps_den"] != 1 ||
+                !save(dir / (std::string(key) + ".mp4"), bytes, content.body.size())) return 1;
         } else if (fractional) {
             int num = 0, den = 0;
             std::vector<mm::Frame> frames;
