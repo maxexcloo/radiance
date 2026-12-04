@@ -12,10 +12,17 @@ build/bin/rad-convert "$CHECKPOINT" --cpu --max-spec 3 \
 
 The [IQR-V4 recipe](../data/recipes/qwen4-35b-a3b-iqr-v4.recipe) uses four-bit trellis codes for routed gate/up projections and the W4NL codebook for their down projections. The MTP layer is block 40. The HC up projection uses 64-column groups, and the PLE table uses the scalar from Qwen’s [35B FP8 release](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/7e689cc8aa1658cac9c3186dacd502852f312385).
 
-Set `CALIB` to the absolute directory of this checkpoint’s BF16-domain RADGRAM2 files. Include the trunk attention or GDN inputs, routed gate/up and down inputs, and the draft attention, attention output and expert inputs. The MTP query, key and value consume the same input. Its shared gate/up and unscattered routed gate/up also consume the same input. Use earlier cast rules for any expert pairs selected for BF16 protection from the new checkpoint’s measurements. Missing Grams can cause libquant to fall back to round-to-nearest, so check the conversion log.
+Collect BF16-domain Grams from the same checkpoint. The [CPU collector](../scripts/qwen4_35b_calibrate.py) uses the eager Transformers model, observes both expert projections and replays the checkpoint’s MTP block with the next token supplied by the corpus. It checks the number of captured routed rows in each layer. It accepts a chat Parquet file with a `messages` column, such as [HuggingFaceH4/no_robots](https://huggingface.co/datasets/HuggingFaceH4/no_robots/tree/e6f9a4ac5c37faeb744ba9ecf0473184d7f8105b). Run it with PyTorch, transformers 5.26.0, safetensors and pyarrow. Choose a fresh result directory.
 
 ```sh
-export CALIB=/path/to/qwen4-35b-bf16-grams
+python scripts/qwen4_35b_calibrate.py "$CHECKPOINT" "$CHAT_PARQUET" "$RESULTS" \
+    --sequences 32 --length 256 --batch-size 2 --threads 16
+```
+
+This example uses 8,192 trunk tokens and 8,160 adjacent teacher-forced pairs for MTP. A down projection gets its own Gram when it saw at least 2,048 routed rows. Other experts use their layer’s pooled Gram. Increase the corpus to give more experts their own Gram. The collector also writes the measured pre-down activation energy per expert and one held-out BF16 logit vector. To protect selected expert pairs, put their BF16 cast rules in a separate recipe and pass it ahead of the base recipe. Check the conversion log for missing-Gram or round-to-nearest fallbacks.
+
+```sh
+export CALIB="$(realpath "$RESULTS/bf16-grams")"
 build/bin/rad-convert "$CHECKPOINT" --cpu --max-spec 3 \
     --kernels libr4d:libavx:libref --kv-cache-dtype i8 \
     --recipe data/recipes/qwen4-35b-a3b-iqr-v4.recipe \
