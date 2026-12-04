@@ -1,4 +1,4 @@
-"""Compare a loopback 16×16 → 32×32 restoration to a streamed, raw-weight CPU reference."""
+"""Compare one square x2 restoration tile to a streamed, raw-weight CPU reference."""
 import argparse
 import ctypes
 from pathlib import Path
@@ -20,22 +20,26 @@ from prototype.seedvr2.prepare_block0_input import fixed_positive
 
 def reference(checkpoint, positive, encoder, decoder, kernels, source, blocks, seed):
     image = Image.open(source).convert("RGB")
-    assert image.size == (16, 16)
-    x = torch.frombuffer(bytearray(image.tobytes()), dtype=torch.uint8).view(16, 16, 3)
+    width, height = image.size
+    if width != height or width % 8:
+        raise ValueError("expected a square input covering one 16-aligned output tile at x2")
+    axis = width // 8
+    voxels = 4 * axis * axis
+    x = torch.frombuffer(bytearray(image.tobytes()), dtype=torch.uint8).view(height, width, 3)
     x = F.interpolate(x.permute(2, 0, 1)[None].float() / 255, scale_factor=2, mode="bicubic", align_corners=False)
     x = (2 * x[0].clamp(0, 1) - 1).bfloat16()
     with safe_open(encoder, framework="pt") as raw:
         lq = reference_latent(raw, x, torch.bfloat16)
     shape = lq.shape
-    noise = torch.empty(16, 16, dtype=torch.bfloat16)
+    noise = torch.empty(voxels, 16, dtype=torch.bfloat16)
     # Share only the specified Radiance Philox stream with the runtime.
     launch(ctypes.CDLL(str(kernels.resolve())), "randn_lanes",
            [torch.tensor([1], dtype=torch.int32), torch.tensor([seed & 0xffffffff, seed >> 32], dtype=torch.int64).int(),
-            torch.tensor([0], dtype=torch.int32), torch.tensor([0, 16], dtype=torch.int32), noise],
-           [Param.parse(p) for p in ("M=16", "n=16", "stride=16", "dtype=bf16")])
+            torch.tensor([0], dtype=torch.int32), torch.tensor([0, voxels], dtype=torch.int32), noise],
+           [Param.parse(p) for p in (f"M={voxels}", "n=16", f"stride={voxels}", "dtype=bf16")])
     noise = noise.view(shape)
     features = torch.cat([noise, lq, torch.ones_like(lq[..., :1])], dim=-1)
-    patches = features.reshape(2, 2, 2, 2, 33).permute(0, 2, 1, 3, 4).reshape(4, 132)
+    patches = features.reshape(axis, 2, axis, 2, 33).permute(0, 2, 1, 3, 4).reshape(axis * axis, 132)
     with safe_open(checkpoint, framework="pt") as raw:
         def weight(name):
             return raw.get_tensor(name).bfloat16()
@@ -44,18 +48,21 @@ def reference(checkpoint, positive, encoder, decoder, kernels, source, blocks, s
         streams = {"vid": F.linear(patches.float(), weight("vid_in.proj.weight").float(),
                                    weight("vid_in.proj.bias").float()).bfloat16(),
                    "txt": F.linear(fixed_positive(positive), weight("txt_in.weight"), weight("txt_in.bias"))}
-        layout = geometry([0, 2], [0, 2])
+        # A square normalises to 60x60 patches before the pinned three-way split.
+        # The shifted layout clips the first 20-patch span at its midpoint.
+        boundaries = [[0, *range(start, axis, 20), axis] for start in (20, 10 if axis > 20 else 20)]
+        layouts = [geometry(cuts, cuts) for cuts in boundaries]
         for i in range(blocks):
             with safe_open(checkpoint, framework="pt") as layer:
                 tensors = {k: layer.get_tensor(k) for k in layer.keys() if k.startswith(f"blocks.{i}.")}
-            streams = reference_block(tensors, i, streams, time, layout, None, False)
+            streams = reference_block(tensors, i, streams, time, layouts[i % 2], None, False)
             del tensors
         hidden = streams["vid"]
         v = hidden / (hidden.square().mean(-1, keepdim=True) + 1e-5).sqrt()
         v = v * weight("vid_out_norm.weight") * (time[1::6] + weight("vid_out_ada.out_scale"))
         v = v + (time[::6] + weight("vid_out_ada.out_shift"))
         v = F.linear(v, weight("vid_out.proj.weight"), weight("vid_out.proj.bias"))
-        v = v.reshape(2, 2, 2, 2, 16).permute(0, 2, 1, 3, 4).reshape(shape)
+        v = v.reshape(axis, axis, 2, 2, 16).permute(0, 2, 1, 3, 4).reshape(shape)
     with safe_open(decoder, framework="pt") as raw:
         rgb = decode(raw, noise - v)
     # RestorationDriver blends and rounds normalised BF16 RGB in FP32.
@@ -65,7 +72,7 @@ def reference(checkpoint, positive, encoder, decoder, kernels, source, blocks, s
 def check(checkpoint, positive, encoder, decoder, kernels, source, output, blocks, seed):
     expected = reference(checkpoint, positive, encoder, decoder, kernels, source, blocks, seed)
     result = Image.open(output).convert("RGB")
-    assert result.size == (32, 32)
+    assert result.size == (expected.shape[1], expected.shape[0])
     actual = torch.frombuffer(bytearray(result.tobytes()), dtype=torch.uint8).reshape_as(expected)
     error = (actual.float() - expected.float()).abs()
     print(f"{blocks}-block RGB8 MAE {error.mean():.6f}, max {int(error.max())}, exact {int((error == 0).sum())}/{error.numel()}")

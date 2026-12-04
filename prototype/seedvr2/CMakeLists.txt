@@ -28,3 +28,11 @@ rad_add_plugin(seedvr2_3b_still architectures SOURCES still_restoration.cpp INCL
 rad_add_plugin(seedvr2_one_block_fixture architectures SOURCES still_restoration.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
 target_compile_definitions(seedvr2_one_block_fixture PRIVATE SEEDVR2_ONE_BLOCK_FIXTURE)
 set_target_properties(seedvr2_3b_still seedvr2_one_block_fixture PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+option(SEEDVR2_WITH_HIP "Build the SeedVR2 gfx1201 patch projection" OFF)
+if(SEEDVR2_WITH_HIP)
+    enable_language(HIP)
+    rad_hip_rule_fixes()
+    rad_add_plugin(seedvr2_gfx1201 kernels HIP_SOURCES patch_projection_gfx1201.hip GPU_TARGETS gfx1201)
+    set_target_properties(seedvr2_gfx1201 PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
