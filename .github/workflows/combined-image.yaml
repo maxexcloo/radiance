@@ -1,8 +1,8 @@
-name: Qwen4 Image
+name: Combined Qualification Image
 
 on:
   push:
-    branches: [qwen4-v2.4.1]
+    branches: [combined-qualification]
 
 permissions:
   contents: read
@@ -27,6 +27,8 @@ jobs:
           test -n "$version"
           git archive --format=tar HEAD | docker buildx build \
             --build-arg GPU_TARGETS=gfx1201 \
+            --build-arg BUILD_IMAGESR=ON \
+            --build-arg JOBS=2 \
             --build-arg TEST_JOBS=1 \
             --build-arg TEST_CPU_BUDGET_SCALE=2 \
             --build-arg VERSION="$version" \
