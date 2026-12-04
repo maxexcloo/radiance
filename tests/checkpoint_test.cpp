@@ -119,6 +119,24 @@ const char* kConfig =
 
 }  /* namespace */
 
+TEST(qwen4_moe_uses_the_flash_next_graph_and_the_releases_compat_tokenizer) {
+    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
+        R"({"model_type":"qwen4_moe","text_config":{"hidden_size":2048,"num_hidden_layers":40}})");
+    const std::string compat = dir + "/tokenizer-compat";
+    REQUIRE(std::filesystem::create_directory(compat));
+    write_file(compat + "/tokenizer.json", "{}");
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir), RAD_OK);
+    CHECK_EQ(ck.meta().arch, std::string("qwen4exp"));
+    CHECK_EQ(ck.meta().m.n_layers, (int64_t)40);
+    CHECK_EQ(ck.meta().m.n_embd, (int64_t)2048);
+    CHECK_EQ(ck.tok_dir(), compat);
+    write_file(dir + "/tokenizer.json", "{}");
+    Checkpoint root;
+    REQUIRE_EQ(root.open(dir), RAD_OK);
+    CHECK_EQ(root.tok_dir(), dir);
+}
+
 TEST(the_metadata_names_the_architecture_and_the_quantisation) {
     const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) }, kConfig);
     Checkpoint ck;
