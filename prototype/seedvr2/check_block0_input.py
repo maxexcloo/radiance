@@ -10,12 +10,11 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file, save
 
-from prototype.imagesr.check_vae import TEXT
 from prototype.seedvr2.check_patch_input import replay, replay_ops
 from prototype.seedvr2.prepare_patch_input import convert as convert_patch
 
 
-def check(directory, shard, libref, trace, plugin, patch_plugin, rotary_fixture):
+def check(directory, shard, libref, trace, plugin, patch_plugin, rotary_fixture, full_qkv=None):
     source = load_file(directory / "source.safetensors")
     text = torch.load(directory / "pos_emb.pt", map_location="cpu", weights_only=True)
     weights = load_file(shard)
@@ -41,7 +40,6 @@ def check(directory, shard, libref, trace, plugin, patch_plugin, rotary_fixture)
           f"from the FP32 reference: {(visual != projected).sum().item()}")
     cmd = [trace, plugin, "--denoise", str(rows), str(rows), "32", "464"]
     lines = subprocess.check_output(cmd, text=True).splitlines()
-    TEXT.add("form")
     branch_ops = ["pixel_norm", "mul_weight", "table_add", "gemm_nt"]
     ops = ["iota", "embed_lookup", *branch_ops, *branch_ops, "gather_rows"]
     names, issued = replay_ops(lines, library, weights, {"dit.hidden": visual},
@@ -100,6 +98,11 @@ def check(directory, shard, libref, trace, plugin, patch_plugin, rotary_fixture)
     expected = torch.cat([grid[y, x].flatten() for x in (slice(0, 25), slice(25, 29))
                           for y in (slice(0, 17), slice(17, 19))])
     assert torch.equal(index, expected)
+    if full_qkv is not None:
+        full = {branch + ".qkv": names[name].reshape(rows, 3, 20, 128) for branch, name in
+                (("vid", "dit.block0.window_qkv"), ("txt", "dit.block0.txt.qkv"))}
+        with full_qkv.open("xb") as file:
+            file.write(save(full))
     with rotary_fixture.open("xb") as file:
         file.write(save(rotary))
     print("Block-zero visual rows feed the regular-window gather and text rows remain in token order.")
@@ -109,4 +112,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("directory", "shard", "libref", "trace", "plugin", "patch_plugin", "rotary_fixture"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--full-qkv", type=Path, help="save all 58 rows per stream for the joint attention fixture")
     check(**vars(parser.parse_args()))

@@ -15,7 +15,8 @@ def launch(library, name, tensors, parameters):
     operands = (Tensor * len(tensors))(*(Tensor.wrap(t) for t in tensors))
     params = (Param * len(parameters))(*parameters)
     args = Args(operands, len(operands), params, len(params), None, 0, None, 0, 1, -1, 0)
-    kernel = getattr(library, f"ref_{name}")
+    symbol = "rope_rows" if name == "ds41_rope_rows" else name
+    kernel = getattr(library, f"ref_{symbol}")
     kernel.argtypes = [c.POINTER(Args), c.c_void_p]
     status = kernel(c.byref(args), None)
     if status:
@@ -32,7 +33,7 @@ def resolve_params(params, count, capacity):
             resolved.append(Param.parse(f"M={count}"))
         elif key == "value":
             resolved.append(Param(b"value", 4, 0, 0, None, float(value)))
-        elif key in ("mode", "tpad"):
+        elif key in ("form", "mode", "tpad"):
             resolved.append(Param(key.encode(), 2, 0, 0, value.encode(), 0))
         else:
             resolved.append(Param.parse(param))
@@ -52,7 +53,7 @@ def replay_ops(lines, library, converted, inputs, row_limits, pixels=None):
         elif kind in ("buffer", "weight"):
             key, name, dtype, *dims = fields
             shape = tuple(map(int, dims))
-            dt = {"bf16": torch.bfloat16, "i32": torch.int32}[dtype]
+            dt = {"bf16": torch.bfloat16, "i32": torch.int32, "f32": torch.float32}[dtype]
             if kind == "weight":
                 tensor = converted[maps[name]]
                 assert tensor.shape == shape and tensor.dtype == dt
@@ -66,14 +67,15 @@ def replay_ops(lines, library, converted, inputs, row_limits, pixels=None):
         elif kind == "upload":
             key, data = fields
             tensor = tensors["b", key]
-            tensor.copy_(torch.frombuffer(bytearray.fromhex(data), dtype=tensor.dtype).view_as(tensor))
+            uploaded = torch.frombuffer(bytearray.fromhex(data), dtype=tensor.dtype)
+            tensor.view(-1)[:uploaded.numel()].copy_(uploaded)
         elif kind == "op":
             key, name, *params = fields
             ops[key] = name, params
         elif kind == "issue":
             key, count, *operands = fields
             name, params = ops[key]
-            active, capacity = row_limits[name]
+            active, capacity = row_limits[key] if key in row_limits else row_limits[name]
             assert int(count) == active
             args = []
             for operand in operands:
