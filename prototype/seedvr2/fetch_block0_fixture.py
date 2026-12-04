@@ -1,4 +1,4 @@
-"""Fetch the pinned SeedVR2 block-0 test tensors into a new directory."""
+"""Fetch bounded tensor ranges for the pinned SeedVR2 still fixtures into a new directory."""
 import argparse
 import hashlib
 import json
@@ -7,9 +7,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 
+from prototype.seedvr2.block_schema import BLOCKS, parameter_streams
+
+MODEL_BYTES = 3391544696
 MODEL = ("https://huggingface.co/numz/SeedVR2_comfyUI/resolve/"
          "09ced71023636e9bc8cdf9cdecfb2625d1e691e8/seedvr2_ema_3b_fp8_e4m3fn.safetensors")
-BLOCK1_SHA256 = "543d58662e732467bf8066b95fedb69d17e19f876742f9876eb15143b5f3833f"
+SHARD_SHA256 = {
+    1: "543d58662e732467bf8066b95fedb69d17e19f876742f9876eb15143b5f3833f",
+    10: "070d6b8443eb1b6cc185a63e664eb758c8e0c6e65d7a70c9aa883c19e5c36ef1",
+    31: "8aa62bdeb09b6047056513dad2c8b20570655a0f5b69dfeab97ec584bca2a0b0",
+}
 POSITIVE = ("https://raw.githubusercontent.com/numz/ComfyUI-SeedVR2_VideoUpscaler/"
             "f7362118d67db1045f4374428a0f5c814c7d0b7a/pos_emb.pt")
 
@@ -18,7 +25,7 @@ def read_range(start, end):
     # Distinguish ranges in CDN caches and refuse a whole-file response before reading it.
     request = Request(f"{MODEL}?block0={start}-{end}", headers={"Range": f"bytes={start}-{end}"})
     with urlopen(request, timeout=90) as response:
-        if response.status != 206 or response.headers["Content-Range"] != f"bytes {start}-{end}/3391544696":
+        if response.status != 206 or response.headers["Content-Range"] != f"bytes {start}-{end}/{MODEL_BYTES}":
             raise ValueError("expected a byte range from the pinned 3B checkpoint")
         data = response.read(end - start + 1)
         if len(data) != end - start + 1:
@@ -33,8 +40,8 @@ def fetch_tensors(output, names, *, block=None):
     header = json.loads(read_range(8, size + 7))
     if block is not None:
         names = [name for name in header if name.startswith(f"blocks.{block}.")]
-        if len(names) != 29:
-            raise ValueError("expected the 29 separate-modality tensors")
+        if len(names) != 1 + 14 * len(parameter_streams(block)):
+            raise ValueError(f"unexpected tensor count for block {block}")
     local, ranges, offset = {}, [], 0
     for name in sorted(names, key=lambda key: header[key]["data_offsets"][0]):
         tensor = header[name]
@@ -77,7 +84,7 @@ if __name__ == "__main__":
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument("--residual", action="store_true", help="fetch only output projections and attention gates")
     stage.add_argument("--feedforward", action="store_true", help="fetch the SwiGLU projections and Ada inputs per stream")
-    stage.add_argument("--block", type=int, choices=range(10), help="fetch one separate-modality transformer block")
+    stage.add_argument("--block", type=int, choices=BLOCKS, help="fetch one transformer block")
     args = parser.parse_args()
     directory = args.directory
     if directory.exists():
@@ -88,10 +95,10 @@ if __name__ == "__main__":
         if args.block is not None:
             shard = staged / "source.safetensors"
             fetch_tensors(shard, None, block=args.block)
-            if args.block == 1:
+            if args.block in SHARD_SHA256:
                 with shard.open("rb") as file:
-                    if hashlib.file_digest(file, "sha256").hexdigest() != BLOCK1_SHA256:
-                        raise ValueError("block-one shard digest mismatch")
+                    if hashlib.file_digest(file, "sha256").hexdigest() != SHARD_SHA256[args.block]:
+                        raise ValueError(f"block {args.block} shard digest mismatch")
         elif args.residual:
             names = [f"blocks.0.attn.proj_out.{branch}.{suffix}" for branch in ("vid", "txt")
                      for suffix in ("weight", "bias")]

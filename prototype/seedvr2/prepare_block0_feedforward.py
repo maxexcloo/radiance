@@ -6,13 +6,14 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save
 
+from prototype.seedvr2.block_schema import parameter_streams
 from prototype.seedvr2.prepare_block0_input import timestep, weight
 
 
 def mlp_weights(checkpoint, time, index):
     time = time[:, 1]
     tensors = {}
-    for branch in ("vid", "txt"):
+    for branch in parameter_streams(index):
         prefix = f"dit.block{index}.{branch}.mlp"
         for coord, mode in enumerate(("shift", "scale", "gate")):
             learned = weight(checkpoint, f"blocks.{index}.ada.{branch}.mlp_{mode}", (2560,))

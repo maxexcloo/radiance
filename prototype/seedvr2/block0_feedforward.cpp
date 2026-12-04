@@ -21,8 +21,9 @@ static int declare(RadBuilder* b, const RadModelMeta*, const RadBuildCtx* ctx) {
     m.capacity = ctx->max_tok;
     auto vid = decl_b(b, "dit.block0.vid.post_attention", RAD_BF16, {m.capacity, hidden}, RAD_BUF_PERSIST);
     auto txt = decl_b(b, "dit.block0.txt.post_attention", RAD_BF16, {text_rows, hidden}, RAD_BUF_PERSIST);
-    RAD_ARCH_TRY(m.visual.declare(b, "dit.block0.vid", m.capacity, vid));
-    return m.text.declare(b, "dit.block0.txt", text_rows, txt);
+    seedvr2::BlockWeights vid_weights("dit.block0.vid"), txt_weights("dit.block0.txt");
+    RAD_ARCH_TRY(m.visual.declare(b, "dit.block0.vid", m.capacity, vid, vid_weights));
+    return m.text.declare(b, "dit.block0.txt", text_rows, txt, txt_weights);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {

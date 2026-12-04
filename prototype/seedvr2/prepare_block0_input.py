@@ -10,6 +10,8 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save
 
+from prototype.seedvr2.block_schema import parameter_streams
+
 
 def weight(checkpoint, name, shape):
     tensor = checkpoint.get_tensor(name)
@@ -34,7 +36,7 @@ def timestep(checkpoint):
 
 def qkv_weights(checkpoint, time, index):
     shard = {}
-    for branch in ("vid", "txt"):
+    for branch in parameter_streams(index):
         prefix = f"dit.block{index}.{branch}"
         for i, mode in enumerate(("shift", "scale")):
             learned = weight(checkpoint, f"blocks.{index}.ada.{branch}.attn_{mode}", (2560,))

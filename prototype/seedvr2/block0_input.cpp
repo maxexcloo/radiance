@@ -32,7 +32,8 @@ static int declare(RadBuilder* b, const RadModelMeta*, const RadBuildCtx* ctx) {
                   RAD_INT("n_vocab", text_rows), RAD_INT("n_embd", hidden), RAD_STR("dtype", "bf16")),
                   RAD_WEIGHTS(m.positive)), {m.ids}, {m.text});
     if (!m.iota || !m.lookup) return RAD_E_NOKERNEL;
-    return m.qkv.declare(b, "dit.block0", rows, text_rows, m.visual, m.text);
+    seedvr2::BlockWeights vid_weights("dit.block0.vid"), txt_weights("dit.block0.txt");
+    return m.qkv.declare(b, "dit.block0", rows, text_rows, m.visual, m.text, vid_weights, txt_weights);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {

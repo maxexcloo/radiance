@@ -21,7 +21,7 @@ struct WindowJointAttention {
     WindowRotaryLayout layout;
 
     int declare(RadBuilder* b, const char* prefix, int64_t max_joint_rows, int64_t max_visual,
-                rad_buf vid, rad_buf txt) {
+                rad_buf vid, rad_buf txt, BlockWeights& vid_weights, BlockWeights& txt_weights) {
         capacity = max_joint_rows;
         if (capacity <= text_rows || capacity > INT32_MAX) return RAD_E_SHAPE;
         Names names(prefix);
@@ -38,8 +38,8 @@ struct WindowJointAttention {
             positions[i] = decl_b(b, names.f("window_pos%d", i), RAD_I32, {max_visual}, RAD_BUF_PERSIST);
             if (!positions[i]) return RAD_E_INVAL;
         }
-        RAD_ARCH_TRY(visual.declare(b, names.f("vid"), max_visual, vid, table, positions));
-        RAD_ARCH_TRY(text.declare(b, names.f("txt"), text_rows, txt, table, text_positions));
+        RAD_ARCH_TRY(visual.declare(b, names.f("vid"), max_visual, vid, table, positions, vid_weights));
+        RAD_ARCH_TRY(text.declare(b, names.f("txt"), text_rows, txt, table, text_positions, txt_weights));
         routes = decl_b(b, names.f("joint_indices"), RAD_I32, {capacity}, RAD_BUF_PERSIST);
         cu = decl_b(b, names.f("cu_seqlens"), RAD_I32, {1 + capacity / (text_rows + 1)}, RAD_BUF_PERSIST);
         packed = decl_b(b, names.f("joint_qkv"), RAD_BF16, {capacity, qkv_width}, RAD_BUF_PERSIST);

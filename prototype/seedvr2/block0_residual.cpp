@@ -21,8 +21,11 @@ static int declare(RadBuilder* b, const RadModelMeta*, const RadBuildCtx* ctx) {
     const auto input = [b](const char* name, int64_t rows) {
         return decl_b(b, name, RAD_BF16, {rows, hidden}, RAD_BUF_PERSIST);
     };
-    RAD_ARCH_TRY(m.visual.declare(b, "dit.block0.vid", m.capacity, input("dit.block0.restored", m.capacity), input("dit.hidden", m.capacity)));
-    return m.text.declare(b, "dit.block0.txt", text_rows, input("dit.block0.pooled_text", text_rows), input("dit.txt_hidden", text_rows));
+    seedvr2::BlockWeights vid_weights("dit.block0.vid"), txt_weights("dit.block0.txt");
+    RAD_ARCH_TRY(m.visual.declare(b, "dit.block0.vid", m.capacity, input("dit.block0.restored", m.capacity),
+                                  input("dit.hidden", m.capacity), vid_weights));
+    return m.text.declare(b, "dit.block0.txt", text_rows, input("dit.block0.pooled_text", text_rows),
+                          input("dit.txt_hidden", text_rows), txt_weights);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {

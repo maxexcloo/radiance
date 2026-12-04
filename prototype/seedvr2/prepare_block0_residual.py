@@ -5,13 +5,14 @@ from pathlib import Path
 from safetensors import safe_open
 from safetensors.torch import save
 
+from prototype.seedvr2.block_schema import parameter_streams
 from prototype.seedvr2.prepare_block0_input import timestep, weight
 
 
 def residual_weights(checkpoint, time, index):
     time_gate = time[:, 0, 2]
     tensors = {}
-    for branch in ("vid", "txt"):
+    for branch in parameter_streams(index):
         prefix = f"dit.block{index}.{branch}"
         for suffix, shape in (("weight", (2560, 2560)), ("bias", (2560,))):
             tensors[f"{prefix}.out.{suffix}"] = weight(checkpoint, f"blocks.{index}.attn.proj_out.{branch}.{suffix}", shape)

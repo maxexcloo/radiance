@@ -6,6 +6,7 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save
 
+from prototype.seedvr2.block_schema import parameter_streams
 from prototype.seedvr2.prepare_block0_input import weight
 
 
@@ -16,7 +17,7 @@ def rotary_weights(checkpoint, index):
     freqs = weight(checkpoint, prefix + ".rope.rope.freqs", (21,))
     angles = (torch.arange(128).bfloat16()[:, None] * freqs).float()
     tensors = {f"dit.block{index}.rotary_coefficients": torch.cat((angles.cos(), angles.sin()), dim=1)}
-    for stream in ("vid", "txt"):
+    for stream in parameter_streams(index):
         gains = [weight(checkpoint, f"{prefix}.norm_{part}.{stream}.weight", (128,)).repeat(20) for part in ("q", "k")]
         tensors[f"dit.block{index}.{stream}.qk_gain"] = torch.cat(gains)
     return tensors

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <arch/rad_arch.h>
+#include "block_weights.h"
 #include "still_windows.h"
 
 namespace seedvr2 {
@@ -14,13 +14,11 @@ struct RotaryStream {
     rad_op extract, norm, scale, rotate[3], store;
 
     int declare(RadBuilder* b, const char* prefix, int64_t capacity, rad_buf source,
-                rad_buf table, const std::array<rad_buf, 3>& positions) {
+                rad_buf table, const std::array<rad_buf, 3>& positions, BlockWeights& weights) {
         using namespace rad::arch;
         Names names(prefix);
         qkv = source;
-        const char* name = names.f("qk_gain");
-        RAD_ARCH_TRY(map_copy(b, name, name));
-        gain = decl_w(b, name, RAD_BF16, {qk}, RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_model());
+        gain = weights.get(b, "qk_gain", {qk});
         work = decl_b(b, names.f("qk"), RAD_BF16, {capacity, qk});
         if (!qkv || !work || !gain) return RAD_E_INVAL;
         extract = cast_op(b, capacity, qk, "bf16", "bf16", qkv, work);

@@ -17,7 +17,8 @@ static int declare(RadBuilder* b, const RadModelMeta*, const RadBuildCtx* ctx) {
     auto vid = decl_b(b, "dit.block0.window_qkv", RAD_BF16, {visual, Block::qkv_width}, RAD_BUF_PERSIST);
     auto txt = decl_b(b, "dit.block0.txt.qkv", RAD_BF16, {text_rows, Block::qkv_width}, RAD_BUF_PERSIST);
     if (!vid || !txt) return RAD_E_INVAL;
-    return models[slot].declare(b, "dit.block0", ctx->max_tok, visual, vid, txt);
+    seedvr2::BlockWeights vid_weights("dit.block0.vid"), txt_weights("dit.block0.txt");
+    return models[slot].declare(b, "dit.block0", ctx->max_tok, visual, vid, txt, vid_weights, txt_weights);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {

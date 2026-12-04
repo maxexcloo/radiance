@@ -19,7 +19,7 @@ from prototype.seedvr2.check_mmrope import reference as rotary
 from prototype.seedvr2.check_patch_input import replay as project_patches
 from prototype.seedvr2.check_patch_input import replay_ops
 from prototype.seedvr2.check_window_attention import attend_window, check_outputs
-from prototype.seedvr2.fetch_block0_fixture import BLOCK1_SHA256
+from prototype.seedvr2.fetch_block0_fixture import SHARD_SHA256
 from prototype.seedvr2.prepare_block0_input import timestep
 from prototype.seedvr2.prepare_nadit_block import block_weights
 from prototype.seedvr2.prepare_patch_input import convert as convert_patch
@@ -59,6 +59,7 @@ def trace_blocks(trace, plugin, library, weights, inputs, layouts, first, height
                                          "SEEDVR2_BLOCK_COUNT": str(len(layouts))}).decode().splitlines()
     weight_ids = {r[2]: r[1] for line in lines if (r := line.split("\t"))[0] == "weight"}
     assert [line.split("\t")[1] for line in lines if line.startswith("lookup\t")] == [weight_ids[k] for k in coefficients]
+    assert set(weight_ids) == set(weights) and sum(line.startswith("weight\t") for line in lines) == len(weights)
     ids = [line.split("\t")[1] for line in lines if line.startswith("op\t")]
     visual, txt = (rows, visual_capacity), (58, 58)
 
@@ -66,11 +67,12 @@ def trace_blocks(trace, plugin, library, weights, inputs, layouts, first, height
         return [m, (40 * m[0], 40 * m[1]), *([m] * 5)]
 
     limits = []
-    for windows in counts:
+    for i, windows in zip(indices, counts, strict=True):
+        final = i == 31
         joint = (rows + 58 * windows, joint_capacity)
-        limits.extend([*([visual] * 4), *([txt] * 4), visual, txt, *rope(visual), *rope(txt),
-                       joint, joint, joint, (58 * windows, joint_capacity), *([visual] * 3), *([txt] * 3),
-                       *([visual] * 8), *([txt] * 8)])
+        limits.extend([*([visual] * 4), *([txt] * (2 if final else 4)), visual, txt, *rope(visual), *rope(txt),
+                       joint, joint, joint, (58 * windows, joint_capacity), *([visual] * 3), *([txt] * (2 if final else 3)),
+                       *([visual] * 8), *([txt] * (1 if final else 8))])
     names, issued = replay_ops([line for line in lines if not line.startswith("lookup\t")],
                                library, weights, inputs, dict(zip(ids, limits, strict=True)))
     assert len(issued) == len(limits)
@@ -86,6 +88,12 @@ def qk_gains(raw, base, branch):
     return torch.stack([raw[f"{base}.attn.norm_{part}.{branch}.weight"].bfloat16() for part in ("q", "k")])
 
 
+def normalised_input(x, shift, scale, bypass):
+    if bypass:
+        return x / torch.sqrt(x.square().mean(-1, keepdim=True) + 1e-5)
+    return modulate(x, scale, shift)
+
+
 def check_native_stages(raw, index, incoming, time, layout, names):
     order, positions, lengths = layout
     rows = len(order)
@@ -97,13 +105,15 @@ def check_native_stages(raw, index, incoming, time, layout, names):
     frequencies = raw[base + ".attn.rope.rope.freqs"].bfloat16()
     parts = {}
     for branch, skip in incoming.items():
+        params = branch if index < 10 else "all"
+        bypass = index == 31 and branch == "txt"
         stream = f"{prefix}.{branch}"
         n = len(skip)
-        shift, scale, gate, mlp_shift, mlp_scale, mlp_gate = modulation(raw, base, branch, time)
-        modulated = modulate(skip, scale, shift)
+        shift, scale, gate, mlp_shift, mlp_scale, mlp_gate = modulation(raw, base, params, time)
+        modulated = normalised_input(skip, shift, scale, bypass)
         assert torch.equal(names[stream + ".modulated"][:n], modulated)
-        qkv = F.linear(modulated, raw[f"{base}.attn.proj_qkv.{branch}.weight"].bfloat16()).view(n, 3, 20, 128)
-        gains = qk_gains(raw, base, branch)
+        qkv = F.linear(modulated, raw[f"{base}.attn.proj_qkv.{params}.weight"].bfloat16()).view(n, 3, 20, 128)
+        gains = qk_gains(raw, base, params)
         if branch == "vid":
             native = names[stream + ".qkv"][:n].view_as(qkv)
             compare_seeded(stream + " seeded QKV", native, qkv)
@@ -113,15 +123,22 @@ def check_native_stages(raw, index, incoming, time, layout, names):
             parts[branch], _ = rotary(qkv, torch.arange(n).repeat(3, 1), gains, frequencies)
             compare_seeded(stream + " seeded rotated QKV", names[stream + ".qkv"][:n].view_as(qkv), parts[branch])
         attended = outputs[branch + ".attended"].reshape(n, 2560)
-        out = f"{base}.attn.proj_out.{branch}"
+        out = f"{base}.attn.proj_out.{params}"
         ref_projected = F.linear(attended, raw[out + ".weight"].bfloat16(), raw[out + ".bias"].bfloat16())
         projected = names[stream + ".projected"][:n]
         compare_seeded(stream + " seeded attention projection", projected, ref_projected)
         post = names[stream + ".post_attention"][:n]
+        if bypass:
+            assert not torch.equal(modulated, modulate(skip, scale, shift))
+            assert not torch.equal(post, projected * gate + skip)
+            assert torch.equal(post, projected + skip)
+            assert torch.equal(names[stream + ".output"][:n], post + post)
+            assert not any(key.startswith(stream + ".mlp.") for key in names)
+            continue
         assert torch.equal(post, projected * gate + skip)
         x = modulate(post, mlp_scale, mlp_shift)
         assert torch.equal(names[stream + ".mlp.modulated"][:n], x)
-        mlp = f"{base}.mlp.{branch}"
+        mlp = f"{base}.mlp.{params}"
         up = F.linear(x, raw[mlp + ".proj_in.weight"].bfloat16())
         g = F.linear(x, raw[mlp + ".proj_in_gate.weight"].bfloat16())
         native_g, native_up = names[stream + ".mlp.gate_up"][:n].chunk(2, dim=-1)
@@ -149,12 +166,13 @@ def reference_block(raw, index, incoming, time, layout, names, high_precision):
         assert torch.equal(names[f"{prefix}.window_pos{axis}"][:rows], pos)
     freq = raw[source + ".attn.rope.rope.freqs"].bfloat16()
     for branch in ("vid", "txt"):
+        params = branch if index < 10 else "all"
         x = incoming[branch]
-        gates[branch] = modulation(raw, source, branch, time)
+        gates[branch] = modulation(raw, source, params, time)
         shift, scale = gates[branch][:2]
-        modulated = modulate(x, scale, shift)
-        qkv = F.linear(modulated, raw[f"{source}.attn.proj_qkv.{branch}.weight"].bfloat16()).view(-1, 3, 20, 128)
-        gains = qk_gains(raw, source, branch)
+        modulated = normalised_input(x, shift, scale, index == 31 and branch == "txt")
+        qkv = F.linear(modulated, raw[f"{source}.attn.proj_qkv.{params}.weight"].bfloat16()).view(-1, 3, 20, 128)
+        gains = qk_gains(raw, source, params)
         pos = positions if branch == "vid" else torch.arange(58).repeat(3, 1)
         packed[branch], _ = rotary(qkv[order] if branch == "vid" else qkv, pos, gains, freq)
     parts = [torch.cat((vis, packed["txt"])) for vis in packed["vid"].split(lengths)]
@@ -172,15 +190,21 @@ def reference_block(raw, index, incoming, time, layout, names, high_precision):
                 "txt": torch.stack(txt_chunks).mean(0).flatten(1)}
     outputs = {}
     for branch in ("vid", "txt"):
+        params = branch if index < 10 else "all"
+        bypass = index == 31 and branch == "txt"
         att = attended[branch]
         stream = f"{prefix}.{branch}"
-        out = f"{source}.attn.proj_out.{branch}"
+        out = f"{source}.attn.proj_out.{params}"
         projected = F.linear(att, raw[out + ".weight"].bfloat16(), raw[out + ".bias"].bfloat16())
         _, _, attn_gate, shift, scale, mlp_gate = gates[branch]
-        skip = projected * attn_gate + incoming[branch]
+        skip = (projected if bypass else projected * attn_gate) + incoming[branch]
         compare(f"{stream} {label} reference attention residual", names[stream + ".post_attention"][:len(skip)], skip, 0.004)
+        if bypass:
+            outputs[branch] = skip + skip
+            compare(f"{stream} {label} reference output", names[stream + ".output"][:len(skip)], outputs[branch], 0.004)
+            continue
         mlp_in = modulate(skip, scale, shift)
-        mlp = f"{source}.mlp.{branch}"
+        mlp = f"{source}.mlp.{params}"
         up = F.linear(mlp_in, raw[mlp + ".proj_in.weight"].bfloat16())
         gate = F.linear(mlp_in, raw[mlp + ".proj_in_gate.weight"].bfloat16())
         product = F.silu(gate) * up
@@ -190,7 +214,7 @@ def reference_block(raw, index, incoming, time, layout, names, high_precision):
 
 
 def check(build, input_build, attention_build, input_source, residual_source, mlp_source, block1, golden):
-    assert digest(block1) == BLOCK1_SHA256
+    assert digest(block1) == SHARD_SHA256[1]
     assert digest(golden) == "6b1f3879827333c7d1ac6ce29726b14ecfa895a65379c852cce354eb4ce378e2"
     assert digest(attention_build / "residual.safetensors") == "931ba754834da692396e2eb57b98da8cbd35940b4fab82bc002ec1a71b28ec06"
     saved, original = load_file(golden), load_file(attention_build / "residual.safetensors")
