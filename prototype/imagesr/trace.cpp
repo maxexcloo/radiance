@@ -107,7 +107,7 @@ extern "C" int rad_issue(RadCtx*, rad_op op, const RadOperand* operands, int cou
         case RAD_OPK_RAW:
             if (o.raw == source) { kind = 'p'; key = 0; }
             else if (o.raw == bounds || o.raw == bounds + 1) { kind = 'c'; key = o.raw == bounds + 1; }
-            else { kind = 'b'; key = reinterpret_cast<uintptr_t>(o.raw); }
+            else { kind = single_pass ? 'v' : 'b'; key = reinterpret_cast<uintptr_t>(o.raw); }
             break;
         default: std::abort();
         }

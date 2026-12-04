@@ -52,7 +52,7 @@ def replay_ops(lines, library, converted, inputs, row_limits, pixels=None):
         elif kind in ("buffer", "weight"):
             key, name, dtype, *dims = fields
             shape = tuple(map(int, dims))
-            dt = {"bf16": torch.bfloat16, "i32": torch.int32}[dtype]
+            dt = {"bf16": torch.bfloat16, "i32": torch.int32, "f32": torch.float32}[dtype]
             if kind == "weight":
                 tensor = converted[maps[name]]
                 assert tensor.shape == shape and tensor.dtype == dt
@@ -79,6 +79,11 @@ def replay_ops(lines, library, converted, inputs, row_limits, pixels=None):
             for operand in operands:
                 form, key, offset, length, cols = operand.split(",")
                 offset, cols = int(offset), int(cols)
+                if form == "v":
+                    assert offset == 0 and int(length) > 0 and cols > 0
+                    storage = tensors["b", key].view(-1)
+                    args.append(storage[:int(length) * cols].view(int(length), cols))
+                    continue
                 tensor = tensors[form, key]
                 if int(length):
                     assert 0 < int(length) <= tensor.shape[0]
