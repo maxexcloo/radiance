@@ -588,6 +588,10 @@ if(TARGET libr4d)
   add_dependencies(plugin_test libr4d)
 endif()
 
+if(TARGET kandinsky_imagesr)
+  target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_IMAGESR=1)
+endif()
+
 # spechub_wiring_test dlopens the built spechub plugin and checks how its rows are classified: the
 # device rows must be production kernels and the host oracle rows must stay reference. It needs the
 # library path and the same RAD_SPECHUB_WITH_DEVICE answer the plugin was built with.
@@ -738,7 +742,8 @@ if(RAD_HIP_FOUND AND Python3_FOUND AND CMAKE_EXPORT_COMPILE_COMMANDS)
   add_test(NAME chain_scalar_audit
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/chain_scalar_audit.py
                    ${CMAKE_BINARY_DIR} ${CMAKE_BINARY_DIR}/chain_scalar_audit --check)
-  set_tests_properties(chain_scalar_audit PROPERTIES LABELS "slow" TIMEOUT 1800)
+  # The audit launches its own compiler pool and can starve host tests sharing the runner.
+  set_tests_properties(chain_scalar_audit PROPERTIES LABELS "slow" RUN_SERIAL TRUE TIMEOUT 1800)
 endif()
 
 # ================================================================== libhalo's interface parity
