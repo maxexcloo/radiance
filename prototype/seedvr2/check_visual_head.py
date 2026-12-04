@@ -25,6 +25,20 @@ def reference_embedding(f):
     return t.reshape(2560, 6)
 
 
+def reference_velocity(f, emb, hidden, frames, ph, pw):
+    def weight(key):
+        return f.get_tensor(key).bfloat16()
+
+    mean = hidden.square().mean(-1, keepdim=True)
+    rms = (mean + 1e-5).sqrt()
+    x = hidden / rms
+    x = x * weight("vid_out_norm.weight")
+    x = x * (emb[:, 1] + weight("vid_out_ada.out_scale")) + (emb[:, 0] + weight("vid_out_ada.out_shift"))
+    patches = F.linear(x, weight("vid_out.proj.weight"), weight("vid_out.proj.bias"))
+    # NaPatchOut preserves T while unpacking (dy, dx, c) within each spatial patch.
+    return patches.reshape(frames, ph, pw, 2, 2, 16).permute(0, 1, 3, 2, 4, 5).reshape(frames, ph * 2, pw * 2, 16)
+
+
 def check(source, time_source, decoder, host, model, plugin_home, fixture):
     ph, pw = 2, 3
     with Image.open(Path(__file__).resolve().parents[2] / "tests/data/media/quad.png") as image:
@@ -44,18 +58,9 @@ def check(source, time_source, decoder, host, model, plugin_home, fixture):
     with safe_open(time_source, framework="pt", device="cpu") as time:
         emb = reference_embedding(time)
     with safe_open(source, framework="pt", device="cpu") as f:
-        def weight(key):
-            return f.get_tensor(key).bfloat16()
-
+        expected = reference_velocity(f, emb, hidden, 1, ph, pw)
         mean = hidden.square().mean(-1, keepdim=True)
-        rms = (mean + 1e-5).sqrt()
-        assert (rms != (mean.float() + 1e-5).bfloat16().sqrt()).any()
-        x = hidden / rms
-        x = x * weight("vid_out_norm.weight")
-        x = x * (emb[:, 1] + weight("vid_out_ada.out_scale")) + (emb[:, 0] + weight("vid_out_ada.out_shift"))
-        patches = F.linear(x, weight("vid_out.proj.weight"), weight("vid_out.proj.bias"))
-        # NaPatchOut: (Hp Wp) (dy dx c) -> 1 (Hp dy) (Wp dx) c.
-        expected = patches.reshape(ph, pw, 2, 2, 16).permute(0, 2, 1, 3, 4).reshape_as(noise)
+        assert ((mean + 1e-5).sqrt() != (mean.float() + 1e-5).bfloat16().sqrt()).any()
     velocity = read("velocity", noise.shape)
     torch.testing.assert_close(velocity, expected, rtol=0, atol=0)
     endpoint = read("endpoint", noise.shape)

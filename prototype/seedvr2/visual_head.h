@@ -48,11 +48,12 @@ struct VisualHead {
         return norm && affine && modulate && add && project && unpack ? RAD_OK : RAD_E_NOKERNEL;
     }
 
-    int issue(RadCtx* c, int patch_h, int patch_w) {
-        const int64_t rows = int64_t(patch_h) * patch_w;
-        if (patch_h < 1 || patch_w < 1 || rows > capacity)
+    int issue(RadCtx* c, int patch_h, int patch_w, int frames = 1) {
+        const int64_t plane = int64_t(patch_h) * patch_w;
+        if (frames < 1 || patch_h < 1 || patch_w < 1 || plane > capacity / frames)
             return rad_step_fail(c, "SeedVR2 visual head requires a patch grid within capacity");
-        shape[0] = 1;
+        const int64_t rows = frames * plane;
+        shape[0] = frames;
         shape[1] = patch_h;
         shape[2] = patch_w;
         if (rad_memcpy_async(rad_buf_ptr(c, grid), shape, sizeof(shape), rad_stream(c)) < 0)

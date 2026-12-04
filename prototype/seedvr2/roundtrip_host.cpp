@@ -75,13 +75,113 @@ static int check_video_vae(Ctx& ctx, const std::filesystem::path& fixture, int m
     return ctx.run_step(&batch) < 0 ? 0 : 1;
 }
 
+template <class Lookup>
+static int check_video_sampler(Ctx& ctx, const std::filesystem::path& fixture, int cap, Lookup buffer,
+                               EncodeGeomFn geometry) {
+    constexpr int h = 16, w = 32, plane = h * w * 3, original = 7, padded = 9;
+    constexpr int latent_frames = 3, patches = latent_frames * (h / 16) * (w / 16);
+    constexpr size_t latent_bytes = patches * 4 * 16 * sizeof(uint16_t);
+    auto load = [&](const char* name, void* out, size_t bytes) {
+        return out && bool(std::ifstream(fixture / name, std::ios::binary).read(static_cast<char*>(out), bytes));
+    };
+    auto save = [&](const std::string& name, const void* ptr, size_t bytes) {
+        return ptr && bool(std::ofstream(fixture / name, std::ios::binary).write(static_cast<const char*>(ptr), bytes));
+    };
+    std::vector<uint8_t> bytes(original * plane);
+    if (!load("source.rgb", bytes.data(), bytes.size())) return 1;
+    std::vector<float> pixels(bytes.begin(), bytes.end());
+    pixels.resize(padded * plane);
+    auto* encoded = buffer("dit.encoded_lq", RAD_BF16, cap * 4, 16, RAD_BUF_PERSIST);
+    auto* reflected = buffer("vae.reflected_rgb", RAD_F32, cap * 256, 3, RAD_BUF_PERSIST);
+    RadVideoGenBatch clip{};
+    clip.enc_pixels = pixels.data();
+    clip.enc_width = w;
+    clip.enc_height = h;
+    clip.n_steps = 1;
+    std::array<int32_t, 25> descriptor{};
+    clip.enc_geom_d = descriptor.data();
+    clip.n_chunks = 1;
+    RadBatch batch{};
+    batch.vgen_b = &clip;
+    batch.gen = RAD_GEN_PASS_VENCODE;
+    auto run = [&] { return ctx.run_step(&batch) >= 0 && ctx.quiesce() >= 0; };
+    for (int n : {1, 2, 5, original}) {
+        clip.geom.frames = n;
+        const int64_t shape[] = {n, h, w, 3};
+        if (!geometry || geometry(RAD_GEN_PASS_VENCODE, shape, descriptor.data(), descriptor.size()) != 25) return 1;
+        clip.enc_frames = descriptor[23];
+        std::copy_n(bytes.data(), n * plane, pixels.data());
+        for (int i = n; i < clip.enc_frames; ++i)
+            std::copy_n(pixels.data() + (n - 1) * plane, plane, pixels.data() + i * plane);
+        if (!run()) return 1;
+        const int t = 1 + (n + 2) / 4;
+        if (descriptor[0] != n || descriptor[24] != t || descriptor[23] != 4 * t - 3) return 1;
+        const size_t encoded_bytes = t * (h / 8) * (w / 8) * 16 * sizeof(uint16_t);
+        if (!save("encoded-" + std::to_string(n) + ".bf16", encoded, encoded_bytes)) return 1;
+        if ((n == 2 || n == original) &&
+            !save("pad-" + std::to_string(n) + ".f32", reflected, (4 * t - 3) * plane * sizeof(float))) return 1;
+    }
+    auto* hidden = buffer("fixture.post_transformer", RAD_BF16, cap, 2560, RAD_BUF_PERSIST);
+    auto* projected = buffer("fixture.projected", RAD_BF16, cap, 2560, RAD_BUF_PERSIST);
+    auto* noise = buffer("dit.x_t", RAD_BF16, cap * 4, 16, RAD_BUF_PERSIST);
+    auto* endpoint = buffer("dit.denoised_latent", RAD_BF16, cap * 4, 16, RAD_BUF_PERSIST);
+    auto* velocity = buffer("dit.vid_sample", RAD_BF16, cap * 4, 16, RAD_BUF_TRANSIENT);
+    auto* timestep = static_cast<uint16_t*>(buffer("dit.timestep", RAD_BF16, 1, 0, RAD_BUF_PERSIST));
+    auto* grid = static_cast<int32_t*>(buffer("dit.latent_grid", RAD_I32, 3, 0, RAD_BUF_PERSIST));
+    auto* head_grid = static_cast<int32_t*>(buffer("dit.vid_out.patch_grid", RAD_I32, 3, 0, RAD_BUF_PERSIST));
+    constexpr size_t hidden_bytes = patches * 2560 * sizeof(uint16_t);
+    if (!noise || !load("post-transformer.bf16", hidden, hidden_bytes)) return 1;
+    std::array<uint32_t, 2> seed{519, 0};
+    clip.seed = seed.data();
+    clip.geom.lat_frames = latent_frames;
+    clip.geom.lat_h = h / 8;
+    clip.geom.lat_w = w / 8;
+    clip.geom.n_text = 5;
+    batch.n_tok = patches + clip.geom.n_text;
+    batch.gen = RAD_GEN_PASS_VSTEP;
+    ++clip.geom.lat_frames;
+    if (ctx.run_step(&batch) >= 0) return 1;
+    --clip.geom.lat_frames;
+    if (!run() || !save("native-noise.bf16", noise, latent_bytes) ||
+        !save("native-endpoint.bf16", endpoint, latent_bytes) || !save("native-projected.bf16", projected, hidden_bytes))
+        return 1;
+    std::array<char, latent_bytes> first;
+    std::memcpy(first.data(), noise, latent_bytes);
+    if (!run() || std::memcmp(first.data(), noise, latent_bytes)) return 1;
+    ++seed[1];
+    if (!run() || !std::memcmp(first.data(), noise, latent_bytes)) return 1;
+    clip.seed = nullptr;
+    if (!load("shared-noise.bf16", noise, latent_bytes) || !run()) return 1;
+    if (!timestep || *timestep != rad_f32_to_bf16(1000) ||
+        !grid || grid[0] != latent_frames || grid[1] != h / 8 || grid[2] != w / 8 ||
+        !head_grid || head_grid[0] != latent_frames || head_grid[1] != h / 16 || head_grid[2] != w / 16) return 1;
+    if (!save("velocity.bf16", velocity, latent_bytes) || !save("endpoint.bf16", endpoint, latent_bytes) ||
+        !save("projected.bf16", projected, hidden_bytes)) return 1;
+    auto* rgb = static_cast<uint8_t*>(buffer("vae.rgb8", RAD_U8, cap * 1024, 3, RAD_BUF_PERSIST));
+    auto* decoded = buffer("vae.decoder.rgb", RAD_BF16, cap * 1024, 3, RAD_BUF_TRANSIENT);
+    if (!rgb) return 1;
+    std::fill_n(rgb, padded * plane, 0xa5);
+    batch.gen = RAD_GEN_PASS_VDECODE;
+    clip.n_frames_out = original;
+    if (!run() || !save("trim.rgb", rgb, original * plane) ||
+        !save("decoded.bf16", decoded, padded * plane * sizeof(uint16_t)) ||
+        !std::all_of(rgb + original * plane, rgb + padded * plane, [](uint8_t b) { return b == 0xa5; })) return 1;
+    clip.n_frames_out = padded;
+    if (ctx.run_step(&batch) >= 0) return 1;
+    clip.n_frames_out = original;
+    clip.chunk = 1;
+    clip.n_chunks = 2;
+    return ctx.run_step(&batch) < 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const bool sampler = argc == 5 && std::strcmp(argv[4], "--sampler") == 0;
     const bool head = argc == 5 && std::strcmp(argv[4], "--visual-head") == 0;
     const bool temporal = argc == 5 && std::strcmp(argv[4], "--temporal-upsample") == 0;
     const bool video_decoder = argc == 5 && std::strcmp(argv[4], "--temporal-decoder") == 0;
+    const bool video_sampler = argc == 5 && std::strcmp(argv[4], "--temporal-sampler") == 0;
     const bool video_vae = argc == 5 && std::strcmp(argv[4], "--temporal-vae") == 0;
-    if (argc != 4 && !video_vae && !sampler && !head && !temporal && !video_decoder) return 2;
+    if (argc != 4 && !video_sampler && !video_vae && !sampler && !head && !temporal && !video_decoder) return 2;
     const std::filesystem::path fixture = argv[3];
     RadDeviceProps props{};
     if (rad_dev_props(0, &props) < 0 || !props.is_host_backend) return 2;
@@ -89,7 +189,8 @@ int main(int argc, char** argv) {
     if (model.open(argv[1]) < 0) return 1;
     LoadedPlugins plugins;
     const char* arch = "seedvr2_still_vae";
-    if (video_vae) arch = "seedvr2_temporal_vae_fixture";
+    if (video_sampler) arch = "seedvr2_temporal_sampler_fixture";
+    else if (video_vae) arch = "seedvr2_temporal_vae_fixture";
     else if (video_decoder) arch = "seedvr2_temporal_decoder_fixture";
     else if (temporal) arch = "seedvr2_temporal_upsample_fixture";
     else if (head) arch = "seedvr2_visual_head_fixture";
@@ -101,7 +202,7 @@ int main(int argc, char** argv) {
     RadBuildCtx build{};
     const int clip_frames = video_decoder ? 3 : 5, clip_height = 2, clip_width = video_decoder ? 2 : 3;
     const int clip_capacity = clip_frames * clip_height * clip_width;
-    build.max_tok = video_vae ? 9 : video_decoder ? clip_capacity / 4 : temporal ? clip_capacity : max_patches;
+    build.max_tok = video_sampler ? 18 : video_vae ? 9 : video_decoder ? clip_capacity / 4 : temporal ? clip_capacity : max_patches;
     build.world_size = 1;
     build.scope = "";
     ContainerMeta meta(model);
@@ -129,6 +230,7 @@ int main(int argc, char** argv) {
         }
         return nullptr;
     };
+    if (video_sampler) return check_video_sampler(ctx, fixture, build.max_tok, buffer, rad_tools_encode_geom(plugins));
     if (video_vae) return check_video_vae(ctx, fixture, build.max_tok, buffer);
     if (temporal || video_decoder) {
         const int input_channels = video_decoder ? 16 : 512, output_channels = video_decoder ? 3 : 512;

@@ -72,16 +72,15 @@ static int validate(RadCtx* c, const RadBatch* batch) {
     return RAD_OK;
 }
 
-static int project(RadCtx* c, const RadBatch* batch) {
-    RAD_ARCH_TRY(validate(c, batch));
+static int project_volume(RadCtx* c, int frames, int h, int w) {
     auto& m = models[rad_slot(c)];
-    const auto* tile = batch->gen_b;
-    const int64_t rows = batch->n_tok;
-    // The still driver completes one tile before starting another. Keep the upload source
-    // alive through that tile's kernels; the s8 VAE makes one voxel row per 8x8 pixels.
-    m.host_grid[0] = 1;
-    m.host_grid[1] = tile->dec_height / vae_stride;
-    m.host_grid[2] = tile->dec_width / vae_stride;
+    if (frames < 1 || h < 2 || w < 2 || h % 2 || w % 2 ||
+        int64_t(h / 2) * (w / 2) > m.capacity / frames)
+        return rad_step_fail(c, "SeedVR2 conditioner requires an even latent grid within patch capacity");
+    const int64_t rows = int64_t(frames) * (h / 2) * (w / 2);
+    m.host_grid[0] = frames;
+    m.host_grid[1] = h;
+    m.host_grid[2] = w;
     if (rad_memcpy_async(rad_buf_ptr(c, m.grid), m.host_grid, sizeof(m.host_grid), rad_stream(c)) < 0) {
         return rad_step_fail(c, "SeedVR2 latent grid upload failed");
     }
@@ -97,5 +96,11 @@ static int project(RadCtx* c, const RadBatch* batch) {
                     brows(m.packed, rows)));
     return RAD_ISSUE_N(c, m.project, rows, brows(m.packed, rows), RAD_W(m.weight), RAD_W(m.bias),
                 RAD_NONE, brows(m.output, rows));
+}
+
+static int project(RadCtx* c, const RadBatch* batch) {
+    RAD_ARCH_TRY(validate(c, batch));
+    const auto* tile = batch->gen_b;
+    return project_volume(c, 1, tile->dec_height / vae_stride, tile->dec_width / vae_stride);
 }
 } // namespace seedvr2_patch_input

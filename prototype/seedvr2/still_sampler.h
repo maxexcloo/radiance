@@ -52,43 +52,49 @@ static int declare_endpoint(RadBuilder* b, const RadBuildCtx* ctx, rad_buf veloc
     return s.coefficient && s.update ? RAD_OK : RAD_E_NOKERNEL;
 }
 
-static int draw_noise(RadCtx* c, const RadBatch* batch) {
-    RAD_ARCH_TRY(seedvr2_patch_input::validate(c, batch));
-    if (!batch->gen_b->seed) return rad_step_fail(c, "SeedVR2 noise requires a 64-bit image seed");
+static int draw_noise(RadCtx* c, int32_t rows, const uint32_t* seed) {
+    if (!seed) return rad_step_fail(c, "SeedVR2 noise requires a 64-bit seed");
     const auto slot = rad_slot(c);
     auto& s = samplers[slot];
     const auto& p = seedvr2_patch_input::models[slot];
-    const int32_t rows = 4 * batch->n_tok;
     s.host_control[0] = RAD_GEN_F_FIRST;
-    s.host_control[1] = 0;    // single still, lane zero
+    s.host_control[1] = 0;    // one source, lane zero
     s.host_control[2] = 0;
     s.host_control[3] = rows;
     auto* control = static_cast<int32_t*>(rad_buf_ptr(c, s.control));
     if (rad_memcpy_async(control, s.host_control, sizeof(s.host_control), rad_stream(c)) < 0)
         return rad_step_fail(c, "SeedVR2 sampler control upload failed");
-    return RAD_ISSUE_N(c, s.draw, rows, praw(control, RAD_I32, 1), praw(batch->gen_b->seed, RAD_U32, 2),
+    return RAD_ISSUE_N(c, s.draw, rows, praw(control, RAD_I32, 1), praw(seed, RAD_U32, 2),
                        praw(control + 1, RAD_I32, 1), praw(control + 2, RAD_I32, 2), RAD_B(p.noise));
 }
 
-static int condition(RadCtx* c, const RadBatch* batch) {
-    RAD_ARCH_TRY(seedvr2_patch_input::project(c, batch));
+static int issue_timestep(RadCtx* c) {
     const auto& s = samplers[rad_slot(c)];
     return RAD_ISSUE_N(c, s.time, 1, RAD_B(s.timestep));
 }
 
+static int condition(RadCtx* c, const RadBatch* batch) {
+    RAD_ARCH_TRY(seedvr2_patch_input::project(c, batch));
+    return issue_timestep(c);
+}
+
 static int begin(RadCtx* c, const RadBatch* batch) {
-    RAD_ARCH_TRY(draw_noise(c, batch));
+    RAD_ARCH_TRY(seedvr2_patch_input::validate(c, batch));
+    RAD_ARCH_TRY(draw_noise(c, 4 * batch->n_tok, batch->gen_b->seed));
     return condition(c, batch);
+}
+
+static int finish_volume(RadCtx* c, int64_t rows) {
+    const auto slot = rad_slot(c);
+    const auto& s = samplers[slot];
+    const auto& p = seedvr2_patch_input::models[slot];
+    RAD_ARCH_TRY(RAD_ISSUE_N(c, s.coefficient, rows, brows(s.minus_one, rows)));
+    return RAD_ISSUE_N(c, s.update, rows, brows(s.velocity, rows), brows(s.minus_one, rows),
+                       brows(p.noise, rows), brows(s.denoised, rows));
 }
 
 static int finish(RadCtx* c, const RadBatch* batch) {
     RAD_ARCH_TRY(seedvr2_patch_input::validate(c, batch));
-    const auto slot = rad_slot(c);
-    const auto& s = samplers[slot];
-    const auto& p = seedvr2_patch_input::models[slot];
-    const int64_t rows = 4LL * batch->n_tok;
-    RAD_ARCH_TRY(RAD_ISSUE_N(c, s.coefficient, rows, brows(s.minus_one, rows)));
-    return RAD_ISSUE_N(c, s.update, rows, brows(s.velocity, rows), brows(s.minus_one, rows),
-                       brows(p.noise, rows), brows(s.denoised, rows));
+    return finish_volume(c, 4LL * batch->n_tok);
 }
 } // namespace seedvr2_still_sampler
