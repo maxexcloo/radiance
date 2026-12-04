@@ -17,6 +17,16 @@ extern "C" long long rad_meta_geti(const RadModelMeta* meta, const char* name, l
     const auto& b = *reinterpret_cast<const RadBuilder*>(meta);
     if (!std::strcmp(name, "imagesr.vae_only")) return b.layers == 0;
     if (!std::strcmp(name, "transformer.num_visual_blocks")) return b.layers;
+    if (!std::strcmp(name, "transformer.imagesr_timestep_row_x1")) return 6;
+    if (!std::strcmp(name, "transformer.imagesr_timestep_row_x2")) return 12;
+    if (!std::strcmp(name, "transformer.imagesr_timestep_row_x4")) return 19;
+    return fallback;
+}
+
+extern "C" double rad_meta_getf(const RadModelMeta*, const char* name, double fallback) {
+    if (!std::strcmp(name, "transformer.imagesr_timestep_x1")) return 0.05;
+    if (!std::strcmp(name, "transformer.imagesr_timestep_x2")) return 0.15;
+    if (!std::strcmp(name, "transformer.imagesr_timestep_x4")) return 0.244;
     return fallback;
 }
 
@@ -94,7 +104,7 @@ extern "C" int rad_issue(RadCtx*, rad_op op, const RadOperand* operands, int cou
 }
 
 int main(int argc, char** argv) {
-    if (argc != 5) return 2;
+    if (argc != 5 && argc != 6) return 2;
     void* plugin = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!plugin) { std::fprintf(stderr, "%s\n", dlerror()); return 1; }
     auto declare = reinterpret_cast<decltype(&rad_arch_declare)>(dlsym(plugin, "rad_arch_declare"));
@@ -117,6 +127,9 @@ int main(int argc, char** argv) {
     tile.img_cu = bounds;
     tile.dec_height = h;
     tile.dec_width = w;
+    int32_t factor = argc == 6 ? std::atoi(argv[5]) : 1;
+    batch.n_plugin_words = 1;
+    batch.plugin_words_h = &factor;
     batch.gen_b = &tile;
     batch.cu_seqlens = bounds;
     batch.gen = RAD_GEN_PASS_COND;

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <arch/rad_vae2d.h>
 
+#include <algorithm>
+#include <array>
+#include <limits>
+
 namespace imagesr {
 using namespace rad::arch;
 
@@ -10,8 +14,24 @@ constexpr int64_t channels[] = {128, 256, 512, 512};
 #endif
 constexpr int64_t tile = IMAGESR_FIT_TILE, latent_side = tile / 8, patch_side = latent_side / 2;
 constexpr int64_t z = 16, tokens = patch_side * patch_side, dim = 2560, ff = 10240;
-constexpr int64_t head_dim = 128, heads = dim / head_dim, timestep_row = 6;
-constexpr float timestep = 0.05f, scaling_factor = 0.3611f;
+constexpr int64_t head_dim = 128, heads = dim / head_dim;
+constexpr float scaling_factor = 0.3611f;
+constexpr std::array factors{1, 2, 4};
+
+struct Scale {
+    int row;
+    double timestep;
+};
+
+struct BlockModulation {
+    rad_weight modulation{}, cross_bias{};
+    rad_op attn_mod{}, ff_mod{}, attn_res{}, ff_res{};
+};
+
+struct OutputModulation {
+    rad_weight weight{};
+    rad_op norm{}, correction{};
+};
 
 struct Linear {
     rad_op op{};
@@ -21,8 +41,9 @@ struct Linear {
 
 struct Block {
     Linear query, key, value, attention_out, ff_in, ff_out;
-    rad_weight modulation{}, cross_bias{}, qnorm{}, knorm{};
-    rad_op attn_mod{}, ff_mod{}, rotary{}, attention{}, attn_res{}, ff_res{}, gelu{};
+    std::array<BlockModulation, factors.size()> scales;
+    rad_weight qnorm{}, knorm{};
+    rad_op rotary{}, attention{}, gelu{};
     rad_buf attn_input{}, ff_input{}, attn_value{}, activation{};
 };
 
@@ -73,10 +94,9 @@ struct Model {
     AutoencoderPath encoder, decoder;
     VImg moments, pixels;
     rad_buf enc_cu{}, dec_cu{}, latent{}, patches{}, updated{}, rgb{};
-    rad_op enc_bounds{}, dec_bounds{}, mode{}, pack{}, correction{}, quantise{};
+    rad_op enc_bounds{}, dec_bounds{}, mode{}, pack{}, quantise{};
     Linear embed, output;
-    rad_weight output_mod{};
-    rad_op output_norm{};
+    std::array<OutputModulation, factors.size()> scales;
     rad_buf output_input{};
     std::vector<Block> blocks;
 };
@@ -90,9 +110,9 @@ static rad_weight weight(RadBuilder* b, const char* name, int dtype,
 }
 
 static rad_weight table_row(RadBuilder* b, Names& names, const char* from,
-                            int dtype, int64_t width, int layer) {
-    const char* name = names.f("%s.x1", from);
-    if (map_rows(b, name, {{from, timestep_row, 1}}) < 0) return RAD_NULL_HANDLE;
+                            int dtype, int64_t width, int layer, int factor, int row) {
+    const char* name = names.f("%s.x%d", from, factor);
+    if (map_rows(b, name, {{from, row, 1}}) < 0) return RAD_NULL_HANDLE;
     return decl_w(b, name, dtype, {1, width}, RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_layer(layer));
 }
 
@@ -198,7 +218,8 @@ static rad_op residual(RadBuilder* b, rad_buf x, rad_buf update, rad_weight modu
               {x, update}, {x});
 }
 
-static void declare_transformer(RadBuilder* b, Model& m, int layers) {
+static void declare_transformer(RadBuilder* b, Model& m, int layers,
+                                const std::array<Scale, factors.size()>& scales) {
     Names& n = m.names;
     m.patches = decl_b(b, "imagesr.patches", RAD_BF16, {tokens, 4 * z});
     m.pack = rw(b, RAD_OP(b, "imagesr_pack",
@@ -211,10 +232,15 @@ static void declare_transformer(RadBuilder* b, Model& m, int layers) {
         Block& l = m.blocks[i];
         const int group = i + 1;
         const auto prefix = n.f("transformer.visual_transformer_blocks.%d", i);
-        l.modulation = table_row(b, n, n.f("%s.visual_modulation_table", prefix), RAD_BF16, 6 * dim, group);
-        l.cross_bias = table_row(b, n, n.f("%s.xattn_bias_table", prefix), RAD_F32, dim, group);
         l.attn_input = decl_b(b, n.f("%s.attn_input", prefix), RAD_BF16, {tokens, dim});
-        l.attn_mod = ada_norm(b, x, l.attn_input, l.modulation, 0, 6);
+        for (size_t si = 0; si < scales.size(); ++si) {
+            BlockModulation& mod = l.scales[si];
+            mod.modulation = table_row(b, n, n.f("%s.visual_modulation_table", prefix),
+                                       RAD_BF16, 6 * dim, group, factors[si], scales[si].row);
+            mod.cross_bias = table_row(b, n, n.f("%s.xattn_bias_table", prefix),
+                                       RAD_F32, dim, group, factors[si], scales[si].row);
+            mod.attn_mod = ada_norm(b, x, l.attn_input, mod.modulation, 0, 6);
+        }
         l.query = linear(b, n, n.f("%s.self_attention.to_query", prefix), l.attn_input, dim, dim, group, true);
         l.key = linear(b, n, n.f("%s.self_attention.to_key", prefix), l.attn_input, dim, dim, group, true);
         l.value = linear(b, n, n.f("%s.self_attention.to_value", prefix), l.attn_input, dim, dim, group, true);
@@ -230,25 +256,34 @@ static void declare_transformer(RadBuilder* b, Model& m, int layers) {
                                     RAD_INT("causal", 0), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS),
                          {l.query.out, l.key.out, l.value.out}, {l.attn_value});
         l.attention_out = linear(b, n, n.f("%s.self_attention.out_layer", prefix), l.attn_value, dim, dim, group, true);
-        l.attn_res = residual(b, x, l.attention_out.out, l.modulation, l.cross_bias, 2);
+        for (BlockModulation& mod : l.scales)
+            mod.attn_res = residual(b, x, l.attention_out.out, mod.modulation, mod.cross_bias, 2);
         l.ff_input = decl_b(b, n.f("%s.ff_input", prefix), RAD_BF16, {tokens, dim});
-        l.ff_mod = ada_norm(b, x, l.ff_input, l.modulation, 3, 6);
+        for (BlockModulation& mod : l.scales)
+            mod.ff_mod = ada_norm(b, x, l.ff_input, mod.modulation, 3, 6);
         l.ff_in = linear(b, n, n.f("%s.feed_forward.in_layer", prefix), l.ff_input, dim, ff, group, false);
         l.activation = decl_b(b, n.f("%s.gelu", prefix), RAD_BF16, {tokens, ff});
         l.gelu = rw(b, RAD_OP(b, "gelu", RAD_PARAMS(RAD_RANGE("M", 1, tokens), RAD_INT("n", ff),
                       RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS), {l.ff_in.out}, {l.activation});
         l.ff_out = linear(b, n, n.f("%s.feed_forward.out_layer", prefix), l.activation, ff, dim, group, false);
-        l.ff_res = residual(b, x, l.ff_out.out, l.modulation, RAD_NULL_HANDLE, 5);
+        for (BlockModulation& mod : l.scales)
+            mod.ff_res = residual(b, x, l.ff_out.out, mod.modulation, RAD_NULL_HANDLE, 5);
     }
-    // The converter precomputes this row from out_layer.modulation and time_embed_table.
-    m.output_mod = weight(b, "transformer.imagesr_output_mod_x1", RAD_BF16, {1, 2 * dim}, 51);
     m.output_input = decl_b(b, "imagesr.output_input", RAD_BF16, {tokens, dim});
-    m.output_norm = ada_norm(b, x, m.output_input, m.output_mod, 0, 2);
+    for (size_t si = 0; si < scales.size(); ++si) {
+        OutputModulation& mod = m.scales[si];
+        mod.weight = weight(b, n.f("transformer.imagesr_output_mod_x%d", factors[si]),
+                            RAD_BF16, {1, 2 * dim}, 51);
+        mod.norm = ada_norm(b, x, m.output_input, mod.weight, 0, 2);
+    }
     m.output = linear(b, n, "transformer.out_layer.out_layer", m.output_input, dim, 4 * z, 51, true);
-    m.correction = rw(b, RAD_OP(b, "imagesr_correct",
-                      RAD_PARAMS(RAD_INT("M", tokens), RAD_INT("c", z), RAD_INT("side", patch_side),
-                                 RAD_F64("t", timestep), RAD_F64("scale", scaling_factor)), RAD_NOWEIGHTS),
-                      {m.latent, m.output.out}, {m.updated});
+    for (size_t si = 0; si < scales.size(); ++si) {
+        OutputModulation& mod = m.scales[si];
+        mod.correction = rw(b, RAD_OP(b, "imagesr_correct",
+                            RAD_PARAMS(RAD_INT("M", tokens), RAD_INT("c", z), RAD_INT("side", patch_side),
+                                       RAD_F64("t", scales[si].timestep), RAD_F64("scale", scaling_factor)),
+                            RAD_NOWEIGHTS), {m.latent, m.output.out}, {m.updated});
+    }
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
@@ -257,8 +292,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m = Model{};
     m.updated = decl_b(b, "imagesr.corrected", RAD_BF16, {latent_side * latent_side, z}, RAD_BUF_PERSIST);
     declare_vae(b, m);
-    if (!rad_meta_geti(meta, "imagesr.vae_only", 0))
-        declare_transformer(b, m, rad_meta_geti(meta, "transformer.num_visual_blocks", 50));
+    if (!rad_meta_geti(meta, "imagesr.vae_only", 0)) {
+        std::array<Scale, factors.size()> scales;
+        for (size_t si = 0; si < scales.size(); ++si) {
+            const auto factor = factors[si];
+            const auto row = rad_meta_geti(meta, m.names.f("transformer.imagesr_timestep_row_x%d", factor), -1);
+            const auto timestep = rad_meta_getf(meta, m.names.f("transformer.imagesr_timestep_x%d", factor), 0);
+            if (row < 0 || row > std::numeric_limits<int>::max() || !(timestep > 0 && timestep <= 1)) return RAD_E_INVAL;
+            scales[si] = {static_cast<int>(row), timestep};
+        }
+        declare_transformer(b, m, rad_meta_geti(meta, "transformer.num_visual_blocks", 50), scales);
+    }
     declare_decoder(b, m);
 
     RadGeneratorDecl d{};
@@ -295,29 +339,31 @@ static void issue_linear(RadCtx* c, const Linear& l, rad_buf input) {
         RAD_ISSUE_N(c, l.op, tokens, RAD_B(input), RAD_W(l.w), RAD_B(l.out));
 }
 
-static void denoise(RadCtx* c, const Model& m, const int32_t* offsets) {
+static void denoise(RadCtx* c, const Model& m, const int32_t* offsets, size_t scale) {
     RAD_ISSUE_N(c, m.pack, tokens, RAD_B(m.latent), RAD_B(m.patches));
     issue_linear(c, m.embed, m.patches);
     const rad_buf x = m.embed.out;
     const RadOperand cu = RAD_P_T2(offsets, RAD_I32, 1, 2);
     for (const Block& l : m.blocks) {
-        RAD_ISSUE_N(c, l.attn_mod, tokens, RAD_B(x), RAD_W(l.modulation), RAD_B(l.attn_input));
+        const BlockModulation& mod = l.scales[scale];
+        RAD_ISSUE_N(c, mod.attn_mod, tokens, RAD_B(x), RAD_W(mod.modulation), RAD_B(l.attn_input));
         issue_linear(c, l.query, l.attn_input);
         issue_linear(c, l.key, l.attn_input);
         issue_linear(c, l.value, l.attn_input);
         RAD_ISSUE_N(c, l.rotary, tokens, RAD_B(l.query.out), RAD_B(l.key.out), RAD_W(l.qnorm), RAD_W(l.knorm));
         RAD_ISSUE_N(c, l.attention, tokens, RAD_B(l.query.out), RAD_B(l.key.out), RAD_B(l.value.out), cu, RAD_B(l.attn_value));
         issue_linear(c, l.attention_out, l.attn_value);
-        RAD_ISSUE_N(c, l.attn_res, tokens, RAD_B(l.attention_out.out), RAD_W(l.modulation), RAD_W(l.cross_bias), RAD_B(x));
-        RAD_ISSUE_N(c, l.ff_mod, tokens, RAD_B(x), RAD_W(l.modulation), RAD_B(l.ff_input));
+        RAD_ISSUE_N(c, mod.attn_res, tokens, RAD_B(l.attention_out.out), RAD_W(mod.modulation), RAD_W(mod.cross_bias), RAD_B(x));
+        RAD_ISSUE_N(c, mod.ff_mod, tokens, RAD_B(x), RAD_W(mod.modulation), RAD_B(l.ff_input));
         issue_linear(c, l.ff_in, l.ff_input);
         RAD_ISSUE_N(c, l.gelu, tokens, RAD_B(l.ff_in.out), RAD_B(l.activation));
         issue_linear(c, l.ff_out, l.activation);
-        RAD_ISSUE_N(c, l.ff_res, tokens, RAD_B(l.ff_out.out), RAD_W(l.modulation), RAD_NONE, RAD_B(x));
+        RAD_ISSUE_N(c, mod.ff_res, tokens, RAD_B(l.ff_out.out), RAD_W(mod.modulation), RAD_NONE, RAD_B(x));
     }
-    RAD_ISSUE_N(c, m.output_norm, tokens, RAD_B(x), RAD_W(m.output_mod), RAD_B(m.output_input));
+    const OutputModulation& mod = m.scales[scale];
+    RAD_ISSUE_N(c, mod.norm, tokens, RAD_B(x), RAD_W(mod.weight), RAD_B(m.output_input));
     issue_linear(c, m.output, m.output_input);
-    RAD_ISSUE_N(c, m.correction, tokens, RAD_B(m.latent), RAD_B(m.output.out), RAD_B(m.updated));
+    RAD_ISSUE_N(c, mod.correction, tokens, RAD_B(m.latent), RAD_B(m.output.out), RAD_B(m.updated));
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -338,7 +384,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
         m.encoder.run(c, h, w, RAD_B(m.enc_cu), g->px);
         RAD_ISSUE_N(c, m.mode, rows, bcol(m.moments.buf, 0, z, rows), brows(m.latent, rows));
     } else if (batch->gen == RAD_GEN_PASS_DENOISE && !m.blocks.empty()) {
-        denoise(c, m, g->img_cu);
+        const int factor = batch->plugin_words_h ? batch->plugin_words_h[0] : 1;
+        const auto scale = std::find(factors.begin(), factors.end(), factor);
+        if (scale == factors.end()) {
+            rad_step_fail(c, "ImageSR supports scale factors 1, 2 and 4");
+            return;
+        }
+        denoise(c, m, g->img_cu, scale - factors.begin());
     } else if (batch->gen == RAD_GEN_PASS_DECODE) {
         const int64_t h = g->dec_height, w = g->dec_width;
         const rad_buf input = m.blocks.empty() ? m.latent : m.updated;

@@ -84,20 +84,23 @@ def run(plugin, trace_tool, kernel_library, weights, fixture, transformer=None, 
         custom_op.argtypes = [c.c_char_p, c.POINTER(Args)]
         custom_op.restype = c.c_int
     expected = load_file(fixture)
+    factor = 1
     if dit and layers == 50:
+        with safe_open(fixture, framework="pt") as recording:
+            factor = int(recording.metadata()["factor"])
         tile = "tile.0."
         expected = {
             "input": (2 * expected[tile + "pixels"] - 1).bfloat16(),
             "mode": (expected[tile + "encoded"] / 0.3611).bfloat16(),
             "prediction": expected[tile + "prediction"],
             "decoder_input": (expected[tile + "corrected"] / 0.3611).bfloat16(),
-            "output_mod": load_file(output_mod)["imagesr_output_mod_x1"],
+            "output_mod": load_file(output_mod)[f"imagesr_output_mod_x{factor}"],
         }
     pixels = expected["input"][0].permute(1, 2, 0).contiguous()
     height, width, _ = pixels.shape
     bounds = torch.tensor([[0, height * width // 256]], dtype=torch.int32)
     trace = subprocess.check_output(
-        [trace_tool, plugin, str(layers if dit else 0), str(height), str(width)], text=True
+        [trace_tool, plugin, str(layers if dit else 0), str(height), str(width), str(factor)], text=True
     )
     operations, mapping, weight_tensors, names = {}, {}, {}, {}
     buffers, descriptors = {}, {}
@@ -126,7 +129,9 @@ def run(plugin, trace_tool, kernel_library, weights, fixture, transformer=None, 
                 key = int(key)
                 if kind == "weight":
                     source, start, count = mapping[name]
-                    if name == "transformer.imagesr_output_mod_x1":
+                    if name.startswith("transformer.imagesr_output_mod_x"):
+                        if name != f"transformer.imagesr_output_mod_x{factor}":
+                            continue
                         tensor = expected["output_mod"]
                     elif source.startswith("transformer."):
                         tensor = dit_file.get_tensor(source.removeprefix("transformer."))

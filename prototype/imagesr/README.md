@@ -2,8 +2,9 @@
 
 Out-of-tree architecture and reference-kernel plugins for Radiance v2.4.1
 (`fe12b49a610b6b7f57f747a84369441a258fabe3`, ABI 46). The prototype runs the
-FLUX.1 VAE and x1 Kandinsky transformer tile. `imagesr_trace` records the same
-ABI declarations and calls for independent CPU comparison.
+FLUX.1 VAE and Kandinsky transformer for x1, x2 and x4 tiles.
+`imagesr_trace` records the same ABI declarations and calls for independent
+CPU comparison. Pass the factor as the final argument to the trace tool.
 
 ## Build & Compare
 
@@ -31,7 +32,8 @@ and remain qualified against that CPU baseline.
   Radiance's host reference ops. Add `--transformer TRANSFORMER_WEIGHTS
   --custom-kernels IMAGESR_REF` for the one-block comparison.
 - `prepare_conversion.py WEIGHTS STAGING` stages a textless checkpoint for
-  `rad-convert` with `kandinsky-imagesr-bf16.recipe`. Use `--layers 1` for
+  `rad-convert` with `kandinsky-imagesr-bf16.recipe`. It stages the checkpoint's
+  timestep and output modulation for each factor. Use `--layers 1` for
   the reduced loopback test. Add the plugin build's `radiance_home` ahead of
   the installed home and pick `imagesr_ref,libref` for CPU validation.
 
@@ -48,5 +50,5 @@ synthetic seeded operands from the model's declarations.
 
 ```sh
 ROCR_VISIBLE_DEVICES=99 rad-kbench -m imagesr-full-x1.rad --kernels imagesr_ref,libref --ref imagesr_ref --op imagesr_ --max-tok 4096 --record imagesr-gfx1201.rkb
-rad-kbench --fixture imagesr-gfx1201.rkb --kernels imagesr_gfx1201,imagesr_ref --ref imagesr_ref --op imagesr_ --strict --all-rows
+rad-kbench --fixture imagesr-gfx1201.rkb --kernels imagesr_gfx1201,imagesr_ref --ref imagesr_ref --op imagesr_ --strict --all-rows --no-ref
 ```

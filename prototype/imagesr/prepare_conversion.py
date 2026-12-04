@@ -28,6 +28,14 @@ component = args.stage / "transformer"
 component.mkdir()
 config = json.loads((args.weights / "transformer/config.json").read_text())
 config["num_visual_blocks"] = args.layers
+pipeline = json.loads((args.weights / "model_index.json").read_text())
+scales = {}
+for factor in (1, 2, 4):
+    timestep = float(pipeline["one_step_t_by_factor"][str(factor)])
+    row = config["baked_timesteps"].index(timestep)
+    scales[factor] = row
+    config[f"imagesr_timestep_x{factor}"] = timestep
+    config[f"imagesr_timestep_row_x{factor}"] = row
 write_json(component / "config.json", config)
 # v2.4.1 reads typed dimensions from this component in a Diffusers import.
 # The textless tokenizer has one control token, and the component owns no weights.
@@ -59,10 +67,14 @@ with safe_open(shard, framework="pt") as file:
         for name in modulation.state_dict()
     }, assign=True)
     with torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16):
-        row = modulation(file.get_tensor("time_embed_table")[6:7]).contiguous()
+        time_embeddings = file.get_tensor("time_embed_table")
+        output_modulation = {
+            f"imagesr_output_mod_x{factor}": modulation(time_embeddings[row:row + 1]).contiguous()
+            for factor, row in scales.items()
+        }
 
 derived = "imagesr_output_mod.safetensors"
-save_file({"imagesr_output_mod_x1": row}, component / derived)
+save_file(output_modulation, component / derived)
 index = {name: base for name in keys}
-index["imagesr_output_mod_x1"] = derived
+index.update(dict.fromkeys(output_modulation, derived))
 write_json(component / "diffusion_pytorch_model.safetensors.index.json", {"weight_map": index})
