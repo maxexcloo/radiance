@@ -1,0 +1,34 @@
+"""Prepare block-zero MLP modulation and both packed SwiGLU input matrices."""
+import argparse
+from pathlib import Path
+
+import torch
+from safetensors import safe_open
+from safetensors.torch import save
+
+from prototype.seedvr2.prepare_block0_input import timestep, weight
+
+
+def convert(source, time_source, output):
+    with safe_open(time_source, framework="pt", device="cpu") as checkpoint:
+        time = timestep(checkpoint)[:, 1]
+    tensors = {}
+    with safe_open(source, framework="pt", device="cpu") as checkpoint:
+        for branch in ("vid", "txt"):
+            prefix = f"dit.block0.{branch}.mlp"
+            for index, mode in enumerate(("shift", "scale")):
+                learned = weight(checkpoint, f"blocks.0.ada.{branch}.mlp_{mode}", (2560,))
+                effective = time[:, index] + learned
+                tensors[f"{prefix}.{mode}"] = effective[None] if mode == "shift" else effective
+            matrices = [weight(checkpoint, f"blocks.0.mlp.{branch}.{proj}.weight", (6912, 2560))
+                        for proj in ("proj_in_gate", "proj_in")]
+            tensors[prefix + ".gate_up.weight"] = torch.cat(matrices)
+    with output.open("xb") as file:
+        file.write(save(tensors))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("source", "time_source", "output"):
+        parser.add_argument(name, type=Path)
+    convert(**vars(parser.parse_args()))

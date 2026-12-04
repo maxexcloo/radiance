@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "mmrope.h"
+#include "modulated_projection.h"
 
 namespace seedvr2_block0_residual {
 using namespace rad::arch;
@@ -13,13 +14,9 @@ struct Branch {
 
     int declare(RadBuilder* b, const char* prefix, int64_t rows, const char* input, const char* skip) {
         Names names(prefix);
-        const auto mapped = [b](const char* name, std::initializer_list<int64_t> shape) -> rad_weight {
-            if (map_copy(b, name, name) < 0) return RAD_NULL_HANDLE;
-            return decl_w(b, name, RAD_BF16, shape, RAD_ACCESS_PER_REQUEST, RAD_SHARD_NONE, grp_model());
-        };
-        weight = mapped(names.f("out.weight"), {hidden, hidden});
-        bias = mapped(names.f("out.bias"), {hidden});
-        gate = mapped(names.f("attn_gate"), {hidden});
+        weight = seedvr2::mapped_weight(b, names.f("out.weight"), {hidden, hidden});
+        bias = seedvr2::mapped_weight(b, names.f("out.bias"), {hidden});
+        gate = seedvr2::mapped_weight(b, names.f("attn_gate"), {hidden});
         attention = decl_b(b, input, RAD_BF16, {rows, hidden}, RAD_BUF_PERSIST);
         residual = decl_b(b, skip, RAD_BF16, {rows, hidden}, RAD_BUF_PERSIST);
         projected = decl_b(b, names.f("projected"), RAD_BF16, {rows, hidden});
