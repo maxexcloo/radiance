@@ -15,7 +15,8 @@ def launch(library, name, tensors, parameters):
     operands = (Tensor * len(tensors))(*(Tensor.wrap(t) for t in tensors))
     params = (Param * len(parameters))(*parameters)
     args = Args(operands, len(operands), params, len(params), None, 0, None, 0, 1, -1, 0)
-    kernel = getattr(library, f"ref_{name}")
+    symbol = "rope_rows" if name == "ds41_rope_rows" else name
+    kernel = getattr(library, f"ref_{symbol}")
     kernel.argtypes = [c.POINTER(Args), c.c_void_p]
     status = kernel(c.byref(args), None)
     if status:
@@ -32,7 +33,7 @@ def resolve_params(params, count, capacity):
             resolved.append(Param.parse(f"M={count}"))
         elif key == "value":
             resolved.append(Param(b"value", 4, 0, 0, None, float(value)))
-        elif key in ("mode", "tpad"):
+        elif key in ("form", "mode", "tpad"):
             resolved.append(Param(key.encode(), 2, 0, 0, value.encode(), 0))
         else:
             resolved.append(Param.parse(param))
@@ -66,14 +67,15 @@ def replay_ops(lines, library, converted, inputs, row_limits, pixels=None):
         elif kind == "upload":
             key, data = fields
             tensor = tensors["b", key]
-            tensor.copy_(torch.frombuffer(bytearray.fromhex(data), dtype=tensor.dtype).view_as(tensor))
+            uploaded = torch.frombuffer(bytearray.fromhex(data), dtype=tensor.dtype)
+            tensor.view(-1)[:uploaded.numel()].copy_(uploaded)
         elif kind == "op":
             key, name, *params = fields
             ops[key] = name, params
         elif kind == "issue":
             key, count, *operands = fields
             name, params = ops[key]
-            active, capacity = row_limits[name]
+            active, capacity = row_limits[key] if key in row_limits else row_limits[name]
             assert int(count) == active
             args = []
             for operand in operands:
@@ -85,14 +87,15 @@ def replay_ops(lines, library, converted, inputs, row_limits, pixels=None):
                     args.append(storage[:int(length) * cols].view(int(length), cols))
                     continue
                 tensor = tensors[form, key]
+                if cols:
+                    row, col = divmod(offset, tensor.shape[1])
+                    assert 0 <= row < tensor.shape[0] and col + cols <= tensor.shape[1]
+                    tensor = tensor[row:, col:col + cols]
+                else:
+                    assert offset == 0
                 if int(length):
                     assert 0 < int(length) <= tensor.shape[0]
                     tensor = tensor[:int(length)]
-                if cols:
-                    assert 0 <= offset and offset + cols <= tensor.shape[1]
-                    tensor = tensor[:, offset:offset + cols]
-                else:
-                    assert offset == 0
                 args.append(tensor)
             launch(library, name, args, resolve_params(params, count, capacity))
             issued.append(name)
