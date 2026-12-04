@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vae_blocks.h"
-#include <arch/rad_vae2d.h>
+#include "vae_attention.h"
 
 // Embed the standalone projection graph. Only the composed architecture registers an ABI entry point.
 #pragma push_macro("RAD_ARCH_PLUGIN")
@@ -14,9 +14,8 @@ using namespace seedvr2_vae;
 
 struct Bottleneck {
     Residual first, second;
-    Vae attention;
-    rad_buf bounds, attended, encoded;
-    int32_t host_bounds[2];
+    FrameAttention attention;
+    rad_buf encoded;
     bool conditioned;
     Layer moments;
     rad_weight factor;
@@ -38,26 +37,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(declare_residual(b, tail.first, "vae.encoder.mid_block.resnets.0",
                                   ch, ch, rows, e.stats, last.grid, input));
 
+    RAD_ARCH_TRY(declare_attention(b, tail.attention, "vae.encoder.mid_block", ch, rows, input));
     Names names;
-    auto& a = tail.attention;
-    a = Vae{};
-    a.b = b;
-    a.nm = &names;
-    a.scope = "vae.encoder.mid_block";
-    a.base_px = rows;
-    a.first_group = grp_model().layer;
-    tail.bounds = decl_b(b, names.f("%s.frame_bounds", a.scope), RAD_I32, {2}, RAD_BUF_PERSIST);
-    if (!tail.bounds) return RAD_E_INVAL;
-    tail.attended = a.attention_gn({input, ch, 0}, "vae.encoder.mid_block.attentions.0", groups, 1e-6).buf;
-    for (const auto& op : a.ops)
-        if (!op.op || !op.y.buf || ((op.kind == VOp::LIN || op.kind == VOp::GNORM) && (!op.w || !op.b)))
-            return RAD_E_INVAL;
-    if (!a.gn_stats) return RAD_E_INVAL;
-    RAD_ARCH_TRY(a.attn_reads(tail.bounds));
-    a.nm = nullptr;
-    a.b = nullptr;
-
-    input = tail.attended;
     RAD_ARCH_TRY(declare_residual(b, tail.second, "vae.encoder.mid_block.resnets.1",
                                   ch, ch, rows, e.stats, last.grid, input));
     RAD_ARCH_TRY(declare_layer(b, tail.moments, names, "vae.encoder.conv_norm_out", "vae.encoder.conv_out",
@@ -91,14 +72,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     const int h = last.shape[1], w = last.shape[2], rows = h * w;
     rad_buf input = last.output;
     if (issue_residual(c, tail.first, e.stats, last.grid, rows, input) < 0) return;
-    tail.host_bounds[0] = 0;
-    tail.host_bounds[1] = rows;
-    if (rad_memcpy_async(rad_buf_ptr(c, tail.bounds), tail.host_bounds, sizeof(tail.host_bounds), rad_stream(c)) < 0) {
-        rad_step_fail(c, "SeedVR2 VAE attention frame bounds upload failed");
-        return;
-    }
-    tail.attention.issue(c, h, w, RAD_B(tail.bounds), nullptr);
-    input = tail.attended;
+    if (issue_attention(c, tail.attention, h, w, input) < 0) return;
     if (issue_residual(c, tail.second, e.stats, last.grid, rows, input) < 0) return;
     if (issue_layer(c, tail.moments, e.stats, last.grid, rows, input) < 0) return;
     // The deterministic posterior mode is the first half of [mean | log variance].

@@ -97,9 +97,8 @@ def check_stride(library, params, weights, prefix, frame, dw, db, cap):
     compare(prefix + " three-frame stride", actual, ref.permute(1, 2, 3, 0).reshape_as(actual), 0.0005)
 
 
-def attention(file, x):
+def attention(file, x, prefix="encoder.mid_block.attentions.0"):
     dtype = x.dtype
-    prefix = "encoder.mid_block.attentions.0"
     ch, h, w = x.shape
     norm = F.group_norm(x[None].float(), 32, *rounded_params(file, f"{prefix}.group_norm", dtype), eps=1e-6)
     seq = norm.to(dtype).flatten(2).transpose(1, 2).float()

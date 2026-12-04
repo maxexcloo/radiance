@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "vae_residual.h"
+#include "vae_attention.h"
+#include "vae_upsample.h"
 
 namespace seedvr2_vae_decoder_input {
 using namespace seedvr2_vae;
 
 constexpr int latent_channels = 16, features = 512;
+constexpr int widths[] = {512, 512, 256, 128};
+struct UpBlock {
+    Residual blocks[3];
+    Upsample up;
+};
 struct Decoder {
     int64_t capacity;
     rad_buf latent, scaled, grid, stem, stats;
-    Residual first;
+    UpBlock levels[std::size(widths)];
+    Layer output;
+    Residual first, second;
+    FrameAttention attention;
     int32_t shape[3];
     rad_weight inverse, kernel, bias;
     rad_op scale, conv;
@@ -40,8 +49,33 @@ static int declare(RadBuilder* b, const RadModelMeta*, const RadBuildCtx* ctx) {
     d.stats = decl_b(b, "vae.decoder.group_stats", RAD_F32, {1, groups * (2 + 3 * 1024)});
     if (!d.stats) return RAD_E_INVAL;
     rad_buf input = d.stem;
-    return declare_residual(b, d.first, "vae.decoder.mid_block.resnets.0",
-                            features, features, d.capacity, d.stats, d.grid, input);
+    RAD_ARCH_TRY(declare_residual(b, d.first, "vae.decoder.mid_block.resnets.0",
+                            features, features, d.capacity, d.stats, d.grid, input));
+    RAD_ARCH_TRY(declare_attention(b, d.attention, "vae.decoder.mid_block", features, d.capacity, input));
+    RAD_ARCH_TRY(declare_residual(b, d.second, "vae.decoder.mid_block.resnets.1",
+                            features, features, d.capacity, d.stats, d.grid, input));
+    Names names;
+    int64_t cap = d.capacity;
+    rad_buf grid = d.grid;
+    int cin = features;
+    for (size_t i = 0; i < std::size(widths); ++i) {
+        const int ch = widths[i];
+        auto& level = d.levels[i];
+        const auto scope = names.f("vae.decoder.up_blocks.%zu", i);
+        const bool upsample = i + 1 < std::size(widths);
+        if (cap > 0xffff0000LL / (2 * (upsample ? ch * 4 : cin))) return RAD_E_SHAPE;
+        for (int j = 0; j < 3; ++j) {
+            RAD_ARCH_TRY(declare_residual(b, level.blocks[j], names.f("%s.resnets.%d", scope, j),
+                                         cin, ch, cap, d.stats, grid, input));
+            cin = ch;
+        }
+        if (!upsample) break;
+        RAD_ARCH_TRY(declare_upsample(b, level.up, names.f("%s.upsamplers.0", scope), ch, cap, grid, input));
+        cap *= 4;
+        grid = level.up.grid;
+    }
+    return declare_layer(b, d.output, names, "vae.decoder.conv_norm_out", "vae.decoder.conv_out",
+                         "vae.decoder.final_act", "vae.decoder.rgb", cin, 3, cap, d.stats, grid, input);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -69,8 +103,23 @@ static void step(RadCtx* c, const RadBatch* batch) {
     if (RAD_ISSUE_N(c, d.conv, rows, brows(d.scaled, rows), RAD_W(d.kernel), RAD_W(d.bias),
                     RAD_B(d.grid), RAD_NONE, brows(d.stem, rows)) < 0) return;
     rad_buf input = d.stem;
-    issue_residual(c, d.first, d.stats, d.grid, rows, input);
+    if (issue_residual(c, d.first, d.stats, d.grid, rows, input) < 0) return;
+    if (issue_attention(c, d.attention, h, w, input) < 0) return;
+    if (issue_residual(c, d.second, d.stats, d.grid, rows, input) < 0) return;
+    int height = h, width = w;
+    rad_buf grid = d.grid;
+    for (size_t i = 0; i < std::size(widths); ++i) {
+        auto& level = d.levels[i];
+        for (const auto& block : level.blocks)
+            if (issue_residual(c, block, d.stats, grid, int64_t(height) * width, input) < 0) return;
+        if (i + 1 == std::size(widths)) break;
+        if (issue_upsample(c, level.up, grid, height, width, input) < 0) return;
+        grid = level.up.grid;
+        height *= 2;
+        width *= 2;
+    }
+    issue_layer(c, d.output, d.stats, grid, int64_t(height) * width, input);
 }
 } // namespace seedvr2_vae_decoder_input
 RAD_ARCH_MULTI_INSTANCE()
-RAD_ARCH_PLUGIN(seedvr2_vae_decoder_input, "seedvr2_vae_decoder_input", "", "0.1", "SeedVR2 s8 causal decoder input")
+RAD_ARCH_PLUGIN(seedvr2_vae_decoder_input, "seedvr2_vae_decoder_input", "", "0.1", "SeedVR2 s8 still decoder")

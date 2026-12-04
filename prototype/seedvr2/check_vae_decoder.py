@@ -5,12 +5,36 @@ import subprocess
 from pathlib import Path
 
 import torch
+import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import load_file
 
 from prototype.seedvr2.check_patch_input import launch, replay_ops, resolve_params
-from prototype.seedvr2.check_vae_encoder import compare, residual
+from prototype.seedvr2.check_vae_encoder import (
+    attention,
+    compare,
+    native_frame,
+    norm_silu,
+    residual,
+)
 from prototype.seedvr2.check_vae_stem import causal_conv, rounded_params
+
+
+def shuffle(file, prefix, x, st):
+    ch, h, w = x.shape
+    weight, bias = rounded_params(file, prefix + ".upscale_conv", x.dtype)
+    packed = F.conv3d(x[None, :, None].float(), weight, bias)[0].to(x.dtype)
+    # (y, x, t, c) channels unfold into (t, h*y, w*x). A fresh clip keeps frame zero and drops frame one.
+    clip = packed.reshape(2, 2, st, ch, h, w).permute(3, 2, 4, 0, 5, 1).reshape(ch, st, h * 2, w * 2)
+    kept = torch.cat([clip[:, :1], clip[:, st:]], dim=1)
+    if st == 2:
+        assert not torch.equal(kept, clip[:, 1:])
+    return kept
+
+
+def upsample(file, prefix, x, st):
+    kept = shuffle(file, prefix, x, st)
+    return causal_conv(kept, *rounded_params(file, prefix + ".conv", x.dtype))[:, 0].to(x.dtype)
 
 
 def check(source, shard, libref, trace, plugin, fixture_dir=None):
@@ -29,9 +53,32 @@ def check(source, shard, libref, trace, plugin, fixture_dir=None):
     library = ctypes.CDLL(str(libref.resolve()))
     weights = load_file(shard)
     ops = ["scale", "conv3d_ndhwc"] + ["group_norm", "silu", "conv3d_ndhwc"] * 2
-    names, issued = replay_ops(lines, library, weights, {"dit.denoised_latent": latent},
-                               dict.fromkeys(ops, (rows, cap)))
-    assert issued == ops and names["vae.decoder.grid"].tolist() == [1, h, w]
+    ops += ["group_norm", "gemm_nt_bias", "gemm_nt_bias", "gemm_nt_bias", "attn_dense", "gemm_nt_bias", "add"]
+    ops += ["group_norm", "silu", "conv3d_ndhwc"] * 2
+    schedule = [(name, rows) for name in ops]
+    extent = rows
+    for i in range(4):
+        if i in (2, 3):
+            schedule.append(("gemm_nt_bias", extent))
+        schedule.extend((name, extent) for name in ["group_norm", "silu", "conv3d_ndhwc"] * 6)
+        if i == 3:
+            break
+        schedule.extend([("gemm_nt_bias", extent), ("d2s3d", extent), ("conv3d_ndhwc", 4 * extent)])
+        extent *= 4
+
+    schedule.extend((name, extent) for name in ["group_norm", "silu", "conv3d_ndhwc"])
+
+    class IssueRows:
+        def __init__(self):
+            self.pending = iter(schedule)
+
+        def __getitem__(self, key):
+            name, size = next(self.pending)
+            assert name == key
+            return size, 3 * size // 2
+
+    names, issued = replay_ops(lines, library, weights, {"dit.denoised_latent": latent}, IssueRows())
+    assert issued == [name for name, _ in schedule] and names["vae.decoder.grid"].tolist() == [1, h, w]
     expected_latent = (latent.float() / 0.9152).bfloat16()
     scaled = names["vae.decoder.unscaled_latent"]
     torch.testing.assert_close(scaled[:rows], expected_latent, rtol=0, atol=0)
@@ -57,8 +104,59 @@ def check(source, shard, libref, trace, plugin, fixture_dir=None):
         output = names[f"vae.{prefix}.out2"]
         assert output[rows:].count_nonzero() == 0
         actual = output[:rows].view(h, w, 512).permute(2, 0, 1)
-        compare(prefix + " vs BF16 reference", actual, residual(file, prefix, expected), 0.0015)
-        compare(prefix + " vs FP16 reference", actual, residual(file, prefix, fp16), 0.012)
+        expected = residual(file, prefix, expected)
+        fp16 = residual(file, prefix, fp16)
+        compare(prefix + " vs BF16 reference", actual, expected, 0.0015)
+        compare(prefix + " vs FP16 reference", actual, fp16, 0.012)
+
+        assert names["vae.decoder.mid_block.frame_bounds"].tolist() == [0, rows]
+        attn = "decoder.mid_block.attentions.0"
+        expected = attention(file, expected, attn)
+        fp16 = attention(file, fp16, attn)
+        prefix = "decoder.mid_block.resnets.1"
+        attended = native_frame(names, "decoder.mid_block.t6", h, w)
+        compare(attn, attended, expected, 0.002)
+        compare(attn + " local", attended, attention(file, actual, attn), 0.002)
+        output = names[f"vae.{prefix}.out2"]
+        assert output[rows:].count_nonzero() == 0
+        actual = native_frame(names, prefix + ".out2", h, w)
+        expected = residual(file, prefix, expected)
+        fp16 = residual(file, prefix, fp16)
+        compare(prefix + " vs BF16 reference", actual, expected, 0.004)
+        compare(prefix + " vs FP16 reference", actual, fp16, 0.015)
+
+        height, width = h, w
+        for i in range(4):
+            for j in range(3):
+                prefix = f"decoder.up_blocks.{i}.resnets.{j}"
+                expected = residual(file, prefix, expected)
+                fp16 = residual(file, prefix, fp16)
+                actual = native_frame(names, prefix + ".out2", height, width)
+                compare(prefix, actual, expected, 0.01)
+            if i == 3:
+                break
+            prefix = f"decoder.up_blocks.{i}.upsamplers.0"
+            st = 2 if i < 2 else 1
+            shuffled = shuffle(file, prefix, actual, st)[:, 0]
+            expected = upsample(file, prefix, expected, st)
+            fp16 = upsample(file, prefix, fp16, st)
+            height, width = height * 2, width * 2
+            assert names[f"vae.{prefix}.grid"].tolist() == [1, height, width]
+            compare(prefix + " shuffled", native_frame(names, prefix + ".shuffled", height, width), shuffled, 0.0007)
+            actual = native_frame(names, prefix + ".output", height, width)
+            compare(prefix, actual, expected, 0.012)
+            compare(prefix + " vs FP16 reference", actual, fp16, 0.025)
+
+        def rgb(frame):
+            act = norm_silu(file, "decoder.conv_norm_out", frame)
+            return causal_conv(act[:, None], *rounded_params(file, "decoder.conv_out", frame.dtype))[:, 0].to(frame.dtype)
+
+        assert (height, width) == (16, 32)
+        actual = native_frame(names, "decoder.rgb", height, width)
+        compare("decoder RGB vs BF16 reference", actual, rgb(expected), 0.01)
+        compare("decoder RGB vs FP16 reference", actual, rgb(fp16), 0.012)
+        output = names["vae.decoder.rgb"][:height * width]
+        assert names["vae.decoder.rgb"][height * width:].count_nonzero() == 0
 
         # Distinct frames distinguish two copies of the initial frame from zero or symmetric time padding.
         first = expected_latent.view(h, w, 16)[:, :2, :].permute(2, 0, 1)
@@ -73,7 +171,7 @@ def check(source, shard, libref, trace, plugin, fixture_dir=None):
         compare("three-frame causal decoder stem", probe, target.permute(1, 2, 3, 0).reshape_as(probe), 0.0006)
 
     if fixture_dir:
-        for name, tensor in (("latent", latent), ("mid0", output[:rows])):
+        for name, tensor in (("latent", latent), ("decoded", output)):
             (fixture_dir / f"{name}.bf16").write_bytes(tensor.contiguous().view(torch.uint16).numpy().tobytes())
 
 

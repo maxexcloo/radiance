@@ -1,4 +1,4 @@
-"""Extract the decoder input weights from ema_vae_fp16.safetensors."""
+"""Extract the still decoder weights from ema_vae_fp16.safetensors."""
 import argparse
 from pathlib import Path
 
@@ -6,16 +6,39 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save
 
-from prototype.seedvr2.prepare_vae_stem import SCALING_FACTOR, copy_pair
+from prototype.seedvr2.prepare_vae_stem import SCALING_FACTOR, copy_pair, copy_residual
 
 
 def convert(source, output):
     tensors = {"vae.inverse_scaling_factor": torch.tensor([1.0 / SCALING_FACTOR], dtype=torch.float32)}
     with safe_open(source, framework="pt", device="cpu") as file:
         copy_pair(file, tensors, "decoder.conv_in", (512, 16, 3, 3, 3))
-        for layer in (1, 2):
-            copy_pair(file, tensors, f"decoder.mid_block.resnets.0.norm{layer}", (512,))
-            copy_pair(file, tensors, f"decoder.mid_block.resnets.0.conv{layer}", (512, 512, 3, 3, 3))
+        for block in (0, 1):
+            copy_residual(file, tensors, f"decoder.mid_block.resnets.{block}", 512, 512)
+        prefix = "decoder.mid_block.attentions.0"
+        copy_pair(file, tensors, f"{prefix}.group_norm", (512,))
+        for linear in ("to_q", "to_k", "to_v", "to_out.0"):
+            copy_pair(file, tensors, f"{prefix}.{linear}", (512, 512))
+        cin = 512
+        for i, ch in enumerate((512, 512, 256, 128)):
+            for j in range(3):
+                copy_residual(file, tensors, f"decoder.up_blocks.{i}.resnets.{j}", cin, ch)
+                cin = ch
+            if i == 3:
+                break
+            st = 2 if i < 2 else 1
+            prefix = f"decoder.up_blocks.{i}.upsamplers.0"
+            copy_pair(file, tensors, prefix + ".conv", (ch, ch, 3, 3, 3))
+            copy_pair(file, tensors, prefix + ".upscale_conv", (ch * 4 * st, ch, 1, 1, 1))
+            # remove_head keeps frame zero and discards frame one on a still. Pack that phase
+            # from the source's (y, x, t, c) axis into native spatial depth-to-space order.
+            for field in ("weight", "bias"):
+                key = f"vae.{prefix}.upscale_conv.{field}"
+                tensor = tensors[key].reshape(2, 2, st, ch, -1)
+                reordered = tensor[:, :, 0].permute(2, 0, 1, 3).contiguous().view(ch * 4, -1)
+                tensors[key] = reordered if field == "weight" else reordered.flatten()
+        copy_pair(file, tensors, "decoder.conv_norm_out", (128,))
+        copy_pair(file, tensors, "decoder.conv_out", (3, 128, 3, 3, 3))
     with output.open("xb") as file:
         file.write(save(tensors))
 
