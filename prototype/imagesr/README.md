@@ -34,3 +34,19 @@ and remain qualified against that CPU baseline.
   `rad-convert` with `kandinsky-imagesr-bf16.recipe`. Use `--layers 1` for
   the reduced loopback test. Add the plugin build's `radiance_home` ahead of
   the installed home and pick `imagesr_ref,libref` for CPU validation.
+
+## gfx1201 Kernel Parity
+
+Configure the plugin with `-DIMAGESR_WITH_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1201`
+and use the same ROCm toolchain as the engine. The build adds
+`imagesr_gfx1201.so` alongside `imagesr_ref.so`.
+
+Record on the CPU with the full x1 bundle, then replay on gfx1201. Add the
+plugin build's `radiance_home` ahead of the engine's installed home for both
+commands. The fixture covers the five custom ops at their tile geometry, with
+synthetic seeded operands from the model's declarations.
+
+```sh
+ROCR_VISIBLE_DEVICES=99 rad-kbench -m imagesr-full-x1.rad --kernels imagesr_ref,libref --ref imagesr_ref --op imagesr_ --max-tok 4096 --record imagesr-gfx1201.rkb
+rad-kbench --fixture imagesr-gfx1201.rkb --kernels imagesr_gfx1201,imagesr_ref --ref imagesr_ref --op imagesr_ --strict --all-rows
+```

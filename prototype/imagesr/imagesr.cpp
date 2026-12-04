@@ -180,17 +180,21 @@ static Linear linear(RadBuilder* b, Names& n, const char* name, rad_buf input,
     return l;
 }
 
-static rad_op ada_norm(RadBuilder* b, rad_buf x, rad_buf out, rad_weight modulation, int index) {
+static rad_op ada_norm(RadBuilder* b, rad_buf x, rad_buf out, rad_weight modulation,
+                       int index, int parts) {
     return rw(b, RAD_OP(b, "imagesr_ada_norm",
-                RAD_PARAMS(RAD_RANGE("M", 1, tokens), RAD_INT("n", dim), RAD_INT("index", index)),
+                RAD_PARAMS(RAD_INT("M", tokens), RAD_INT("n", dim), RAD_INT("index", index),
+                           RAD_INT("table_n", parts * dim)),
                 RAD_WEIGHTS(modulation)), {x}, {out});
 }
 
 static rad_op residual(RadBuilder* b, rad_buf x, rad_buf update, rad_weight modulation,
                        rad_weight bias, int index) {
-    const RadParam params[] = {RAD_RANGE("M", 1, tokens), RAD_INT("n", dim), RAD_INT("index", index)};
+    const RadParam params[] = {
+        RAD_INT("M", tokens), RAD_INT("n", dim), RAD_INT("index", index), RAD_INT("table_n", 6 * dim),
+    };
     const rad_weight weights[] = {modulation, bias};
-    return rw(b, rad_decl_op(b, "imagesr_residual", params, 3, weights, bias ? 2 : 1),
+    return rw(b, rad_decl_op(b, "imagesr_residual", params, 4, weights, bias ? 2 : 1),
               {x, update}, {x});
 }
 
@@ -198,7 +202,7 @@ static void declare_transformer(RadBuilder* b, Model& m, int layers) {
     Names& n = m.names;
     m.patches = decl_b(b, "imagesr.patches", RAD_BF16, {tokens, 4 * z});
     m.pack = rw(b, RAD_OP(b, "imagesr_pack",
-                RAD_PARAMS(RAD_RANGE("M", 1, tokens), RAD_INT("c", z), RAD_INT("side", patch_side),
+                RAD_PARAMS(RAD_INT("M", tokens), RAD_INT("c", z), RAD_INT("side", patch_side),
                            RAD_F64("scale", scaling_factor)), RAD_NOWEIGHTS), {m.latent}, {m.patches});
     m.embed = linear(b, n, "transformer.visual_embeddings.in_layer", m.patches, 4 * z, dim, 1, true);
     const rad_buf x = m.embed.out;
@@ -210,14 +214,14 @@ static void declare_transformer(RadBuilder* b, Model& m, int layers) {
         l.modulation = table_row(b, n, n.f("%s.visual_modulation_table", prefix), RAD_BF16, 6 * dim, group);
         l.cross_bias = table_row(b, n, n.f("%s.xattn_bias_table", prefix), RAD_F32, dim, group);
         l.attn_input = decl_b(b, n.f("%s.attn_input", prefix), RAD_BF16, {tokens, dim});
-        l.attn_mod = ada_norm(b, x, l.attn_input, l.modulation, 0);
+        l.attn_mod = ada_norm(b, x, l.attn_input, l.modulation, 0, 6);
         l.query = linear(b, n, n.f("%s.self_attention.to_query", prefix), l.attn_input, dim, dim, group, true);
         l.key = linear(b, n, n.f("%s.self_attention.to_key", prefix), l.attn_input, dim, dim, group, true);
         l.value = linear(b, n, n.f("%s.self_attention.to_value", prefix), l.attn_input, dim, dim, group, true);
         l.qnorm = weight(b, n.f("%s.self_attention.query_norm.weight", prefix), RAD_BF16, {head_dim}, group);
         l.knorm = weight(b, n.f("%s.self_attention.key_norm.weight", prefix), RAD_BF16, {head_dim}, group);
         l.rotary = rw(b, RAD_OP(b, "imagesr_qk",
-                      RAD_PARAMS(RAD_RANGE("M", 1, tokens), RAD_INT("head_dim", head_dim),
+                      RAD_PARAMS(RAD_INT("M", tokens), RAD_INT("head_dim", head_dim),
                                  RAD_INT("heads", heads), RAD_INT("side", patch_side)),
                       RAD_WEIGHTS(l.qnorm, l.knorm)), {l.query.out, l.key.out}, {l.query.out, l.key.out});
         l.attn_value = decl_b(b, n.f("%s.attn_value", prefix), RAD_BF16, {tokens, dim});
@@ -228,7 +232,7 @@ static void declare_transformer(RadBuilder* b, Model& m, int layers) {
         l.attention_out = linear(b, n, n.f("%s.self_attention.out_layer", prefix), l.attn_value, dim, dim, group, true);
         l.attn_res = residual(b, x, l.attention_out.out, l.modulation, l.cross_bias, 2);
         l.ff_input = decl_b(b, n.f("%s.ff_input", prefix), RAD_BF16, {tokens, dim});
-        l.ff_mod = ada_norm(b, x, l.ff_input, l.modulation, 3);
+        l.ff_mod = ada_norm(b, x, l.ff_input, l.modulation, 3, 6);
         l.ff_in = linear(b, n, n.f("%s.feed_forward.in_layer", prefix), l.ff_input, dim, ff, group, false);
         l.activation = decl_b(b, n.f("%s.gelu", prefix), RAD_BF16, {tokens, ff});
         l.gelu = rw(b, RAD_OP(b, "gelu", RAD_PARAMS(RAD_RANGE("M", 1, tokens), RAD_INT("n", ff),
@@ -239,10 +243,10 @@ static void declare_transformer(RadBuilder* b, Model& m, int layers) {
     // The converter precomputes this row from out_layer.modulation and time_embed_table.
     m.output_mod = weight(b, "transformer.imagesr_output_mod_x1", RAD_BF16, {1, 2 * dim}, 51);
     m.output_input = decl_b(b, "imagesr.output_input", RAD_BF16, {tokens, dim});
-    m.output_norm = ada_norm(b, x, m.output_input, m.output_mod, 0);
+    m.output_norm = ada_norm(b, x, m.output_input, m.output_mod, 0, 2);
     m.output = linear(b, n, "transformer.out_layer.out_layer", m.output_input, dim, 4 * z, 51, true);
     m.correction = rw(b, RAD_OP(b, "imagesr_correct",
-                      RAD_PARAMS(RAD_RANGE("M", 1, tokens), RAD_INT("c", z), RAD_INT("side", patch_side),
+                      RAD_PARAMS(RAD_INT("M", tokens), RAD_INT("c", z), RAD_INT("side", patch_side),
                                  RAD_F64("t", timestep), RAD_F64("scale", scaling_factor)), RAD_NOWEIGHTS),
                       {m.latent, m.output.out}, {m.updated});
 }

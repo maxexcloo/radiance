@@ -4,6 +4,14 @@
 
 #include <cmath>
 
+#ifdef IMAGESR_WITH_HIP
+extern "C" int imagesr_hip_pack(const RadArgs*, RadStream);
+extern "C" int imagesr_hip_correct(const RadArgs*, RadStream);
+extern "C" int imagesr_hip_ada_norm(const RadArgs*, RadStream);
+extern "C" int imagesr_hip_residual(const RadArgs*, RadStream);
+extern "C" int imagesr_hip_qk(const RadArgs*, RadStream);
+#endif
+
 namespace {
 int64_t integer(const RadArgs* a, const char* name) {
     long long value{};
@@ -149,6 +157,7 @@ constexpr RadParamSpec p_layout[] = {
 };
 constexpr RadParamSpec p_mod[] = {
     {"M", RAD_P_INT, RAD_REQUIRED}, {"n", RAD_P_INT, RAD_REQUIRED}, {"index", RAD_P_INT, RAD_REQUIRED},
+    {"table_n", RAD_P_INT, RAD_REQUIRED},
 };
 constexpr RadParamSpec p_qk[] = {
     {"M", RAD_P_INT, RAD_REQUIRED}, {"head_dim", RAD_P_INT, RAD_REQUIRED},
@@ -174,30 +183,116 @@ constexpr RadOpSchema schemas[] = {
     {"imagesr_qk", ARRAY(p_qk), ARRAY(o_qk), "Per-head RMSNorm and visual RoPE at the two checkpoint rounding boundaries"},
 };
 #undef ARRAY
+enum Operation { Pack, Correct, AdaNorm, Residual, RotateQk, Count };
 constexpr RadLaunchFn launches[] = {pack, correct, ada_norm, residual, qk};
-constexpr RadKernelInfo row(int i) {
+
+RadOpdDesc matrix(uint32_t dtype, int64_t rows, int64_t cols) {
+    RadOpdDesc d{};
+    d.dtype = dtype;
+    d.rank = 2;
+    d.shape[0] = rows;
+    d.shape[1] = cols;
+    d.fill = RAD_FILL_NORMAL;
+    return d;
+}
+
+template<Operation op>
+int operand_shape(const RadParam* params, int count, int operand, RadOpdDesc* out) {
+    RadArgs a{};
+    a.p = params;
+    a.n_p = count;
+    const auto rows = integer(&a, "M");
+    if (rows <= 0 || operand < 0 || operand >= schemas[op].n_operands)
+        return RAD_E_SHAPE;
+    if constexpr (op == Pack || op == Correct) {
+        const auto c = integer(&a, "c");
+        const auto side = integer(&a, "side");
+        if (c <= 0 || side <= 0 || rows != side * side) return RAD_E_SHAPE;
+        *out = operand == 1 ? matrix(RAD_BF16, rows, c * 4) : matrix(RAD_BF16, rows * 4, c);
+    } else if constexpr (op == RotateQk) {
+        const auto width = integer(&a, "head_dim");
+        const auto heads = integer(&a, "heads");
+        const auto side = integer(&a, "side");
+        if (width != 128 || heads <= 0 || side <= 0 || rows != side * side) return RAD_E_SHAPE;
+        *out = operand < 2 ? matrix(RAD_BF16, rows, heads * width) : matrix(RAD_BF16, 1, width);
+        if (operand >= 2) {
+            out->rank = 1;
+            out->shape[0] = width;
+        }
+    } else {
+        const auto n = integer(&a, "n");
+        const auto index = integer(&a, "index");
+        const auto table_n = integer(&a, "table_n");
+        if (n <= 0 || index < 0 || table_n < (index + (op == AdaNorm ? 2 : 1)) * n)
+            return RAD_E_SHAPE;
+        if (operand == 1) {
+            *out = matrix(RAD_BF16, 1, table_n);
+        } else if (op == Residual && operand == 2) {
+            *out = matrix(RAD_F32, 1, n);
+            out->rank = 1;
+            out->shape[0] = n;
+            if (index == 5) out->flags = RAD_OPD_F_ABSENT;
+        } else {
+            *out = matrix(RAD_BF16, rows, n);
+        }
+    }
+    return RAD_OK;
+}
+
+constexpr RadShapeFn shapes[] = {operand_shape<Pack>, operand_shape<Correct>, operand_shape<AdaNorm>,
+                                operand_shape<Residual>, operand_shape<RotateQk>};
+
+constexpr RadKernelInfo row(int i, RadLaunchFn launch, int domain) {
     return {
         .name = schemas[i].op, .op = schemas[i].op, .family = "imagesr", .computes = schemas[i].doc,
         .shape = "one tile", .dtypes = "BF16 with optional FP32 bias",
-        .domain = RAD_DOMAIN_HOST, .launch = launches[i],
+        .domain = domain, .launch = launch, .opd_shape = shapes[i],
     };
 }
-constexpr RadKernelInfo rows[] = {row(0), row(1), row(2), row(3), row(4)};
+
+constexpr RadKernelInfo references[] = {
+    row(Pack, pack, RAD_DOMAIN_HOST), row(Correct, correct, RAD_DOMAIN_HOST),
+    row(AdaNorm, ada_norm, RAD_DOMAIN_HOST), row(Residual, residual, RAD_DOMAIN_HOST),
+    row(RotateQk, qk, RAD_DOMAIN_HOST),
+};
+#ifdef IMAGESR_WITH_HIP
+constexpr RadKernelInfo device[] = {
+    row(Pack, imagesr_hip_pack, RAD_DOMAIN_DEVICE), row(Correct, imagesr_hip_correct, RAD_DOMAIN_DEVICE),
+    row(AdaNorm, imagesr_hip_ada_norm, RAD_DOMAIN_DEVICE),
+    row(Residual, imagesr_hip_residual, RAD_DOMAIN_DEVICE), row(RotateQk, imagesr_hip_qk, RAD_DOMAIN_DEVICE),
+};
+#endif
 } // namespace
 
 extern "C" uint32_t rad_plugin_abi_version() { return RAD_ABI_VERSION; }
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 extern "C" const RadPluginInfo* rad_plugin_info() {
-    static constexpr RadPluginInfo info{RAD_PLUGIN_KERNEL, "imagesr_ref", "0.1", "ImageSR host fit reference", ""};
+#ifdef IMAGESR_WITH_HIP
+    static constexpr RadPluginInfo info{RAD_PLUGIN_KERNEL, "imagesr_gfx1201", "0.2",
+                                        "ImageSR gfx1201 kernels", "gfx1201"};
+#else
+    static constexpr RadPluginInfo info{RAD_PLUGIN_KERNEL, "imagesr_ref", "0.2",
+                                        "ImageSR host reference kernels", ""};
+#endif
     return &info;
 }
-extern "C" int rad_kernel_schema_count() { return 5; }
-extern "C" const RadOpSchema* rad_kernel_schema_at(int i) { return i >= 0 && i < 5 ? &schemas[i] : nullptr; }
-extern "C" int rad_kernel_count() { return 5; }
-extern "C" const RadKernelInfo* rad_kernel_at(int i) { return i >= 0 && i < 5 ? &rows[i] : nullptr; }
+extern "C" int rad_kernel_schema_count() { return Count; }
+extern "C" const RadOpSchema* rad_kernel_schema_at(int i) { return i >= 0 && i < Count ? &schemas[i] : nullptr; }
+extern "C" int rad_kernel_count() { return Count; }
+extern "C" const RadKernelInfo* rad_kernel_at(int i) {
+    if (i < 0 || i >= Count) return nullptr;
+#ifdef IMAGESR_WITH_HIP
+    return &device[i];
+#else
+    return &references[i];
+#endif
+}
 
+#ifndef IMAGESR_WITH_HIP
+extern "C" int rad_plugin_reference() { return 1; }
 extern "C" int imagesr_ref_custom_op(const char* op, const RadArgs* args) {
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < Count; ++i)
         if (!strcmp(schemas[i].op, op)) return launches[i](args, nullptr);
     return RAD_E_UNSUPPORTED;
 }
+#endif
