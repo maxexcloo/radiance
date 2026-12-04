@@ -9,6 +9,7 @@ import torch
 from safetensors.torch import load_file, save
 
 from prototype.seedvr2.check_patch_input import replay_ops
+from prototype.seedvr2.check_window_attention import check_outputs
 
 
 def reference(qkv, positions, gains, frequencies):
@@ -64,14 +65,26 @@ def replay_case(trace, plugin, library, weights, sample, ys, xs, full=None):
     assert "weight\t1\tdit.block0.rotary_coefficients\tf32\t128\t42" in lines
     ids = [line.split("\t")[1] for line in lines if line.startswith("op\t")]
     stream = ["cast", "pixel_norm", "mul_weight", *(["ds41_rope_rows"] * 3), "cast"]
-    schedule = ["iota", *stream, *stream, "gather_rows2"]
+    schedule = ["iota", *stream, *stream, "gather_rows2", "attn_dense", "scatter_rows", "seg_mean"]
     assert [line.split("\t")[2] for line in lines if line.startswith("op\t")] == schedule
+
+    declarations = [line.split("\t") for line in lines if line.startswith("buffer\t")]
+    buf = {fields[2]: fields[1] for fields in declarations}
+    attn_id = ids[schedule.index("attn_dense")]
+    issue = [
+        "issue", attn_id, str(joint),
+        *(f"b,{buf['dit.block0.joint_qkv']},{offset},{joint},2560" for offset in (0, 2560, 5120)),
+        f"b,{buf['dit.block0.cu_seqlens']},0,{len(lengths) + 1},0",
+        f"b,{buf['dit.block0.attended']},0,{joint},0",
+    ]
+    assert "\t".join(issue) in lines
 
     def stream_limits(count, capacity):
         return [(count, capacity), (40 * count, 40 * capacity), *([(count, capacity)] * 5)]
 
     limits = [(58, 58), *stream_limits(rows, capacity - text),
-              *stream_limits(text, text), (joint, capacity)]
+              *stream_limits(text, text), (joint, capacity), (joint, capacity), (joint, capacity),
+              (joint - rows, capacity)]
     if full is None:
         vid = sample_rows(sample["vid.qkv"], rows)[order]
         txt = sample_rows(sample["txt.qkv"], text)
@@ -115,10 +128,11 @@ def replay_case(trace, plugin, library, weights, sample, ys, xs, full=None):
     assert torch.equal(actual_bounds, bounds)
     print(f"{ys[-1]}x{xs[-1]} patch grid, windows {lengths}, cu_seqlens {bounds.tolist()}: "
           f"{(rows + text) * 2 * 20 * 128:,} Q/K values and {joint} packed rows match exactly.")
-    return {"qkv": packed[:joint].reshape(joint, 3, 20, 128), "cu_seqlens": actual_bounds}
+    native = {"qkv": packed[:joint].reshape(joint, 3, 20, 128), "cu_seqlens": actual_bounds}
+    return native, check_outputs(native["qkv"], actual_bounds, names, order, lengths)
 
 
-def check(fixture, shard, libref, trace, regular, shifted, full_qkv, joint_fixture):
+def check(fixture, shard, libref, trace, regular, shifted, full_qkv, joint_fixture, attention_fixture=None):
     library = c.CDLL(str(libref.resolve()))
     sample, weights = load_file(fixture), load_file(shard)
     raw = bytes(sample["frequencies"].to(torch.float8_e4m3fn).view(torch.uint8).tolist())
@@ -126,15 +140,19 @@ def check(fixture, shard, libref, trace, regular, shifted, full_qkv, joint_fixtu
     # A 129-wide local window exceeds the pinned runner's spatial table cap.
     rejected = subprocess.run([trace, regular, "--denoise", "188", "129", "16", "2064"], check=False, capture_output=True)
     assert rejected.returncode and b"issue\t" not in rejected.stdout and b"upload\t" not in rejected.stdout
-    real = replay_case(trace, regular, library, weights, sample, [0, 2], [0, 29], load_file(full_qkv))
+    real, attended = replay_case(trace, regular, library, weights, sample, [0, 2], [0, 29], load_file(full_qkv))
     replay_case(trace, regular, library, weights, sample, [0, 17, 19], [0, 25, 29])
     replay_case(trace, shifted, library, weights, sample, [0, 8, 19], [0, 12, 29])
     with joint_fixture.open("xb") as file:
         file.write(save(real))
+    if attention_fixture is not None:
+        with attention_fixture.open("xb") as file:
+            file.write(save(attended))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("fixture", "shard", "libref", "trace", "regular", "shifted", "full_qkv", "joint_fixture"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--attention-fixture", type=Path)
     check(**vars(parser.parse_args()))

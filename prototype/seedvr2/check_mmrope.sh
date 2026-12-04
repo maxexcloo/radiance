@@ -20,7 +20,7 @@ flags=(-std=c++20 -O2 -ffp-contract=off -Iabi -Ilibref -I"$build/include")
 "$compiler" "${flags[@]}" -fPIC -shared prototype/seedvr2/block0_mmrope.cpp -o "$build/mmrope.so"
 "$compiler" "${flags[@]}" -DSEEDVR2_TEST_SHIFTED -fPIC -shared prototype/seedvr2/block0_mmrope.cpp -o "$build/shifted.so"
 export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
-"$python" -m prototype.seedvr2.check_block0_input "$source_dir" "$upstream/block0.safetensors" "$upstream/libref.so" "$upstream/trace" "$upstream/block0_input.so" "$upstream/patch_input.so" "$build/selected.safetensors" --full-qkv "$build/full_qkv.safetensors"
+"$python" -m prototype.seedvr2.check_block0_input "$source_dir" "$upstream/block0.safetensors" "$upstream/libref.so" "$upstream/trace" "$upstream/block0_input.so" "$upstream/patch_input.so" "$build/selected.safetensors" --full-qkv "$build/full_qkv.safetensors" --residual-fixture "$build/residual.safetensors"
 cmp "$upstream/mmrope_inputs.safetensors" "$build/selected.safetensors"
 "$python" -m prototype.seedvr2.prepare_mmrope "$source_dir/source.safetensors" "$build/weights.safetensors"
-"$python" -m prototype.seedvr2.check_mmrope "$upstream/mmrope_inputs.safetensors" "$build/weights.safetensors" "$build/libmmrope_ref.so" "$build/trace" "$build/mmrope.so" "$build/shifted.so" "$build/full_qkv.safetensors" "$build/joint_qkv.safetensors"
+"$python" -m prototype.seedvr2.check_mmrope "$upstream/mmrope_inputs.safetensors" "$build/weights.safetensors" "$build/libmmrope_ref.so" "$build/trace" "$build/mmrope.so" "$build/shifted.so" "$build/full_qkv.safetensors" "$build/joint_qkv.safetensors" --attention-fixture "$build/attention.safetensors"

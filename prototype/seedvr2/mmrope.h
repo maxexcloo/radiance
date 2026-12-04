@@ -61,25 +61,36 @@ struct RotaryStream {
 struct WindowRotaryLayout {
     static constexpr int text_rows = 58, table_rows = 128;
     std::array<std::vector<int32_t>, 3> visual;
-    std::vector<int32_t> joint, cu;
+    std::vector<int32_t> joint, restore, cu;
+    std::array<int32_t, text_rows + 1> text_cu;
 
     bool set(const StillWindows& layout, int64_t joint_capacity) {
         int64_t rows = layout.rows.size();
         if (!rows || rows + int64_t(layout.shapes.size()) * text_rows > joint_capacity) return false;
         for (auto& axis : visual) axis.clear();
         joint.clear();
+        restore.clear();
+        const int32_t count = static_cast<int32_t>(layout.shapes.size());
+        for (int j = 0; j <= text_rows; ++j) text_cu[j] = j * count;
         cu.assign(1, 0);
         int32_t row = 0;
         for (auto [frames, height, width] : layout.shapes) {
-            if (frames != 1 || height > table_rows || width > table_rows) return false;
+            if (frames != 1 || height < 1 || width < 1 || height > table_rows || width > table_rows ||
+                int64_t(height) * width > rows - row) return false;
             for (int y = 0; y < height; ++y)
                 for (int x = 0; x < width; ++x) {
                     visual[0].push_back(text_rows);
                     visual[1].push_back(y);
                     visual[2].push_back(x);
+                    restore.push_back(layout.rows[row]);
                     joint.push_back(row++);
                 }
-            for (int j = 0; j < text_rows; ++j) joint.push_back(-1 - j);
+            // Visual destinations are raster rows. Repeated text is grouped by token for its mean.
+            const int32_t window = static_cast<int32_t>(cu.size() - 1);
+            for (int j = 0; j < text_rows; ++j) {
+                joint.push_back(-1 - j);
+                restore.push_back(static_cast<int32_t>(rows) + text_cu[j] + window);
+            }
             cu.push_back(static_cast<int32_t>(joint.size()));
         }
         return row == rows;

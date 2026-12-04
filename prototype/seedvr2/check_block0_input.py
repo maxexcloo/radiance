@@ -14,7 +14,7 @@ from prototype.seedvr2.check_patch_input import replay, replay_ops
 from prototype.seedvr2.prepare_patch_input import convert as convert_patch
 
 
-def check(directory, shard, libref, trace, plugin, patch_plugin, rotary_fixture, full_qkv=None):
+def check(directory, shard, libref, trace, plugin, patch_plugin, rotary_fixture, full_qkv=None, residual_fixture=None):
     source = load_file(directory / "source.safetensors")
     text = torch.load(directory / "pos_emb.pt", map_location="cpu", weights_only=True)
     weights = load_file(shard)
@@ -98,6 +98,10 @@ def check(directory, shard, libref, trace, plugin, patch_plugin, rotary_fixture,
     expected = torch.cat([grid[y, x].flatten() for x in (slice(0, 25), slice(25, 29))
                           for y in (slice(0, 17), slice(17, 19))])
     assert torch.equal(index, expected)
+    if residual_fixture is not None:
+        assert torch.equal(names["dit.hidden"].view(torch.int16), visual.view(torch.int16))
+        with residual_fixture.open("xb") as file:
+            file.write(save({"vid.hidden": names["dit.hidden"], "txt.hidden": names["dit.txt_hidden"]}))
     if full_qkv is not None:
         full = {branch + ".qkv": names[name].reshape(rows, 3, 20, 128) for branch, name in
                 (("vid", "dit.block0.window_qkv"), ("txt", "dit.block0.txt.qkv"))}
@@ -113,4 +117,5 @@ if __name__ == "__main__":
     for name in ("directory", "shard", "libref", "trace", "plugin", "patch_plugin", "rotary_fixture"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--full-qkv", type=Path, help="save all 58 rows per stream for the joint attention fixture")
+    parser.add_argument("--residual-fixture", type=Path, help="save original hidden states for the residual additions")
     check(**vars(parser.parse_args()))

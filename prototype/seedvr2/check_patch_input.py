@@ -82,14 +82,15 @@ def replay_ops(lines, library, converted, inputs, row_limits, pixels=None):
                 form, key, offset, length, cols = operand.split(",")
                 offset, cols = int(offset), int(cols)
                 tensor = tensors[form, key]
+                if cols:
+                    row, col = divmod(offset, tensor.shape[1])
+                    assert 0 <= row < tensor.shape[0] and col + cols <= tensor.shape[1]
+                    tensor = tensor[row:, col:col + cols]
+                else:
+                    assert offset == 0
                 if int(length):
                     assert 0 < int(length) <= tensor.shape[0]
                     tensor = tensor[:int(length)]
-                if cols:
-                    assert 0 <= offset and offset + cols <= tensor.shape[1]
-                    tensor = tensor[:, offset:offset + cols]
-                else:
-                    assert offset == 0
                 args.append(tensor)
             launch(library, name, args, resolve_params(params, count, capacity))
             issued.append(name)

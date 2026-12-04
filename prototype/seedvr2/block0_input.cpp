@@ -66,7 +66,7 @@ static int declare(RadBuilder* b, const RadModelMeta*, const RadBuildCtx* ctx) {
     if (rows < 1 || rows > INT32_MAX / 4) return RAD_E_SHAPE;
     auto& m = models[slot];
     m.visual = decl_b(b, "dit.hidden", RAD_BF16, {rows, hidden}, RAD_BUF_PERSIST);
-    m.text = decl_b(b, "dit.txt_hidden", RAD_BF16, {text_rows, hidden});
+    m.text = decl_b(b, "dit.txt_hidden", RAD_BF16, {text_rows, hidden}, RAD_BUF_PERSIST);
     m.ids = decl_b(b, "dit.text_ids", RAD_I32, {text_rows});
     m.positive = mapped_weight(b, "dit.positive_hidden", {text_rows, hidden});
     if (!m.visual || !m.text || !m.ids || !m.positive) return RAD_E_INVAL;
