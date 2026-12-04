@@ -1,4 +1,4 @@
-"""Prepare block-zero MLP modulation and both packed SwiGLU input matrices."""
+"""Prepare block-zero SwiGLU projections, modulation and residual gates."""
 import argparse
 from pathlib import Path
 
@@ -16,13 +16,14 @@ def convert(source, time_source, output):
     with safe_open(source, framework="pt", device="cpu") as checkpoint:
         for branch in ("vid", "txt"):
             prefix = f"dit.block0.{branch}.mlp"
-            for index, mode in enumerate(("shift", "scale")):
+            for index, mode in enumerate(("shift", "scale", "gate")):
                 learned = weight(checkpoint, f"blocks.0.ada.{branch}.mlp_{mode}", (2560,))
                 effective = time[:, index] + learned
                 tensors[f"{prefix}.{mode}"] = effective[None] if mode == "shift" else effective
             matrices = [weight(checkpoint, f"blocks.0.mlp.{branch}.{proj}.weight", (6912, 2560))
                         for proj in ("proj_in_gate", "proj_in")]
             tensors[prefix + ".gate_up.weight"] = torch.cat(matrices)
+            tensors[prefix + ".out.weight"] = weight(checkpoint, f"blocks.0.mlp.{branch}.proj_out.weight", (2560, 6912))
     with output.open("xb") as file:
         file.write(save(tensors))
 

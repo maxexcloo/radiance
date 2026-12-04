@@ -70,7 +70,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     stage = parser.add_mutually_exclusive_group()
     stage.add_argument("--residual", action="store_true", help="fetch only output projections and attention gates")
-    stage.add_argument("--feedforward", action="store_true", help="fetch the two SwiGLU input projections and Ada inputs per stream")
+    stage.add_argument("--feedforward", action="store_true", help="fetch the SwiGLU projections and Ada inputs per stream")
     args = parser.parse_args()
     directory = args.directory
     if directory.exists():
@@ -85,8 +85,8 @@ if __name__ == "__main__":
             fetch_tensors(staged / "source.safetensors", names)
         elif args.feedforward:
             names = [f"blocks.0.mlp.{branch}.{proj}.weight" for branch in ("vid", "txt")
-                     for proj in ("proj_in_gate", "proj_in")]
-            names.extend(f"blocks.0.ada.{branch}.mlp_{mode}" for branch in ("vid", "txt") for mode in ("scale", "shift"))
+                     for proj in ("proj_in_gate", "proj_in", "proj_out")]
+            names.extend(f"blocks.0.ada.{branch}.mlp_{mode}" for branch in ("vid", "txt") for mode in ("scale", "shift", "gate"))
             fetch_tensors(staged / "source.safetensors", names)
         else:
             fetch_into(staged)

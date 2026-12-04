@@ -13,7 +13,7 @@ from prototype.seedvr2.check_block0_input import reference_timestep
 from prototype.seedvr2.check_patch_input import replay_ops
 
 
-def check(source, time_source, attention_dir, weights, library, trace, plugin, output):
+def check(source, time_source, attention_dir, weights, library, trace, plugin, output, reference_output=None):
     for name, digest in (
         ("attention", "cdcfd541f3c6a22573d3582f6326b625071c1625c562c1bd70ac743b8bdaf357"),
         ("residual", "931ba754834da692396e2eb57b98da8cbd35940b4fab82bc002ec1a71b28ec06"),
@@ -28,7 +28,7 @@ def check(source, time_source, attention_dir, weights, library, trace, plugin, o
     inputs = {"dit.block0.restored": attention["vid.attended"].reshape(-1, 2560),
               "dit.block0.pooled_text": attention["txt.attended"].reshape(-1, 2560),
               "dit.hidden": residual["vid.hidden"], "dit.txt_hidden": residual["txt.hidden"]}
-    cases = {}
+    cases, references = {}, {}
     for rows in (58, 1):
         capacity = rows + 1
         lines = subprocess.check_output([trace, plugin, "--denoise", str(capacity), str(rows), "32", "464"],
@@ -57,6 +57,8 @@ def check(source, time_source, attention_dir, weights, library, trace, plugin, o
             for label, expected in (("BF16", F.linear(x, w, bias)),
                                     ("FP32", F.linear(x.float(), w.float(), bias.float()).bfloat16())):
                 ref = expected * gate + skip
+                if label == "BF16":
+                    references[branch + ".post_attention"] = ref
                 diff = (updated.float() - ref.float()).abs()
                 print(f"{branch}/{label}: projection {int((projected == expected).sum())}/{projected.numel()} exact, "
                       f"residual {int((updated == ref).sum())}/{updated.numel()} exact, max error {float(diff.max()):.6g}.")
@@ -69,10 +71,14 @@ def check(source, time_source, attention_dir, weights, library, trace, plugin, o
         assert not names["dit.block0.vid.post_attention"][rows:].count_nonzero()
     with output.open("xb") as file:
         file.write(save(cases))
+    if reference_output:
+        with reference_output.open("xb") as file:
+            file.write(save(references))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "time_source", "attention_dir", "weights", "library", "trace", "plugin", "output"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--reference-output", type=Path)
     check(**vars(parser.parse_args()))
