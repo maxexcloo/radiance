@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "modulated_projection.h"
+#include "fixed_positive.h"
 
 namespace seedvr2_block0_input {
 using namespace rad::arch;
 
-constexpr int hidden = seedvr2::WindowAttentionRows::hidden, text_rows = 58, patch_pixels = 16;
+constexpr int hidden = seedvr2::FixedPositive::hidden, text_rows = seedvr2::FixedPositive::text_rows, patch_pixels = 16;
 
 struct Block {
-    rad_buf visual, text, ids;
-    rad_weight positive;
-    rad_op iota, lookup;
+    rad_buf visual;
+    seedvr2::FixedPositive positive;
     seedvr2::WindowQKV qkv;
     seedvr2::StillWindows layout;
 };
@@ -22,18 +22,10 @@ static int declare(RadBuilder* b, const RadModelMeta*, const RadBuildCtx* ctx) {
     if (rows < 1 || rows > INT32_MAX / 4) return RAD_E_SHAPE;
     auto& m = models[slot];
     m.visual = decl_b(b, "dit.hidden", RAD_BF16, {rows, hidden}, RAD_BUF_PERSIST);
-    m.text = decl_b(b, "dit.txt_hidden", RAD_BF16, {text_rows, hidden}, RAD_BUF_PERSIST);
-    m.ids = decl_b(b, "dit.text_ids", RAD_I32, {text_rows});
-    m.positive = seedvr2::mapped_weight(b, "dit.positive_hidden", {text_rows, hidden});
-    if (!m.visual || !m.text || !m.ids || !m.positive) return RAD_E_INVAL;
-
-    m.iota = iota_op(b, text_rows, 0, 1, m.ids);
-    m.lookup = rw(b, RAD_OP(b, "embed_lookup", RAD_PARAMS(RAD_RANGE("M", 1, text_rows),
-                  RAD_INT("n_vocab", text_rows), RAD_INT("n_embd", hidden), RAD_STR("dtype", "bf16")),
-                  RAD_WEIGHTS(m.positive)), {m.ids}, {m.text});
-    if (!m.iota || !m.lookup) return RAD_E_NOKERNEL;
+    if (!m.visual) return RAD_E_INVAL;
+    RAD_ARCH_TRY(m.positive.declare(b));
     seedvr2::BlockWeights vid_weights("dit.block0.vid"), txt_weights("dit.block0.txt");
-    return m.qkv.declare(b, "dit.block0", rows, text_rows, m.visual, m.text, vid_weights, txt_weights);
+    return m.qkv.declare(b, "dit.block0", rows, text_rows, m.visual, m.positive.text, vid_weights, txt_weights);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -52,10 +44,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         rad_step_fail(c, "SeedVR2 block zero requires a nonempty window grid");
         return;
     }
-    if (RAD_ISSUE_N(c, m.iota, text_rows, brows(m.ids, text_rows)) < 0 ||
-        RAD_ISSUE_N(c, m.lookup, text_rows, brows(m.ids, text_rows), RAD_W(m.positive),
-                    brows(m.text, text_rows)) < 0) return;
-    if (m.qkv.run(c, m.layout, m.visual, m.text, text_rows) < 0) rad_step_fail(c, "SeedVR2 visual QKV partition failed");
+    if (m.positive.load(c) < 0) return;
+    if (m.qkv.run(c, m.layout, m.visual, m.positive.text, text_rows) < 0) rad_step_fail(c, "SeedVR2 visual QKV partition failed");
 }
 } // namespace seedvr2_block0_input
 

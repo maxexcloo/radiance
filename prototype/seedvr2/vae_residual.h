@@ -27,14 +27,14 @@ static rad_weight weight(RadBuilder* b, const char* key, std::initializer_list<i
 
 static int declare_layer(RadBuilder* b, Layer& l, Names& names, const char* norm, const char* conv,
                          const char* act, const char* out, int cin, int cout, int64_t cap,
-                         rad_buf stats, rad_buf grid, rad_buf input, rad_buf skip = 0) {
+                         rad_buf stats, rad_buf grid, rad_buf input, rad_buf skip = 0, int output_kind = RAD_BUF_TRANSIENT) {
     l.channels = cin;
     l.gamma = weight(b, names.f("%s.weight", norm), {cin});
     l.beta = weight(b, names.f("%s.bias", norm), {cin});
     l.weight = weight(b, names.f("%s.weight", conv), {cout, cin, 3, 3, 3});
     l.bias = weight(b, names.f("%s.bias", conv), {cout});
     l.activated = decl_b(b, act, RAD_BF16, {cap, cin});
-    l.output = decl_b(b, out, RAD_BF16, {cap, cout});
+    l.output = decl_b(b, out, RAD_BF16, {cap, cout}, output_kind);
     if (!l.gamma || !l.beta || !l.weight || !l.bias || !l.activated || !l.output) return RAD_E_INVAL;
     l.norm = rw(b, RAD_OP(b, "group_norm", RAD_PARAMS(RAD_RANGE("M", 1, cap), RAD_INT("n", cin),
                 RAD_INT("groups", groups), RAD_F64("eps", 1e-6), RAD_STR("act", "none"),

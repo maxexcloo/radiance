@@ -157,9 +157,15 @@ def reference_block(raw, index, incoming, time, layout, names, high_precision, c
     source, prefix = f"blocks.{index}", f"dit.block{index}"
     label = "FP64 attention" if high_precision else "CPU BF16 SDPA"
     packed, gates = {}, {}
-    assert torch.equal(names[prefix + ".indices"][:rows], order)
-    for axis, pos in enumerate(positions):
-        assert torch.equal(names[f"{prefix}.window_pos{axis}"][:rows], pos)
+    def check(key, description, expected):
+        if names is not None:
+            actual = names[key][:len(expected)].view_as(expected)
+            compare_stage(f"{key.rsplit('.', 1)[0]} {label} reference {description}", actual, expected, 0.004)
+
+    if names is not None:
+        assert torch.equal(names[prefix + ".indices"][:rows], order)
+        for axis, pos in enumerate(positions):
+            assert torch.equal(names[f"{prefix}.window_pos{axis}"][:rows], pos)
     freq = raw[source + ".attn.rope.rope.freqs"].bfloat16()
     for branch in ("vid", "txt"):
         params = branch if index < 10 else "all"
@@ -174,8 +180,9 @@ def reference_block(raw, index, incoming, time, layout, names, high_precision, c
     parts = [torch.cat((vis, packed["txt"])) for vis in packed["vid"].split(lengths)]
     joint = torch.cat(parts)
     expected_cu = torch.tensor([0, *(n + 58 for n in lengths)]).cumsum(0)
-    assert torch.equal(names[prefix + ".cu_seqlens"][:len(expected_cu)], expected_cu)
-    compare_stage(f"{prefix} {label} reference joint QKV", names[prefix + ".joint_qkv"][:len(joint)].view_as(joint), joint, 0.004)
+    if names is not None:
+        assert torch.equal(names[prefix + ".cu_seqlens"][:len(expected_cu)], expected_cu)
+    check(prefix + ".joint_qkv", "joint QKV", joint)
     # CPU SDPA rounds its output to BF16 before the per-token text mean and output projections.
     vid_chunks, txt_chunks = [], []
     if varlen_attention is None:
@@ -198,10 +205,10 @@ def reference_block(raw, index, incoming, time, layout, names, high_precision, c
         projected = F.linear(att, raw[out + ".weight"].bfloat16(), raw[out + ".bias"].bfloat16())
         _, _, attn_gate, shift, scale, mlp_gate = gates[branch]
         skip = (projected if bypass else projected * attn_gate) + incoming[branch]
-        compare_stage(f"{stream} {label} reference attention residual", names[stream + ".post_attention"][:len(skip)], skip, 0.004)
+        check(stream + ".post_attention", "attention residual", skip)
         if bypass:
             outputs[branch] = skip + skip
-            compare_stage(f"{stream} {label} reference output", names[stream + ".output"][:len(skip)], outputs[branch], 0.004)
+            check(stream + ".output", "output", outputs[branch])
             continue
         mlp_in = modulate(skip, scale, shift)
         mlp = f"{source}.mlp.{params}"
@@ -209,7 +216,7 @@ def reference_block(raw, index, incoming, time, layout, names, high_precision, c
         gate = F.linear(mlp_in, raw[mlp + ".proj_in_gate.weight"].bfloat16())
         product = F.silu(gate) * up
         outputs[branch] = F.linear(product, raw[mlp + ".proj_out.weight"].bfloat16()) * mlp_gate + skip
-        compare_stage(f"{stream} {label} reference output", names[stream + ".output"][:len(skip)], outputs[branch], 0.004)
+        check(stream + ".output", "output", outputs[branch])
     return outputs
 
 
