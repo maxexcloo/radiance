@@ -20,6 +20,7 @@ set(RAD_WITH_FFMPEG "AUTO" CACHE STRING
     "ON | OFF | AUTO -- decode image, video and audio parts with libavformat/libavcodec/libswscale/libswresample")
 set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
 option(RAD_BUILD_TESTS "Build the test suite"                            ON)
+option(RAD_BUILD_IMAGESR "Install the experimental ImageSR plugins"     OFF)
 option(RAD_ENABLE_KV_ROLLBACK_TEST_HOOK "Compile the test-only device KV rollback observer" OFF)
 option(RAD_ASAN        "Build host code with AddressSanitizer and UBSan"  OFF)
 option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
@@ -345,6 +346,14 @@ add_subdirectory(plugin/glm)
 # the include root find_package(radiance) names; in the tree that root is abi/ and the rad_include/
 # that holds arch/common/ as arch/ (arch/CMakeLists.txt).
 set(RADIANCE_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/abi ${CMAKE_BINARY_DIR}/rad_include)
+if(RAD_BUILD_IMAGESR)
+  if(RAD_HIP_FOUND AND "gfx1201" IN_LIST RAD_GPU_TARGETS)
+    set(IMAGESR_WITH_HIP ON)
+  endif()
+  add_subdirectory(prototype/imagesr)
+  install(FILES prototype/imagesr/kandinsky-imagesr-bf16.recipe
+          DESTINATION "${CMAKE_INSTALL_DATADIR}/radiance/recipes")
+endif()
 add_subdirectory(plugin/exl3i)
 add_subdirectory(plugin/exl3quant)
 add_subdirectory(plugin/qwen35_exl3)
