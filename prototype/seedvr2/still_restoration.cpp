@@ -35,7 +35,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     const int rows = axis * axis;
     if (ctx->max_tok < rows) return RAD_E_SHAPE;
     auto& m = models[slot];
-    const auto frames = rad_meta_geti(meta, "seedvr2.clip_frames", 1);
+    const auto frames = rad_meta_geti(meta, "restoration.clip_frames", rad_meta_geti(meta, "seedvr2.clip_frames", 1));
     if (frames < 1 || frames > INT32_MAX) return RAD_E_INVAL;
     m.max_frames = frames;
     m.side = side;
@@ -151,7 +151,13 @@ static void step(RadCtx* c, const RadBatch* batch) {
 } // namespace seedvr2_restoration
 
 extern "C" int64_t rad_arch_encode_geom(int32_t kind, const int64_t* in, int32_t* out, int64_t cap) {
-    return seedvr2_temporal_sampler::encode_geometry(kind, in, out, cap);
+    const auto n = seedvr2_temporal_sampler::encode_geometry(kind, in, out, cap);
+    if (n > 0 && out) {
+        out[1] = in[1] / 8;
+        out[2] = in[2] / 8;
+        out[3] = seedvr2::FixedPositive::text_rows;
+    }
+    return n;
 }
 
 RAD_ARCH_MULTI_INSTANCE()

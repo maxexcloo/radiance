@@ -3117,7 +3117,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     }
     if (restoration) {
         auto d = std::make_unique<gen::RestorationDriver>();
-        RAD_TRY(d->init(ranks_[0]->program, ranks_[0]->device, ranks_[0]->ctx.stream()));
+        RAD_TRY(d->init(ranks_[0]->program, ranks_[0]->device, ranks_[0]->ctx.stream(),
+                        rad_tools_encode_geom(plugins_)));
         restoration_ = d.get();
         gen_ = std::move(d);
     } else if (shape_gen) {

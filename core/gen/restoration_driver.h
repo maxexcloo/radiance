@@ -4,6 +4,7 @@
 #include "gen.h"
 #include "pass.h"
 #include "restoration_tiles.h"
+#include "video.h"
 
 #include <optional>
 
@@ -22,16 +23,26 @@ struct RestorationRequest {
     std::shared_ptr<RestorationTicket> ticket;
 };
 
+struct ClipRestorationRequest {
+    std::vector<mm::Frame> frames;
+    int factor = 1;
+    uint64_t seed = 0;
+    double fps = 0;
+    std::shared_ptr<VideoTicket> ticket;
+};
+
 class RestorationDriver final : public IPassDriver {
 public:
     ~RestorationDriver() override;
-    static int64_t device_bytes(const Program&);
-    int init(const Program&, int device, RadStream);
+    using EncodeGeometry = decltype(&rad_arch_encode_geom);
+    static int64_t device_bytes(const Program&, EncodeGeometry = nullptr);
+    int init(const Program&, int device, RadStream, EncodeGeometry = nullptr);
 
     int submit(RestorationRequest, std::string* why);
+    int submit(ClipRestorationRequest, std::string* why);
     void shutdown(const char* why, int status) override;
     const RadBatch* next(int step) override;
-    const RadBatch* batch_for(int) const override { return &batch_; }
+    const RadBatch* batch_for(int) const override { return clip_ ? &clip_batch_ : &batch_; }
     const std::vector<Readback>& readbacks() const override { return readbacks_; }
     int done() override;
     int64_t queued() const override;
@@ -40,6 +51,17 @@ public:
 private:
     void finish(int status, const char* why = "");
     void publish();
+    const RadBatch* next_clip(int step);
+    int done_clip();
+
+    EncodeGeometry clip_geometry_ = nullptr;
+    int max_frames_ = 0;
+    int64_t clip_capacity_ = 0;
+    rad_buf clip_output_ = RAD_NULL_HANDLE;
+    std::optional<ClipRestorationRequest> clip_;
+    std::array<int32_t, 25> clip_dims_{};
+    RadVideoGenBatch video_{};
+    RadBatch clip_batch_{};
 
     int device_ = 0;
     RadStream stream_ = nullptr;

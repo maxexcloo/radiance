@@ -2136,7 +2136,11 @@ int64_t rad_arch_video_positions(int which, const RadVideoGeom* g, float* pos, i
  * returns the count, with `out` it fills out[cap]; negative for media the encoders cannot take.
  * Entry 0 of an Aencode geometry is the samples padded to the encoder's hop, entry 23 of a Vencode
  * geometry the frames padded to whole clips and entry 24 its latent frames: the driver stages the
- * media padded to those lengths. A plugin with encoders exports it. Called on any thread. */
+ * media padded to those lengths. A fresh clip restoration package opts in with integer metadata
+ * restoration.clip_frames (original length cap) and string restoration.clip_output (device U8
+ * [pixels,3] buffer name). Its 25-entry VENCODE geometry also returns original frames, latent
+ * height, latent width and fixed text rows in entries 0..3. A plugin with encoders exports it.
+ * Called on any thread. */
 int64_t rad_arch_encode_geom(int32_t kind, const int64_t* in, int32_t* out, int64_t cap);
 
 /* The packed sequence of a step with reference media or keyframes in: `ref_tab` is

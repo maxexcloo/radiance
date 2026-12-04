@@ -29,7 +29,7 @@ def bundle(convert, home, model, encoder, decoder, output, tile_side, seed, fixt
         for name in sorted(shards):
             args.extend(["--add", model / name])
         if clip_frames > 1:
-            args.extend(["--set", f"seedvr2.clip_frames={clip_frames}"])
+            args.extend(["--set", f"restoration.clip_frames={clip_frames}", "--set", "restoration.clip_output=vae.rgb8"])
         rows = (tile_side // 16)**2
         max_tokens = rows if clip_frames == 1 else 58 + rows * (1 + (clip_frames + 2) // 4)
         args.extend(["--arch", arch, "--home", home, "--kernels", "ref", "--set", "radiance.text=none",

@@ -3,6 +3,7 @@
 #include "build/startup.h"
 #include "gen/restoration_driver.h"
 #include "iface.h"
+#include "mm/mp4.h"
 #include "runtime/ctx.h"
 
 #include <algorithm>
@@ -23,15 +24,14 @@ static bool save(const fs::path& path, const void* data, size_t bytes) {
     return data && bool(std::ofstream(path, std::ios::binary).write(static_cast<const char*>(data), bytes));
 }
 
-static int still(Ctx& ctx, Program& program, const fs::path& dir) {
-    gen::RestorationDriver driver;
+static int still(Ctx& ctx, gen::RestorationDriver& driver, const fs::path& dir) {
     gen::RestorationRequest request;
     request.width = request.height = 16;
     request.factor = 2;
     request.pixels = read(dir / "source.rgb");
     auto ticket = request.ticket = std::make_shared<gen::RestorationTicket>();
     std::string why;
-    if (driver.init(program, 0, ctx.stream()) < 0 || driver.submit(std::move(request), &why) < 0) return 1;
+    if (driver.submit(std::move(request), &why) < 0) return 1;
     int step = 0;
     for (auto pass : {RAD_GEN_PASS_COND, RAD_GEN_PASS_DENOISE, RAD_GEN_PASS_DECODE}) {
         const auto* batch = driver.next(step++);
@@ -113,10 +113,82 @@ static int clip(Ctx& ctx, Program& program, EncodeGeomFn geometry, const fs::pat
            !pass(RAD_GEN_PASS_VDECODE) ? 0 : 1;
 }
 
+static int clip_request(Ctx& ctx, Program& program, EncodeGeomFn geometry, int factor, const fs::path& dir) {
+    std::string why;
+    auto failed = [&](int line) {
+        std::fprintf(stderr, "Clip request check failed at line %d (%s)\n", line, why.c_str());
+        return 1;
+    };
+    constexpr int count = 7, height = 16, width = 32, plane = height * width * 3;
+    const auto input = read(dir / "source.mov");
+    const auto resized = read(dir / "resized.rgb");
+    if (resized.size() != count * plane) return failed(__LINE__);
+    gen::RestorationDriver driver;
+    if (driver.init(program, 0, ctx.stream(), geometry) < 0) return failed(__LINE__);
+    mm::Video video;
+    auto all = [](const mm::VideoInfo& info, const void*) -> std::vector<int64_t> {
+        return info.n_frames == count ? std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6} : std::vector<int64_t>{};
+    };
+    if (mm::decode_video(input.data(), input.size(), all, nullptr, gen::restoration_max_pixels, &video, &why) < 0 ||
+        video.info.fps != 12 || video.frames.size() != count) return failed(__LINE__);
+    gen::ClipRestorationRequest req;
+    req.factor = factor;
+    req.fps = video.info.fps;
+    req.seed = 519;
+    req.frames = std::move(video.frames);
+    auto ticket = req.ticket = std::make_shared<gen::VideoTicket>();
+    ++req.frames.back().h;
+    if (driver.submit(req, &why) >= 0) return failed(__LINE__);
+    --req.frames.back().h;
+    req.frames.push_back(req.frames.back());
+    if (driver.submit(req, &why) >= 0) return failed(__LINE__);
+    req.frames.pop_back();
+    if (driver.submit(req, &why) < 0 || driver.submit(req, &why) != RAD_E_STATE) return failed(__LINE__);
+    ticket->cancel.store(true);
+    if (driver.next(0) || ticket->status() != RAD_E_CANCELLED || driver.queued() || driver.running()) return failed(__LINE__);
+    ticket = req.ticket = std::make_shared<gen::VideoTicket>();
+    if (driver.submit(std::move(req), &why) < 0 || driver.queued() != 1) return failed(__LINE__);
+    int step = 0;
+    for (int pass : {RAD_GEN_PASS_VENCODE, RAD_GEN_PASS_VSTEP, RAD_GEN_PASS_VDECODE}) {
+        const auto* batch = driver.next(step++);
+        if (!batch || batch != driver.batch_for(0) || batch->gen != pass ||
+            driver.running() != 1 || driver.queued()) return failed(__LINE__);
+        if (pass == RAD_GEN_PASS_VENCODE) {
+            if (ctx.quiesce() < 0) return failed(__LINE__);
+            const auto* v = batch->vgen_b;
+            if (v->enc_frames != 9 || v->enc_width != width || v->enc_height != height ||
+                !std::equal(resized.begin(), resized.end(), v->enc_pixels)) return failed(__LINE__);
+            for (int f = count; f < v->enc_frames; ++f)
+                if (!std::equal(resized.end() - plane, resized.end(), v->enc_pixels + f * plane)) return failed(__LINE__);
+        }
+        if (ctx.run_step(batch) < 0) return failed(__LINE__);
+        for (const auto& rb : driver.readbacks())
+            if (rad_memcpy_async(rb.host, ctx.buf_ptr(rb.buf), rb.bytes, ctx.stream()) < 0) return failed(__LINE__);
+        if (ctx.quiesce() < 0 || driver.done() < 0) return failed(__LINE__);
+    }
+    gen::VideoEvent event;
+    if (!ticket->next(&event, 0, nullptr) || event.kind != gen::VideoEvent::FRAMES ||
+        event.first || event.n != count || event.rgb.size() != count * plane || ticket->frames != count ||
+        ticket->width != width || ticket->height != height || ticket->fps != 12 ||
+        !ticket->finished() || ticket->status() != RAD_OK || driver.queued() || driver.running() ||
+        !save(dir / "result.rgb", event.rgb.data(), event.rgb.size())) return failed(__LINE__);
+    mm::Mp4Writer writer;
+    std::string mp4;
+    if (writer.open(width, height, 12, 1, 0, 0, &why) < 0 ||
+        writer.add_frames(event.rgb.data(), event.n, &why) < 0 || writer.finish(&mp4, &why) < 0 ||
+        !save(dir / "result.mp4", mp4.data(), mp4.size())) return failed(__LINE__);
+    mm::Video delivered;
+    if (mm::decode_video(reinterpret_cast<const uint8_t*>(mp4.data()), mp4.size(), all, nullptr,
+                         gen::restoration_max_pixels, &delivered, &why) < 0 ||
+        delivered.info.fps != 12 || delivered.info.w != width || delivered.info.h != height ||
+        delivered.frames.size() != count) return failed(__LINE__);
+    return factor == 2 ? still(ctx, driver, dir.parent_path() / "still") : 0;
+}
+
 int main(int argc, char** argv) {
     if (argc != 5) return 2;
     const std::string mode = argv[3];
-    if (mode != "still" && mode != "clip") return 2;
+    if (mode != "still" && mode != "clip" && mode != "request1" && mode != "request2") return 2;
     RadDeviceProps props{};
     if (rad_dev_props(0, &props) < 0 || !props.is_host_backend) return 2;
     RadFile file;
@@ -142,5 +214,11 @@ int main(int argc, char** argv) {
     desc.arch_step = desc.registry->plugin(plugins.arch_plugin)->arch_step;
     Ctx ctx;
     if (ctx.init(desc) < 0 || ctx.bind_thread() < 0) return 1;
-    return mode == "still" ? still(ctx, program, argv[4]) : clip(ctx, program, rad_tools_encode_geom(plugins), argv[4]);
+    const auto geometry = rad_tools_encode_geom(plugins);
+    if (mode == "still") {
+        gen::RestorationDriver driver;
+        return driver.init(program, 0, ctx.stream(), geometry) < 0 ? 1 : still(ctx, driver, argv[4]);
+    }
+    if (mode == "clip") return clip(ctx, program, geometry, argv[4]);
+    return clip_request(ctx, program, geometry, mode == "request1" ? 1 : 2, argv[4]);
 }
