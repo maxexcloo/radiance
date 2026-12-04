@@ -20,3 +20,5 @@ rad_add_plugin(seedvr2_visual_head_fixture architectures SOURCES visual_head_fix
 set_target_properties(seedvr2_visual_head_fixture PROPERTIES EXCLUDE_FROM_ALL TRUE)
 rad_add_plugin(seedvr2_temporal_upsample_fixture architectures SOURCES temporal_upsample_fixture.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
 set_target_properties(seedvr2_temporal_upsample_fixture PROPERTIES EXCLUDE_FROM_ALL TRUE)
+rad_add_plugin(seedvr2_temporal_decoder_fixture architectures SOURCES temporal_decoder_fixture.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
+set_target_properties(seedvr2_temporal_decoder_fixture PROPERTIES EXCLUDE_FROM_ALL TRUE)

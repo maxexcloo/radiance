@@ -7,6 +7,7 @@ using namespace rad::arch;
 
 constexpr int groups = 32;
 struct Layer {
+    int channels;
     rad_buf activated, output;
     rad_weight gamma, beta, weight, bias;
     rad_op norm, silu, conv;
@@ -27,6 +28,7 @@ static rad_weight weight(RadBuilder* b, const char* key, std::initializer_list<i
 static int declare_layer(RadBuilder* b, Layer& l, Names& names, const char* norm, const char* conv,
                          const char* act, const char* out, int cin, int cout, int64_t cap,
                          rad_buf stats, rad_buf grid, rad_buf input, rad_buf skip = 0) {
+    l.channels = cin;
     l.gamma = weight(b, names.f("%s.weight", norm), {cin});
     l.beta = weight(b, names.f("%s.bias", norm), {cin});
     l.weight = weight(b, names.f("%s.weight", conv), {cout, cin, 3, 3, 3});
@@ -73,25 +75,29 @@ static int declare_residual(RadBuilder* b, Residual& r, const char* scope, int c
 }
 
 static int issue_layer(RadCtx* c, const Layer& l, rad_buf stats, rad_buf grid, int64_t rows,
-                       rad_buf input, rad_buf skip = 0) {
+                       rad_buf input, rad_buf skip = 0, int frames = 1) {
     const auto act = brows(l.activated, rows);
-    RAD_ARCH_TRY(RAD_ISSUE_N(c, l.norm, rows, brows(input, rows), RAD_W(l.gamma), RAD_W(l.beta),
-                             RAD_NONE, RAD_B(stats), act));
+    const int64_t plane = rows / frames;
+    for (int t = 0; t < frames; ++t) {
+        auto x = brows(input, plane), y = brows(l.activated, plane);
+        x.offset = y.offset = t * plane * l.channels;
+        RAD_ARCH_TRY(RAD_ISSUE_N(c, l.norm, plane, x, RAD_W(l.gamma), RAD_W(l.beta), RAD_NONE, RAD_B(stats), y));
+    }
     RAD_ARCH_TRY(RAD_ISSUE_N(c, l.silu, rows, act, act));
     return RAD_ISSUE_N(c, l.conv, rows, act, RAD_W(l.weight), RAD_W(l.bias),
                        RAD_B(grid), skip ? brows(skip, rows) : RAD_NONE, brows(l.output, rows));
 }
 
 static int issue_residual(RadCtx* c, const Residual& r, rad_buf stats, rad_buf grid, int64_t rows,
-                          rad_buf& input) {
+                          rad_buf& input, int frames = 1) {
     rad_buf skip = input;
     if (r.projected) {
         skip = r.projected;
         RAD_ARCH_TRY(RAD_ISSUE_N(c, r.project, rows, brows(input, rows), RAD_W(r.weight),
                                  RAD_W(r.bias), RAD_NONE, brows(skip, rows)));
     }
-    RAD_ARCH_TRY(issue_layer(c, r.layers[0], stats, grid, rows, input));
-    RAD_ARCH_TRY(issue_layer(c, r.layers[1], stats, grid, rows, r.layers[0].output, skip));
+    RAD_ARCH_TRY(issue_layer(c, r.layers[0], stats, grid, rows, input, 0, frames));
+    RAD_ARCH_TRY(issue_layer(c, r.layers[1], stats, grid, rows, r.layers[0].output, skip, frames));
     input = r.layers[1].output;
     return RAD_OK;
 }

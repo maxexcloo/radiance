@@ -18,7 +18,8 @@ int main(int argc, char** argv) {
     const bool sampler = argc == 5 && std::strcmp(argv[4], "--sampler") == 0;
     const bool head = argc == 5 && std::strcmp(argv[4], "--visual-head") == 0;
     const bool temporal = argc == 5 && std::strcmp(argv[4], "--temporal-upsample") == 0;
-    if (argc != 4 && !sampler && !head && !temporal) return 2;
+    const bool video_decoder = argc == 5 && std::strcmp(argv[4], "--temporal-decoder") == 0;
+    if (argc != 4 && !sampler && !head && !temporal && !video_decoder) return 2;
     const std::filesystem::path fixture = argv[3];
     RadDeviceProps props{};
     if (rad_dev_props(0, &props) < 0 || !props.is_host_backend) return 2;
@@ -26,7 +27,8 @@ int main(int argc, char** argv) {
     if (model.open(argv[1]) < 0) return 1;
     LoadedPlugins plugins;
     const char* arch = "seedvr2_still_vae";
-    if (temporal) arch = "seedvr2_temporal_upsample_fixture";
+    if (video_decoder) arch = "seedvr2_temporal_decoder_fixture";
+    else if (temporal) arch = "seedvr2_temporal_upsample_fixture";
     else if (head) arch = "seedvr2_visual_head_fixture";
     else if (sampler) arch = "seedvr2_sampler_fixture";
     if (rad_tools_load_plugins(argv[2], {"ref"}, arch, "", &plugins) < 0) return 1;
@@ -34,8 +36,9 @@ int main(int argc, char** argv) {
     const int max_patches = h * w / 256 + 1;
     const int latent_capacity = 4 * max_patches, pixel_capacity = 256 * max_patches;
     RadBuildCtx build{};
-    constexpr int clip_frames = 5, clip_height = 2, clip_width = 3;
-    build.max_tok = temporal ? clip_frames * clip_height * clip_width : max_patches;
+    const int clip_frames = video_decoder ? 3 : 5, clip_height = 2, clip_width = video_decoder ? 2 : 3;
+    const int clip_capacity = clip_frames * clip_height * clip_width;
+    build.max_tok = video_decoder ? clip_capacity / 4 : temporal ? clip_capacity : max_patches;
     build.world_size = 1;
     build.scope = "";
     ContainerMeta meta(model);
@@ -63,16 +66,24 @@ int main(int argc, char** argv) {
         }
         return nullptr;
     };
-    if (temporal) {
-        constexpr int channels = 512;
-        const char* scope = "vae.decoder.up_blocks.0.upsamplers.0";
-        auto* input = static_cast<char*>(buffer("fixture.up_input", RAD_BF16, build.max_tok, channels, RAD_BUF_PERSIST));
-        auto* output = static_cast<const char*>(buffer((std::string(scope) + ".output").c_str(), RAD_BF16,
-                                                       8 * build.max_tok, channels, RAD_BUF_TRANSIENT));
-        auto* grid = static_cast<const int32_t*>(buffer((std::string(scope) + ".grid").c_str(), RAD_I32,
-                                                        3, 0, RAD_BUF_PERSIST));
-        if (!input || !output || !grid || !std::ifstream(fixture / "features.bf16", std::ios::binary)
-                .read(input, build.max_tok * channels * sizeof(uint16_t))) return 1;
+    if (temporal || video_decoder) {
+        const int input_channels = video_decoder ? 16 : 512, output_channels = video_decoder ? 3 : 512;
+        const int spatial_scale = video_decoder ? 8 : 2, temporal_scale = video_decoder ? 4 : 2;
+        const int out_capacity = clip_capacity * spatial_scale * spatial_scale * temporal_scale;
+        const std::string up_scope = "vae.decoder.up_blocks.0.upsamplers.0";
+        const auto output_name = video_decoder ? "vae.decoder.rgb" : up_scope + ".output";
+        const auto grid_name = video_decoder ? "vae.decoder.up_blocks.2.upsamplers.0.grid" : up_scope + ".grid";
+        auto* input = static_cast<char*>(buffer(video_decoder ? "dit.denoised_latent" : "fixture.up_input",
+                RAD_BF16, clip_capacity, input_channels, RAD_BUF_PERSIST));
+        auto* output = static_cast<const char*>(buffer(output_name.c_str(), RAD_BF16, out_capacity,
+                                                       output_channels, RAD_BUF_TRANSIENT));
+        auto* grid = static_cast<const int32_t*>(buffer(grid_name.c_str(), RAD_I32, 3, 0, RAD_BUF_PERSIST));
+        auto* rgb = video_decoder ? static_cast<char*>(buffer("vae.rgb8", RAD_U8, out_capacity, 3, RAD_BUF_PERSIST)) : nullptr;
+        auto* level_one = video_decoder ? static_cast<const char*>(buffer("fixture.level_one", RAD_BF16,
+                    clip_capacity * 64, 512, RAD_BUF_PERSIST)) : nullptr;
+        if (!input || !output || !grid || (video_decoder && (!rgb || !level_one))) return 1;
+        if (!std::ifstream(fixture / (video_decoder ? "latent.bf16" : "features.bf16"), std::ios::binary)
+                .read(input, clip_capacity * input_channels * sizeof(uint16_t))) return 1;
         RadVideoGenBatch clip{};
         clip.n_chunks = 1;
         clip.geom.lat_h = clip_height;
@@ -80,13 +91,27 @@ int main(int argc, char** argv) {
         RadBatch batch{};
         batch.gen = RAD_GEN_PASS_VDECODE;
         batch.vgen_b = &clip;
-        for (int frames : {clip_frames, 3, 1}) {
+        for (int frames : {clip_frames, video_decoder ? 2 : 3, 1}) {
             clip.geom.lat_frames = frames;
             if (ctx.run_step(&batch) < 0 || ctx.quiesce() < 0) return 1;
-            if (grid[0] != 2 * frames - 1 || grid[1] != 2 * clip_height || grid[2] != 2 * clip_width) return 1;
-            const size_t bytes = grid[0] * grid[1] * grid[2] * channels * sizeof(uint16_t);
-            if (!std::ofstream(fixture / ("up-" + std::to_string(frames) + ".bf16"), std::ios::binary)
-                    .write(output, bytes)) return 1;
+            if (grid[0] != 1 + temporal_scale * (frames - 1) ||
+                grid[1] != spatial_scale * clip_height || grid[2] != spatial_scale * clip_width) return 1;
+            const size_t elements = grid[0] * grid[1] * grid[2] * output_channels;
+            const auto name = (video_decoder ? "decoded-" : "up-") + std::to_string(frames);
+            if (!std::ofstream(fixture / (name + ".bf16"), std::ios::binary).write(output, elements * 2)) return 1;
+            if (video_decoder) {
+                if (!std::ofstream(fixture / (name + ".rgb"), std::ios::binary).write(rgb, elements)) return 1;
+                const size_t level_bytes = grid[0] * (grid[1] / 2) * (grid[2] / 2) * 512 * sizeof(uint16_t);
+                if (!std::ofstream(fixture / ("level-one-" + std::to_string(frames) + ".bf16"), std::ios::binary)
+                        .write(level_one, level_bytes)) return 1;
+            }
+        }
+        if (video_decoder) {
+            clip.n_chunks = 2;
+            clip.chunk = 1;
+            if (ctx.run_step(&batch) >= 0) return 1;
+            clip.n_chunks = 1;
+            clip.chunk = 0;
         }
         clip.geom.lat_frames = clip_frames + 1;
         return ctx.run_step(&batch) < 0 ? 0 : 1;
