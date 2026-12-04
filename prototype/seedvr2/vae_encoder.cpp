@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vae_encoder.h"
 
-#pragma push_macro("RAD_ARCH_PLUGIN")
-#undef RAD_ARCH_PLUGIN
-#define RAD_ARCH_PLUGIN(...)
-#include "patch_input.cpp"
-#pragma pop_macro("RAD_ARCH_PLUGIN")
+#include "patch_input.h"
 
 namespace seedvr2_vae_encoder {
 using namespace seedvr2_vae_encode;
 static bool conditioned[RAD_MAX_SLOTS];
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    RAD_ARCH_TRY(seedvr2_patch_input::declare(b, meta, ctx));
+    RAD_ARCH_TRY(seedvr2_patch_input::declare(b, ctx, 0));
     const int slot = rad_build_slot(ctx);
     conditioned[slot] = false;
     return seedvr2_vae_encode::declare(b, meta, ctx, seedvr2_patch_input::models[slot].encoded);
@@ -27,10 +23,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
             rad_step_fail(c, "SeedVR2 input projection requires a matching encoded tile");
             return;
         }
-        seedvr2_patch_input::step(c, batch);
+        seedvr2_patch_input::project(c, batch);
         return;
     }
     conditioned[slot] = encode(c, batch) >= 0;
 }
 } // namespace seedvr2_vae_encoder
+RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN(seedvr2_vae_encoder, "seedvr2_vae_encoder", "", "0.1", "SeedVR2 s8 still encoder and 3B input projection")

@@ -11,3 +11,8 @@ rad_add_plugin(seedvr2_still_vae architectures SOURCES vae.cpp INCLUDES ${RADIAN
 add_executable(seedvr2_trace ../imagesr/trace.cpp)
 target_link_libraries(seedvr2_trace PRIVATE radiance::abi ${CMAKE_DL_LIBS})
 set_target_properties(seedvr2_trace PROPERTIES ENABLE_EXPORTS ON)
+
+# Build the injected-prediction plugin only when the host fixture requests it.
+set(RAD_PLUGIN_INSTALL OFF)
+rad_add_plugin(seedvr2_sampler_fixture architectures SOURCES sampler_fixture.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
+set_target_properties(seedvr2_sampler_fixture PROPERTIES EXCLUDE_FROM_ALL TRUE)
