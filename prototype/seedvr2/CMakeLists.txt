@@ -24,3 +24,7 @@ rad_add_plugin(seedvr2_temporal_decoder_fixture architectures SOURCES temporal_d
 set_target_properties(seedvr2_temporal_decoder_fixture PROPERTIES EXCLUDE_FROM_ALL TRUE)
 rad_add_plugin(seedvr2_temporal_vae_fixture architectures SOURCES temporal_vae_fixture.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
 set_target_properties(seedvr2_temporal_vae_fixture PROPERTIES EXCLUDE_FROM_ALL TRUE)
+rad_add_plugin(seedvr2_3b_still architectures SOURCES still_restoration.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
+rad_add_plugin(seedvr2_one_block_fixture architectures SOURCES still_restoration.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
+target_compile_definitions(seedvr2_one_block_fixture PRIVATE SEEDVR2_ONE_BLOCK_FIXTURE)
+set_target_properties(seedvr2_3b_still seedvr2_one_block_fixture PROPERTIES EXCLUDE_FROM_ALL TRUE)

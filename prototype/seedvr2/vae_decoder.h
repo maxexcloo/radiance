@@ -25,7 +25,7 @@ struct Decoder {
 };
 static Decoder decoders[RAD_MAX_SLOTS];
 
-static int declare_decoder(RadBuilder* b, const RadBuildCtx* ctx, bool temporal) {
+static int declare_decoder(RadBuilder* b, const RadBuildCtx* ctx, bool temporal, int output_kind = RAD_BUF_TRANSIENT) {
     const int slot = rad_build_slot(ctx);
     if (ctx->rank || ctx->world_size != 1 || slot < 0 || slot >= RAD_MAX_SLOTS) return RAD_E_INVAL;
     if (ctx->max_tok < 1 || ctx->max_tok > 0xffff0000LL / (4 * features * 2)) return RAD_E_SHAPE;
@@ -79,7 +79,7 @@ static int declare_decoder(RadBuilder* b, const RadBuildCtx* ctx, bool temporal)
     }
     d.pixel_capacity = cap;
     return declare_layer(b, d.output, names, "vae.decoder.conv_norm_out", "vae.decoder.conv_out",
-                         "vae.decoder.final_act", "vae.decoder.rgb", cin, 3, cap, d.stats, grid, input);
+                         "vae.decoder.final_act", "vae.decoder.rgb", cin, 3, cap, d.stats, grid, input, 0, output_kind);
 }
 
 struct Output {
