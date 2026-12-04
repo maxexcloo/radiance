@@ -424,11 +424,22 @@ json Server::capabilities() const {
      * route to a decision model without trying a generation; null when it serves none. */
     caps["decision"] = opt_.decision_type.empty() ? json(nullptr) : json(opt_.decision_type);
     /* What a video request may carry. */
-    if (deps_.restoration && mm::decoder_available()) caps["restoration"] = {
-        {"media_types", json::array({"image/png", "image/jpeg", "image/webp"})},
-        {"scales", json::array({1, 2, 4})},
-        {"max_output_pixels", gen::restoration_max_pixels},
-    };
+    if (deps_.restoration && mm::decoder_available()) {
+        auto& restoration = caps["restoration"];
+        restoration = {
+            {"media_types", json::array({"image/png", "image/jpeg", "image/webp"})},
+            {"scales", json::array({1, 2, 4})},
+            {"max_output_pixels", gen::restoration_max_pixels},
+        };
+        if (deps_.restoration->clip_frames() && mm::h264_roundtrip_available()) {
+            restoration["media_types"].push_back("video/mp4");
+            restoration["media_types"].push_back("video/quicktime");
+            restoration["video"] = {{"max_frames", deps_.restoration->clip_frames()},
+                                    {"max_output_side", deps_.restoration->geometry().tile_side},
+                                    {"size_multiple", deps_.restoration->geometry().latent_scale},
+                                    {"constant_frame_rate", true}, {"audio", false}};
+        }
+    }
     if (deps_.videos) video_caps(caps, deps_.videos);
     if (deps_.shapes) shape_caps(caps, deps_.shapes);
     /* The efforts a chat request may send, probed from the template at startup; null when it

@@ -4,7 +4,9 @@
 #include "gen/restoration_driver.h"
 #include "iface.h"
 #include "mm/mp4.h"
+#include "rad_plugin.h"
 #include "runtime/ctx.h"
+#include "server/server.h"
 
 #include <algorithm>
 #include <array>
@@ -185,10 +187,119 @@ static int clip_request(Ctx& ctx, Program& program, EncodeGeomFn geometry, int f
     return factor == 2 ? still(ctx, driver, dir.parent_path() / "still") : 0;
 }
 
+static int public_api(Program& program, Ctx* ctx, RadStream stream, EncodeGeomFn geometry, const fs::path& dir) {
+    namespace http = rad::server;
+    gen::RestorationDriver driver;
+    if (driver.init(program, 0, stream, geometry) < 0) return 1;
+    http::Deps deps;
+    deps.restoration = &driver;
+    http::ServerOptions options;
+    options.model_id = "seedvr2";
+    http::Server server(deps, options);
+    const auto& router = server.router();
+    const auto caps = Json::parse(server.capabilities_json())["restoration"]["video"];
+    if (caps["max_frames"] != 7 || caps["size_multiple"] != 16 || caps["audio"] != false) return 1;
+    auto submit = [&](const char* file, const char* key, int scale = 2) {
+        const auto bytes = read(dir / file);
+        http::HttpRequest req;
+        req.path = "/v1/upscales";
+        req.method = "POST";
+        req.headers["Idempotency-Key"] = key;
+        req.form = {{"model", "", "", "seedvr2"}, {"scale", "", "", std::to_string(scale)},
+                    {"source", file, "", {bytes.begin(), bytes.end()}}};
+        if (std::string_view(file) != "source.png") req.form.push_back({"seed", "", "", "519"});
+        return router.dispatch(req);
+    };
+    auto await = [&](auto predicate) {
+        for (int i = 0; i < 2000; ++i) {
+            if (predicate()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return false;
+    };
+    const auto expected = read(dir / "expected.rgb");
+    const auto still_rgb = read(dir / "still.rgb");
+    for (auto [source, reason] : {std::pair{"audio.mov", "audio"}, {"vfr.mov", "timing"}, {"long.mov", "limit"}}) {
+        auto r = submit(source, source);
+        if (r.status != 400 || r.body.find(reason) == std::string::npos) {
+            std::fprintf(stderr, "%s: %s\n", source, r.body.c_str());
+            return 1;
+        }
+    }
+    if (submit("source.mov", "unaligned", 1).status != 400 || submit("source.mov", "too-wide", 4).status != 400)
+        return 1;
+    for (auto [file, key] : {std::pair{"fractional.mov", "cancel"}, {"fractional.mov", "fractional"},
+                             {"source.mov", "video"}, {"source.png", "image"}}) {
+        const bool cancel = std::string_view(key) == "cancel";
+        const bool fractional = std::string_view(key) == "fractional";
+        const bool image = std::string_view(file) == "source.png";
+        if (fractional && ctx) continue;
+        const auto accepted = submit(file, key);
+        if (accepted.status != 202) { std::fprintf(stderr, "%s\n", accepted.body.c_str()); return 1; }
+        const auto job = Json::parse(accepted.body);
+        const std::string path = "/v1/upscales/" + job["id"].get<std::string>();
+        if (!await([&]{ return driver.queued() == 1; }) ||
+            router.call("GET", path + "/content").status != 409) return 1;
+        if (cancel) {
+            if (job["fps_num"] != 24000 || job["fps_den"] != 1001 ||
+                router.call("DELETE", path).status != 202 || driver.next(0) ||
+                !await([&]{ return Json::parse(router.call("GET", path).body)["status"] == "cancelled"; }))
+                return 1;
+            continue;
+        }
+        if (submit(file, key).status != 202 || submit(file, key, 1).status != 409 ||
+            submit(file, "busy").status != 429) return 1;
+        for (int step = 0; step < 3; ++step) {
+            const auto* b = driver.next(step);
+            if (!b || (ctx && ctx->run_step(b) < 0)) return 1;
+            for (const auto& rb : driver.readbacks()) {
+                if (ctx) {
+                    if (rad_memcpy_async(rb.host, ctx->buf_ptr(rb.buf), rb.bytes, stream) < 0) return 1;
+                } else if (image) {
+                    if (rb.bytes != int64_t(still_rgb.size() * sizeof(uint16_t))) return 1;
+                    std::transform(still_rgb.begin(), still_rgb.end(), static_cast<uint16_t*>(rb.host),
+                                   [](uint8_t v) { return rad_f32_to_bf16(v * (2.0f / 255) - 1); });
+                } else {
+                    // Exercise transport and muxing from the certified RGB payload without running model layers.
+                    if (expected.size() != size_t(rb.bytes)) return 1;
+                    std::memcpy(rb.host, expected.data(), expected.size());
+                }
+            }
+            if (rad_stream_sync(stream) < 0 || driver.done() < 0) return 1;
+        }
+        if (!await([&]{ return Json::parse(router.call("GET", path).body)["status"] == "completed"; })) {
+            std::fprintf(stderr, "%s\n", router.call("GET", path).body.c_str()); return 1;
+        }
+        const auto content = router.call("GET", path + "/content");
+        if (content.status != 200 || content.content_type != (image ? "image/png" : "video/mp4")) return 1;
+        const auto* bytes = reinterpret_cast<const uint8_t*>(content.body.data());
+        std::string why;
+        if (image) {
+            mm::Frame restored;
+            if (mm::decode_image(bytes, content.body.size(), gen::restoration_max_pixels, &restored, &why) < 0 ||
+                restored.w != 32 || restored.h != 32 || restored.rgb != still_rgb) return 1;
+        } else if (fractional) {
+            int num = 0, den = 0;
+            std::vector<mm::Frame> frames;
+            if (mm::decode_restoration_clip(bytes, content.body.size(), 7, 32, gen::restoration_max_pixels,
+                                            &frames, &num, &den, &why) < 0 ||
+                frames.size() != 7 || num != 24000 || den != 1001) return 1;
+        } else {
+            const auto gold = read(dir / "expected.mp4");
+            if (job["frames"] != 7 || job["width"] != 32 || job["height"] != 16 || job["fps_num"] != 12 ||
+                job["fps_den"] != 1 || content.body.size() != gold.size() ||
+                !std::equal(gold.begin(), gold.end(), bytes) ||
+                !save(dir / (ctx ? "api.mp4" : "transport.mp4"), bytes, content.body.size())) return 1;
+        }
+        if (router.call("DELETE", path).status != 200 || router.call("GET", path).status != 404) return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc != 5) return 2;
     const std::string mode = argv[3];
-    if (mode != "still" && mode != "clip" && mode != "request1" && mode != "request2") return 2;
+    if (mode != "still" && mode != "clip" && mode != "request1" && mode != "request2" && mode != "api" && mode != "api-transport") return 2;
     RadDeviceProps props{};
     if (rad_dev_props(0, &props) < 0 || !props.is_host_backend) return 2;
     RadFile file;
@@ -212,9 +323,17 @@ int main(int argc, char** argv) {
     desc.program = &program;
     desc.registry = &rad_tools_registry();
     desc.arch_step = desc.registry->plugin(plugins.arch_plugin)->arch_step;
+    const auto geometry = rad_tools_encode_geom(plugins);
+    if (mode == "api-transport") {
+        RadStream stream = nullptr;
+        if (rad_stream_create(&stream, 0) < 0) return 1;
+        const int result = public_api(program, nullptr, stream, geometry, argv[4]);
+        rad_stream_destroy(stream);
+        return result;
+    }
     Ctx ctx;
     if (ctx.init(desc) < 0 || ctx.bind_thread() < 0) return 1;
-    const auto geometry = rad_tools_encode_geom(plugins);
+    if (mode == "api") return public_api(program, &ctx, ctx.stream(), geometry, argv[4]);
     if (mode == "still") {
         gen::RestorationDriver driver;
         return driver.init(program, 0, ctx.stream(), geometry) < 0 ? 1 : still(ctx, driver, argv[4]);

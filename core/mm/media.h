@@ -80,6 +80,11 @@ struct Video {
 int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* user,
                  int64_t max_pixels, Video* out, std::string* why);
 
+/* Fully decode a single constant-rate silent video track for restoration. Returns its exact rate. */
+int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int max_side,
+                            int64_t decoder_pixel_limit, std::vector<Frame>* frames,
+                            int* fps_num, int* fps_den, std::string* why);
+
 /* The first audio stream as mono float samples at `rate` Hz. Resampled with libswresample at the
  * source's channel layout, then averaged across channels: the plain mean reference loaders
  * (librosa, torchaudio's to-mono) take, where swresample's downmix weights a stereo pair by

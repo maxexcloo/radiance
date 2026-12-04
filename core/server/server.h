@@ -35,7 +35,7 @@
 #include <vector>
 
 namespace rad {
-namespace gen { class RestorationDriver; struct RestorationRequest; }
+namespace gen { class RestorationDriver; struct RestorationRequest; struct ClipRestorationRequest; }
 namespace server {
 
 struct Deps {
@@ -407,6 +407,8 @@ private:
     static HttpResponse restoration_response(RestorationJob&, const HttpRequest&);
     static json restoration_json(const RestorationJob&);
     void restore_work(const std::shared_ptr<RestorationJob>&, gen::RestorationRequest);
+    void restore_work(const std::shared_ptr<RestorationJob>&, gen::ClipRestorationRequest);
+    void finish_restoration(const std::shared_ptr<RestorationJob>&, int, std::string, std::string);
     void stop_restorations();
     static json video_json(const VideoJob& j);
     /* A finished or running job's file: *res, or false with *err. */

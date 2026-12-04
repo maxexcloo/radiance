@@ -39,6 +39,8 @@ public:
     int init(const Program&, int device, RadStream, EncodeGeometry = nullptr);
 
     int submit(RestorationRequest, std::string* why);
+    int clip_frames() const { return max_frames_; }
+    const RadRestorationDecl& geometry() const { return decl_; }
     int submit(ClipRestorationRequest, std::string* why);
     void shutdown(const char* why, int status) override;
     const RadBatch* next(int step) override;

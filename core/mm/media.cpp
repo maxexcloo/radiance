@@ -15,6 +15,7 @@ extern "C" {
 #include <libavutil/channel_layout.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
@@ -49,6 +50,8 @@ int decode_video(const uint8_t*, size_t, SampleFn, const void*, int64_t, Video*,
                  std::string* why) {
     return no_decoder(why);
 }
+int decode_restoration_clip(const uint8_t*, size_t, int, int, int64_t, std::vector<Frame>*,
+                            int*, int*, std::string* why) { return no_decoder(why); }
 int h264_roundtrip(const Frame&, int32_t, Frame*, std::string* why) { return no_decoder(why); }
 bool h264_roundtrip_available() { return false; }
 int decode_audio(const uint8_t*, size_t, int32_t, int64_t, std::vector<float>*,
@@ -628,6 +631,84 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
     /* A stream shorter than its header leaves the last sampled indices unreached. They take the
      * last decoded frame, as a reader that clamps an index past the end would. */
     for (size_t k = next; k < out->index.size(); ++k) out->frames[k] = out->frames[(size_t)last_kept];
+    return RAD_OK;
+}
+
+int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int max_side,
+                            int64_t decoder_pixel_limit, std::vector<Frame>* frames,
+                            int* fps_num, int* fps_den, std::string* why) {
+    Input in;
+    RAD_TRY(in.open(data, n, true, why, decoder_pixel_limit));
+    if (in.fmt->nb_streams != 1) {
+        *why = "video upscaling requires a single silent video track; audio and additional tracks are unsupported";
+        return RAD_E_INVAL;
+    }
+    const AVStream* st = in.fmt->streams[in.stream];
+    const int w = st->codecpar->width, h = st->codecpar->height;
+    if (w < 1 || h < 1 || w > max_side || h > max_side || st->nb_frames > max_frames) {
+        *why = "source dimensions or frame count exceed the restoration model limit";
+        return RAD_E_SHAPE;
+    }
+    const auto rate = st->avg_frame_rate, tb = st->time_base;
+    if (rate.num <= 0 || rate.den <= 0 || tb.num <= 0 || tb.den <= 0) {
+        *why = "video upscaling requires a known constant frame rate";
+        return RAD_E_INVAL;
+    }
+    const auto period = av_inv_q(rate);
+#if LIBAVFORMAT_VERSION_MAJOR >= 61
+    const auto* matrix = av_packet_side_data_get(st->codecpar->coded_side_data,
+                                                 st->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
+#else
+    const auto* matrix = av_stream_get_side_data(st, AV_PKT_DATA_DISPLAYMATRIX, nullptr);
+#endif
+    if (matrix) {
+        *why = "display transforms are unsupported for video upscaling";
+        return RAD_E_INVAL;
+    }
+    SwsContext* sws = nullptr;
+    std::vector<Frame> decoded;
+    int64_t end = 0;
+    bool last_duration_known = false;
+    const int status = decode_frames(in, [&](int64_t i, const AVFrame* f) -> int {
+        if (i >= max_frames || f->width != w || f->height != h) {
+            *why = "video exceeds the frame limit or changes dimensions";
+            return RAD_E_SHAPE;
+        }
+        const int64_t next = av_rescale_q(i + 1, period, tb);
+#if LIBAVUTIL_VERSION_MAJOR >= 58
+        const auto duration = f->duration;
+#else
+        const auto duration = f->pkt_duration;
+#endif
+        if (f->pts == AV_NOPTS_VALUE || f->pts != end || next <= end ||
+            (duration > 0 && duration != next - end)) {
+            *why = "variable, offset or missing presentation timing is unsupported for video upscaling";
+            return RAD_E_INVAL;
+        }
+        if (f->sample_aspect_ratio.num > 0 && f->sample_aspect_ratio.num != f->sample_aspect_ratio.den) {
+            *why = "video upscaling requires square pixels";
+            return RAD_E_INVAL;
+        }
+        const auto* pixel_format = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(f->format));
+        if (!pixel_format || (pixel_format->flags & AV_PIX_FMT_FLAG_ALPHA) ||
+            f->color_trc == AVCOL_TRC_SMPTE2084 || f->color_trc == AVCOL_TRC_ARIB_STD_B67) {
+            *why = "video upscaling requires SDR frames without an alpha channel";
+            return RAD_E_INVAL;
+        }
+        end = next;
+        last_duration_known = duration > 0;
+        return to_rgb(f, &sws, &decoded.emplace_back(), why);
+    }, why);
+    sws_freeContext(sws);
+    if (status < 0) return status;
+    if (decoded.empty() || (st->nb_frames > 0 && size_t(st->nb_frames) != decoded.size()) ||
+        (st->duration != AV_NOPTS_VALUE ? st->duration != end : !last_duration_known)) {
+        *why = "source frame count or duration does not match a complete constant-rate clip";
+        return RAD_E_INVAL;
+    }
+    *fps_num = rate.num;
+    *fps_den = rate.den;
+    *frames = std::move(decoded);
     return RAD_OK;
 }
 
