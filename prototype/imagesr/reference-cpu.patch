@@ -1,0 +1,14 @@
+diff --git a/src/kandinsky_image_sr/baked_transformer.py b/src/kandinsky_image_sr/baked_transformer.py
+index b950c46..d15e1bb 100644
+--- a/src/kandinsky_image_sr/baked_transformer.py
++++ b/src/kandinsky_image_sr/baked_transformer.py
+@@ -189,6 +189,6 @@ class KandinskyImageSRBakedTransformer3DModel(ModelMixin, ConfigMixin):
+             if (
+-                hidden_states.device.type != "cuda"
++                hidden_states.device.type not in {"cuda", "cpu"}
+                 or hidden_states.dtype != torch.bfloat16
+-                or not torch.is_autocast_enabled("cuda")
+-                or torch.get_autocast_dtype("cuda") != torch.bfloat16
++                or not torch.is_autocast_enabled(hidden_states.device.type)
++                or torch.get_autocast_dtype(hidden_states.device.type) != torch.bfloat16
+             ):
