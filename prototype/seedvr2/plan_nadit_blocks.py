@@ -105,6 +105,8 @@ def inspect(header, build):
     print(f"Block payloads: {total_in} source bytes, {total_out} converted bytes, {len(declared)} mapped weights, "
           f"{len(ops)} native issues. Outer projections and conditioning: {len(outer)} tensors, {outer_bytes} source bytes.")
 
+    return declared
+
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)

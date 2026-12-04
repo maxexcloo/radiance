@@ -13,6 +13,9 @@ from safetensors.torch import save
 from prototype.seedvr2.block_schema import parameter_streams
 
 
+POSITIVE_SHA256 = "fa07a14844314772266b66c3b95deb0027696d8fe7065721263db5176f45d799"
+
+
 def weight(checkpoint, name, shape):
     tensor = checkpoint.get_tensor(name)
     if tensor.dtype != torch.float8_e4m3fn or tensor.shape != shape:
@@ -46,12 +49,15 @@ def qkv_weights(checkpoint, time, index):
     return shard
 
 
-def convert(source, positive, output):
+def fixed_positive(positive):
     data = positive.read_bytes()
-    expected = "fa07a14844314772266b66c3b95deb0027696d8fe7065721263db5176f45d799"
-    if hashlib.sha256(data).hexdigest() != expected:
+    if hashlib.sha256(data).hexdigest() != POSITIVE_SHA256:
         raise ValueError("expected pos_emb.pt from pinned runner f7362118")
-    text = torch.load(BytesIO(data), map_location="cpu", weights_only=True)
+    return torch.load(BytesIO(data), map_location="cpu", weights_only=True)
+
+
+def convert(source, positive, output):
+    text = fixed_positive(positive)
     with safe_open(source, framework="pt", device="cpu") as checkpoint:
         time = timestep(checkpoint)
         shard = {"dit.positive_hidden": linear(checkpoint, text, "txt_in", 2560)}

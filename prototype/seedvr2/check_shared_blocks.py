@@ -11,11 +11,10 @@ from prototype.seedvr2.check_block0_input import reference_timestep
 from prototype.seedvr2.check_mmrope import geometry
 from prototype.seedvr2.check_nadit_blocks import (
     check_native_stages,
-    digest,
     reference_block,
     trace_blocks,
 )
-from prototype.seedvr2.fetch_block0_fixture import SHARD_SHA256
+from prototype.seedvr2.fetch_block0_fixture import SHARD_SHA256, digest
 from prototype.seedvr2.prepare_block0_input import timestep
 from prototype.seedvr2.prepare_nadit_block import write_block
 

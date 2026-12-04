@@ -10,6 +10,7 @@ from urllib.request import Request, urlopen
 from prototype.seedvr2.block_schema import BLOCKS, parameter_streams
 
 MODEL_BYTES = 3391544696
+MODEL_SHA256 = "3bf1e43ebedd570e7e7a0b1b60d6a02e105978f505c8128a241cde99a8240cff"
 MODEL = ("https://huggingface.co/numz/SeedVR2_comfyUI/resolve/"
          "09ced71023636e9bc8cdf9cdecfb2625d1e691e8/seedvr2_ema_3b_fp8_e4m3fn.safetensors")
 SHARD_SHA256 = {
@@ -19,6 +20,11 @@ SHARD_SHA256 = {
 }
 POSITIVE = ("https://raw.githubusercontent.com/numz/ComfyUI-SeedVR2_VideoUpscaler/"
             "f7362118d67db1045f4374428a0f5c814c7d0b7a/pos_emb.pt")
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def read_range(start, end):

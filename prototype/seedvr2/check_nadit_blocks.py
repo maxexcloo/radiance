@@ -1,7 +1,6 @@
 """CPU replay of consecutive SeedVR2 still blocks against independent per-window PyTorch operations."""
 import argparse
 import ctypes
-import hashlib
 import os
 import subprocess
 from contextlib import ExitStack
@@ -19,15 +18,10 @@ from prototype.seedvr2.check_mmrope import reference as rotary
 from prototype.seedvr2.check_patch_input import replay as project_patches
 from prototype.seedvr2.check_patch_input import replay_ops
 from prototype.seedvr2.check_window_attention import attend_window, check_outputs
-from prototype.seedvr2.fetch_block0_fixture import SHARD_SHA256
+from prototype.seedvr2.fetch_block0_fixture import SHARD_SHA256, digest
 from prototype.seedvr2.prepare_block0_input import timestep
 from prototype.seedvr2.prepare_nadit_block import block_weights
 from prototype.seedvr2.prepare_patch_input import convert as convert_patch
-
-
-def digest(path):
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def compare(name, actual, expected, relative_limit):
@@ -155,7 +149,7 @@ def check_native_stages(raw, index, incoming, time, layout, names):
     assert torch.equal(native_qkv.view(torch.int16), expected.view(torch.int16))
 
 
-def reference_block(raw, index, incoming, time, layout, names, high_precision):
+def reference_block(raw, index, incoming, time, layout, names, high_precision, compare_stage=compare):
     order, positions, lengths = layout
     rows = len(order)
     source, prefix = f"blocks.{index}", f"dit.block{index}"
@@ -179,7 +173,7 @@ def reference_block(raw, index, incoming, time, layout, names, high_precision):
     joint = torch.cat(parts)
     expected_cu = torch.tensor([0, *(n + 58 for n in lengths)]).cumsum(0)
     assert torch.equal(names[prefix + ".cu_seqlens"][:len(expected_cu)], expected_cu)
-    compare(f"{prefix} {label} reference joint QKV", names[prefix + ".joint_qkv"][:len(joint)].view_as(joint), joint, 0.004)
+    compare_stage(f"{prefix} {label} reference joint QKV", names[prefix + ".joint_qkv"][:len(joint)].view_as(joint), joint, 0.004)
     # CPU SDPA rounds its output to BF16 before the per-token text mean and output projections.
     vid_chunks, txt_chunks = [], []
     for part, visual_length in zip(parts, lengths, strict=True):
@@ -198,10 +192,10 @@ def reference_block(raw, index, incoming, time, layout, names, high_precision):
         projected = F.linear(att, raw[out + ".weight"].bfloat16(), raw[out + ".bias"].bfloat16())
         _, _, attn_gate, shift, scale, mlp_gate = gates[branch]
         skip = (projected if bypass else projected * attn_gate) + incoming[branch]
-        compare(f"{stream} {label} reference attention residual", names[stream + ".post_attention"][:len(skip)], skip, 0.004)
+        compare_stage(f"{stream} {label} reference attention residual", names[stream + ".post_attention"][:len(skip)], skip, 0.004)
         if bypass:
             outputs[branch] = skip + skip
-            compare(f"{stream} {label} reference output", names[stream + ".output"][:len(skip)], outputs[branch], 0.004)
+            compare_stage(f"{stream} {label} reference output", names[stream + ".output"][:len(skip)], outputs[branch], 0.004)
             continue
         mlp_in = modulate(skip, scale, shift)
         mlp = f"{source}.mlp.{params}"
@@ -209,7 +203,7 @@ def reference_block(raw, index, incoming, time, layout, names, high_precision):
         gate = F.linear(mlp_in, raw[mlp + ".proj_in_gate.weight"].bfloat16())
         product = F.silu(gate) * up
         outputs[branch] = F.linear(product, raw[mlp + ".proj_out.weight"].bfloat16()) * mlp_gate + skip
-        compare(f"{stream} {label} reference output", names[stream + ".output"][:len(skip)], outputs[branch], 0.004)
+        compare_stage(f"{stream} {label} reference output", names[stream + ".output"][:len(skip)], outputs[branch], 0.004)
     return outputs
 
 
