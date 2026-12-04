@@ -350,7 +350,7 @@ static void denoise(RadCtx* c, const Model& m, const int32_t* offsets, size_t sc
     RAD_ISSUE_N(c, m.pack, tokens, RAD_B(m.latent), RAD_B(m.patches));
     issue_linear(c, m.embed, m.patches);
     const rad_buf x = m.embed.out;
-    const RadOperand cu = RAD_P_T2(offsets, RAD_I32, 1, 2);
+    const RadOperand cu = praw(offsets, RAD_I32, 2);
     for (const Block& l : m.blocks) {
         const BlockModulation& mod = l.scales[scale];
         RAD_ISSUE_N(c, mod.attn_mod, tokens, RAD_B(x), RAD_W(mod.modulation), RAD_B(l.attn_input));
