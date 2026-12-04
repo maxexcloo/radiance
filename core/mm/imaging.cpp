@@ -81,6 +81,22 @@ inline uint8_t clip8(int v) {
     return (uint8_t)(v >> kPrecision);
 }
 
+#if (defined(__x86_64__) || defined(__i386__)) && defined(__ELF__) && defined(__GNUC__)
+__attribute__((target_clones("avx2", "default")))
+#endif
+void horizontal_row(const uint8_t* src, uint8_t* dst, int w, const Axis& ax) {
+    for (int xx = 0; xx < w; ++xx) {
+        const int xmin = ax.bounds[(size_t)xx * 2], xn = ax.bounds[(size_t)xx * 2 + 1];
+        const int* k = &ax.kk[(size_t)xx * ax.ksize];
+        int s[4] = { 1 << (kPrecision - 1), 1 << (kPrecision - 1), 1 << (kPrecision - 1),
+                     1 << (kPrecision - 1) };
+        const uint8_t* p = src + (size_t)xmin * 4;
+        for (int x = 0; x < xn; ++x)
+            for (int c = 0; c < 4; ++c) s[c] += (int)p[(size_t)x * 4 + c] * k[x];
+        for (int c = 0; c < 4; ++c) dst[(size_t)xx * 4 + c] = clip8(s[c]);
+    }
+}
+
 inline unsigned muldiv255(unsigned a, unsigned b) {
     const unsigned t = a * b + 128;
     return ((t >> 8) + t) >> 8;
@@ -138,16 +154,8 @@ static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinea
         const int off = vert ? y_first : 0;
         tmp.assign((size_t)w * th * 4, 0);
         run_rows(th, [&](int yy) {
-            for (int xx = 0; xx < w; ++xx) {
-                const int xmin = ax.bounds[(size_t)xx * 2], xn = ax.bounds[(size_t)xx * 2 + 1];
-                const int* k = &ax.kk[(size_t)xx * ax.ksize];
-                int s[4] = { 1 << (kPrecision - 1), 1 << (kPrecision - 1), 1 << (kPrecision - 1),
-                             1 << (kPrecision - 1) };
-                const uint8_t* p = pre.data() + ((size_t)(yy + off) * iw + xmin) * 4;
-                for (int x = 0; x < xn; ++x)
-                    for (int c = 0; c < 4; ++c) s[c] += (int)p[(size_t)x * 4 + c] * k[x];
-                for (int c = 0; c < 4; ++c) tmp[((size_t)yy * w + xx) * 4 + c] = clip8(s[c]);
-            }
+            horizontal_row(pre.data() + (size_t)(yy + off) * iw * 4,
+                           tmp.data() + (size_t)yy * w * 4, w, ax);
         });
         rows = tmp.data();
         rw = w;
