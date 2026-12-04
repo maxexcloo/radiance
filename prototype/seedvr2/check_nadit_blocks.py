@@ -39,16 +39,18 @@ def compare_seeded(name, actual, expected):
     assert actual.numel() - exact <= actual.numel() // 1000
 
 
-def trace_blocks(trace, plugin, library, weights, inputs, layouts, first, height, width):
-    rows = height * width
+def trace_blocks(trace, plugin, library, weights, inputs, layouts, first, height, width, frames=None):
+    rows = (frames or 1) * height * width
     counts = [len(lengths) for _, _, lengths in layouts]
     joint_capacity = rows + 58 * max(counts) + 1
     visual_capacity = joint_capacity - 58
     indices = range(first, first + len(layouts))
     coefficients = [f"dit.block{i}.rotary_coefficients" for i in indices]
     tables = b"".join(weights[key].numpy().tobytes() for key in coefficients)
-    lines = subprocess.check_output([trace, plugin, "--denoise", str(joint_capacity), str(rows),
-                                     str(16 * height), str(16 * width)], input=tables,
+    cmd = ([trace, plugin, "--denoise", str(joint_capacity), str(rows), str(16 * height), str(16 * width)]
+           if frames is None else [trace, plugin, "--vstep", str(joint_capacity), str(rows),
+                                   str(frames), str(2 * height), str(2 * width), "58"])
+    lines = subprocess.check_output(cmd, input=tables,
                                     env={**os.environ, "SEEDVR2_FIRST_BLOCK": str(first),
                                          "SEEDVR2_BLOCK_COUNT": str(len(layouts))}).decode().splitlines()
     weight_ids = {r[2]: r[1] for line in lines if (r := line.split("\t"))[0] == "weight"}
@@ -149,7 +151,7 @@ def check_native_stages(raw, index, incoming, time, layout, names):
     assert torch.equal(native_qkv.view(torch.int16), expected.view(torch.int16))
 
 
-def reference_block(raw, index, incoming, time, layout, names, high_precision, compare_stage=compare):
+def reference_block(raw, index, incoming, time, layout, names, high_precision, compare_stage=compare, varlen_attention=None):
     order, positions, lengths = layout
     rows = len(order)
     source, prefix = f"blocks.{index}", f"dit.block{index}"
@@ -176,8 +178,12 @@ def reference_block(raw, index, incoming, time, layout, names, high_precision, c
     compare_stage(f"{prefix} {label} reference joint QKV", names[prefix + ".joint_qkv"][:len(joint)].view_as(joint), joint, 0.004)
     # CPU SDPA rounds its output to BF16 before the per-token text mean and output projections.
     vid_chunks, txt_chunks = [], []
-    for part, visual_length in zip(parts, lengths, strict=True):
-        attended = attend_window(part, high_precision)
+    if varlen_attention is None:
+        windows = [attend_window(part, high_precision) for part in parts]
+    else:
+        offsets = expected_cu.int()
+        windows = varlen_attention(*joint.unbind(1), offsets, offsets).split([len(part) for part in parts])
+    for attended, visual_length in zip(windows, lengths, strict=True):
         vid_chunks.append(attended[:visual_length])
         txt_chunks.append(attended[visual_length:])
     attended = {"vid": torch.cat(vid_chunks)[order.argsort()].flatten(1),

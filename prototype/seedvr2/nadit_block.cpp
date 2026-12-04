@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "block_branches.h"
 #include "joint_attention.h"
+#include "temporal_windows.h"
 
 namespace seedvr2_nadit_block {
 using namespace rad::arch;
@@ -17,7 +18,6 @@ struct Block {
     WindowJointAttention joint;
     AttentionResidual vid_attn, txt_attn;
     FeedForward vid_mlp, txt_mlp;
-    StillWindows layout;
 
     int declare(RadBuilder* b, int index, bool shifted_windows, int64_t visual_capacity,
                 int64_t joint_capacity, rad_buf visual, rad_buf text) {
@@ -50,11 +50,9 @@ struct Block {
         return RAD_OK;
     }
 
-    int run(RadCtx* c, int height, int width) {
-        layout = still_windows(height, width, shifted);
+    int run(RadCtx* c, const TemporalWindows& layout) {
         const int64_t rows = layout.rows.size();
-        if (!rows || rows + int64_t(layout.shapes.size()) * text_rows > joint.capacity) return RAD_E_SHAPE;
-        if (qkv.run(c, layout, vid_in, txt_in, text_rows) < 0 || joint.run(c, layout) < 0 ||
+        if (qkv.run(c, layout, vid_in, txt_in, text_rows) < 0 || joint.run_prepared(c, rows, layout) < 0 ||
             vid_attn.run(c, rows) < 0 || txt_attn.run(c, text_rows) < 0 ||
             vid_mlp.run(c, rows) < 0) return RAD_E_STATE;
         if (!final) return txt_mlp.run(c, text_rows);
@@ -66,6 +64,7 @@ struct Block {
 struct Model {
     std::vector<Block> blocks;
     int64_t capacity;
+    std::array<TemporalWindows, 2> layouts;
 };
 static Model models[RAD_MAX_SLOTS];
 
@@ -94,16 +93,44 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
 static void step(RadCtx* c, const RadBatch* batch) {
     auto& m = models[rad_slot(c)];
-    const auto* tile = batch->gen_b;
-    if (batch->gen != RAD_GEN_PASS_DENOISE || !tile || tile->dec_height <= 0 || tile->dec_width <= 0 ||
-        tile->dec_height % 16 || tile->dec_width % 16 || batch->n_tok > m.capacity ||
-        int64_t(tile->dec_height / 16) * (tile->dec_width / 16) != batch->n_tok) {
-        rad_step_fail(c, "SeedVR2 requires an aligned still within visual capacity");
-        return;
+    std::array<int32_t, 3> grid;
+    if (batch->gen == RAD_GEN_PASS_VSTEP) {
+        const auto* clip = batch->vgen_b;
+        if (!clip || clip->lane || clip->step || clip->n_steps != 1 || clip->geom.n_text != text_rows ||
+            clip->geom.lat_frames < 1 || clip->geom.lat_h < 2 || clip->geom.lat_w < 2 ||
+            clip->geom.lat_h % 2 || clip->geom.lat_w % 2) {
+            rad_step_fail(c, "SeedVR2 video block requires one fresh conditioned patch grid");
+            return;
+        }
+        grid = {clip->geom.lat_frames, clip->geom.lat_h / 2, clip->geom.lat_w / 2};
+        const int64_t plane = int64_t(grid[1]) * grid[2];
+        if (plane > m.capacity / grid[0] || plane * grid[0] + text_rows != batch->n_tok) {
+            rad_step_fail(c, "SeedVR2 video block row count differs from the visual and text streams");
+            return;
+        }
+    } else {
+        const auto* tile = batch->gen_b;
+        if (batch->gen != RAD_GEN_PASS_DENOISE || !tile || tile->dec_height <= 0 || tile->dec_width <= 0 ||
+            tile->dec_height % 16 || tile->dec_width % 16 || batch->n_tok > m.capacity ||
+            int64_t(tile->dec_height / 16) * (tile->dec_width / 16) != batch->n_tok) {
+            rad_step_fail(c, "SeedVR2 requires an aligned still within visual capacity");
+            return;
+        }
+        grid = {1, tile->dec_height / 16, tile->dec_width / 16};
+    }
+    // Each parity reuses its host layout until all the clip's block issues have completed.
+    for (size_t i = 0; i < std::min<size_t>(2, m.blocks.size()); ++i) {
+        const auto& block = m.blocks[i];
+        auto& layout = m.layouts[block.shifted];
+        layout = temporal_windows(grid, block.shifted, text_rows, WindowRotaryLayout::table_rows, block.joint.capacity);
+        if (layout.rows.empty()) {
+            rad_step_fail(c, "SeedVR2 transformer window geometry exceeds capacity");
+            return;
+        }
     }
     for (auto& block : m.blocks) {
-        if (block.run(c, tile->dec_height / 16, tile->dec_width / 16) < 0) {
-            rad_step_fail(c, "SeedVR2 still transformer block failed");
+        if (block.run(c, m.layouts[block.shifted]) < 0) {
+            rad_step_fail(c, "SeedVR2 transformer block failed");
             return;
         }
     }

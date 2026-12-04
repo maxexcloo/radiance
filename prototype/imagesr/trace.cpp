@@ -122,8 +122,9 @@ int main(int argc, char** argv) {
     const bool project_encoded = argc > 2 && !std::strcmp(argv[2], "--encode-denoise");
     const bool encode = project_encoded || (argc > 2 && !std::strcmp(argv[2], "--encode"));
     const bool decode = argc > 2 && !std::strcmp(argv[2], "--decode");
-    explicit_passes = encode || decode || (argc > 2 && !std::strcmp(argv[2], "--denoise"));
-    if (explicit_passes ? argc != 7 : (argc != 5 && argc != 6)) return 2;
+    const bool video_step = argc > 2 && !std::strcmp(argv[2], "--vstep");
+    explicit_passes = video_step || encode || decode || (argc > 2 && !std::strcmp(argv[2], "--denoise"));
+    if (explicit_passes ? argc != (video_step ? 9 : 7) : (argc != 5 && argc != 6)) return 2;
     void* plugin = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!plugin) { std::fprintf(stderr, "%s\n", dlerror()); return 1; }
     auto declare = reinterpret_cast<decltype(&rad_arch_declare)>(dlsym(plugin, "rad_arch_declare"));
@@ -143,6 +144,19 @@ int main(int argc, char** argv) {
     RadGenBatch tile{};
     RadBatch batch{};
     RadCtx ctx{};
+    if (video_step) {
+        RadVideoGenBatch clip{};
+        clip.geom.lat_frames = std::atoi(argv[5]);
+        clip.geom.lat_h = std::atoi(argv[6]);
+        clip.geom.lat_w = std::atoi(argv[7]);
+        clip.geom.n_text = std::atoi(argv[8]);
+        clip.n_steps = 1;
+        batch.gen = RAD_GEN_PASS_VSTEP;
+        batch.n_tok = std::atoi(argv[4]) + clip.geom.n_text;
+        batch.vgen_b = &clip;
+        step(&ctx, &batch);
+        return 0;
+    }
     if (explicit_passes) {
         batch.gen = encode ? RAD_GEN_PASS_COND : decode ? RAD_GEN_PASS_DECODE : RAD_GEN_PASS_DENOISE;
         batch.n_tok = std::atoi(argv[4]);

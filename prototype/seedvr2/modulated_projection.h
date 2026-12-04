@@ -75,7 +75,8 @@ struct WindowQKV {
         return window.declare_partition(b, capacity);
     }
 
-    int run(RadCtx* c, const StillWindows& layout, rad_buf visual, rad_buf text, int64_t text_rows) const {
+    template<class Layout>
+    int run(RadCtx* c, const Layout& layout, rad_buf visual, rad_buf text, int64_t text_rows) const {
         int status = vid.step(c, visual, layout.rows.size());
         if (status < 0) return status;
         status = txt.step(c, text, text_rows);

@@ -64,6 +64,11 @@ struct WindowJointAttention {
 
     int run(RadCtx* c, const seedvr2::StillWindows& windows) {
         if (!layout.set(windows, capacity)) return RAD_E_SHAPE;
+        return run_prepared(c, windows.rows.size(), layout);
+    }
+
+    template<class Layout>
+    int run_prepared(RadCtx* c, int64_t rows, const Layout& plan) {
         const auto upload = [c](rad_buf dst, const auto& v) {
             return rad_memcpy_async(rad_buf_ptr(c, dst), v.data(), v.size() * sizeof(int32_t), rad_stream(c));
         };
@@ -72,13 +77,13 @@ struct WindowJointAttention {
         int status = rad_memcpy_async(rad_buf_ptr(c, table), source, table_rows * 42 * sizeof(float), rad_stream(c));
         if (status < 0) return status;
         for (int i = 0; i < 3; ++i) {
-            status = upload(positions[i], layout.visual[i]);
+            status = upload(positions[i], plan.visual[i]);
             if (status < 0) return status;
         }
-        const int64_t rows = windows.rows.size(), joint = layout.joint.size();
+        const int64_t joint = plan.joint.size();
         // Complete the host uploads before another tile can reuse the layout vectors.
-        if (upload(routes, layout.joint) < 0 || upload(cu, layout.cu) < 0 ||
-            upload(destinations, layout.restore) < 0 || upload(text_cu, layout.text_cu) < 0 ||
+        if (upload(routes, plan.joint) < 0 || upload(cu, plan.cu) < 0 ||
+            upload(destinations, plan.restore) < 0 || upload(text_cu, plan.text_cu) < 0 ||
             rad_stream_sync(rad_stream(c)) < 0 ||
             RAD_ISSUE_N(c, text_iota, text_rows, brows(text_ids, text_rows)) < 0 ||
             visual.step(c, rows, table, positions) < 0 ||
@@ -88,7 +93,7 @@ struct WindowJointAttention {
         if (status < 0) return status;
         status = RAD_ISSUE_N(c, attention, joint, bcol(packed, 0, hidden, joint),
                              bcol(packed, hidden, hidden, joint), bcol(packed, 2 * hidden, hidden, joint),
-                             brows(cu, layout.cu.size()), brows(attended, joint));
+                             brows(cu, plan.cu.size()), brows(attended, joint));
         if (status < 0) return status;
         status = RAD_ISSUE_N(c, scatter, joint, brows(attended, joint), brows(destinations, joint),
                              brows(restored, joint));

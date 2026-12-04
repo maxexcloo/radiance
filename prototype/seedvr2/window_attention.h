@@ -32,7 +32,8 @@ struct WindowAttentionRows {
         return scatter ? RAD_OK : RAD_E_NOKERNEL;
     }
 
-    int partition(RadCtx* c, const StillWindows& layout) const {
+    template<class Layout>
+    int partition(RadCtx* c, const Layout& layout) const {
         using namespace rad::arch;
         const int64_t rows = layout.rows.size();
         if (!rows || rows > capacity) return RAD_E_SHAPE;
