@@ -17,8 +17,8 @@ def causal_conv(clip, weight, bias):
     return F.conv3d(extended.float()[None], weight, bias, padding=(0, 1, 1))[0]
 
 
-def rounded_params(file, prefix):
-    return [file.get_tensor(f"{prefix}.{key}").bfloat16().float() for key in ("weight", "bias")]
+def rounded_params(file, prefix, dtype=torch.bfloat16):
+    return [file.get_tensor(f"{prefix}.{key}").to(dtype).float() for key in ("weight", "bias")]
 
 
 def check_level(source, names, stem):
