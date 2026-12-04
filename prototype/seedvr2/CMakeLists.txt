@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.21)
+project(seedvr2_patch_input LANGUAGES CXX)
+find_package(radiance REQUIRED)
+rad_plugin_defaults()
+rad_add_plugin(seedvr2_patch_input architectures SOURCES patch_input.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
+add_executable(seedvr2_trace ../imagesr/trace.cpp)
+target_link_libraries(seedvr2_trace PRIVATE radiance::abi ${CMAKE_DL_LIBS})
+set_target_properties(seedvr2_trace PROPERTIES ENABLE_EXPORTS ON)
