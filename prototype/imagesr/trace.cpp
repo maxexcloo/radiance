@@ -64,6 +64,16 @@ extern "C" void* rad_buf_ptr(RadCtx*, rad_buf id) {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(id));
 }
 
+extern "C" RadStream rad_stream(RadCtx*) { return nullptr; }
+
+extern "C" int rad_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream) {
+    std::printf("upload\t%lu\t", (unsigned long)reinterpret_cast<uintptr_t>(dst));
+    for (int64_t i = 0; i < bytes; ++i)
+        std::printf("%02x", static_cast<const unsigned char*>(src)[i]);
+    std::puts("");
+    return RAD_OK;
+}
+
 extern "C" int rad_step_fail(RadCtx*, const char* error) {
     std::fprintf(stderr, "%s\n", error);
     std::exit(1);
@@ -109,8 +119,8 @@ extern "C" int rad_issue(RadCtx*, rad_op op, const RadOperand* operands, int cou
 }
 
 int main(int argc, char** argv) {
-    denoise_only = argc == 5 && !std::strcmp(argv[2], "--denoise");
-    if (argc != 5 && argc != 6) return 2;
+    denoise_only = argc > 2 && !std::strcmp(argv[2], "--denoise");
+    if (denoise_only ? argc != 7 : (argc != 5 && argc != 6)) return 2;
     void* plugin = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!plugin) { std::fprintf(stderr, "%s\n", dlerror()); return 1; }
     auto declare = reinterpret_cast<decltype(&rad_arch_declare)>(dlsym(plugin, "rad_arch_declare"));
@@ -133,6 +143,9 @@ int main(int argc, char** argv) {
     if (denoise_only) {
         batch.gen = RAD_GEN_PASS_DENOISE;
         batch.n_tok = std::atoi(argv[4]);
+        tile.dec_height = std::atoi(argv[5]);
+        tile.dec_width = std::atoi(argv[6]);
+        batch.gen_b = &tile;
         step(&ctx, &batch);
         return 0;
     }

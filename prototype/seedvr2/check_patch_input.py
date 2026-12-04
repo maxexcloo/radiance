@@ -22,12 +22,18 @@ def launch(library, name, tensors, parameters):
         raise RuntimeError(f"{name} returned {status}")
 
 
-def replay(trace, plugin, library, converted, latent):
-    rows = latent.shape[0] * latent.shape[1] // 4
+def replay(trace, plugin, library, converted, noise, encoded):
+    _, height, width, _ = noise.shape
+    rows = height * width // 4
     capacity = rows + 1
-    lines = subprocess.check_output(
-        [trace, plugin, "--denoise", str(capacity), str(rows)], text=True
-    ).splitlines()
+
+    def command(limit):
+        return [trace, plugin, "--denoise", str(limit), str(rows), str(8 * height), str(8 * width)]
+
+    rejected = subprocess.run(command(rows - 1), check=False, capture_output=True, text=True)
+    assert rejected.returncode != 0 and "patch capacity" in rejected.stderr
+    assert "issue\t" not in rejected.stdout and "upload\t" not in rejected.stdout
+    lines = subprocess.check_output(command(capacity), text=True).splitlines()
     maps, ops, names = {}, {}, {}
     tensors = {("n", "0"): None}
     issued = []
@@ -48,33 +54,43 @@ def replay(trace, plugin, library, converted, latent):
             else:
                 tensor = torch.zeros(shape, dtype=dt)
                 tensors["b", key] = names[name] = tensor
-                if name == "dit.input_latent":
-                    tensor[:4 * rows].copy_(latent.view(-1, 33))
-                elif name == "dit.latent_grid":
-                    tensor.copy_(torch.tensor([1, *latent.shape[:2]]))
+                if name in ("dit.x_t", "dit.encoded_lq"):
+                    value = noise if name == "dit.x_t" else encoded
+                    tensor[:4 * rows].copy_(value.reshape(-1, 16))
+        elif kind == "upload":
+            key, data = fields
+            tensor = tensors["b", key]
+            tensor.copy_(torch.frombuffer(bytearray.fromhex(data), dtype=tensor.dtype).view_as(tensor))
         elif kind == "op":
             key, name, *params = fields
             ops[key] = name, params
         elif kind == "issue":
             key, count, *operands = fields
-            assert int(count) == rows
             name, params = ops[key]
+            assert int(count) == (4 * rows if name in ("cast", "fill") else rows)
             args = []
             for operand in operands:
                 form, key, offset, length, cols = operand.split(",")
-                assert offset == cols == "0"
+                offset, cols = int(offset), int(cols)
                 tensor = tensors[form, key]
                 if int(length):
                     assert 0 < int(length) <= tensor.shape[0]
                     tensor = tensor[:int(length)]
+                if cols:
+                    assert 0 <= offset and offset + cols <= tensor.shape[1]
+                    tensor = tensor[:, offset:offset + cols]
+                else:
+                    assert offset == 0
                 args.append(tensor)
             resolved = []
             for param in params:
                 key, value = param.split("=")
                 if key == "M":
                     low, high = map(int, value.split(".."))
-                    assert (low, high) == (1, capacity)
+                    assert low == 1 and high == (4 * capacity if name in ("cast", "fill") else capacity)
                     resolved.append(Param.parse(f"M={count}"))
+                elif key == "value":
+                    resolved.append(Param(b"value", 4, 0, 0, None, float(value)))
                 elif key == "mode":
                     resolved.append(Param(b"mode", 2, 0, 0, value.encode(), 0))
                 else:
@@ -83,29 +99,39 @@ def replay(trace, plugin, library, converted, latent):
             issued.append(name)
         else:
             raise ValueError(f"unexpected trace record {kind}")
-    assert issued == ["s2d3d", "gemm_nt_bias"]
+    assert issued == ["cast", "cast", "fill", "s2d3d", "gemm_nt_bias"]
+    assert names["dit.latent_grid"].tolist() == [1, height, width]
     assert set(maps.values()) == set(converted)
     assert names["dit.hidden"].shape == (capacity, 2560)
     assert names["dit.hidden"][rows:].count_nonzero() == 0
-    return names["dit.hidden"][:rows]
+    return names["dit.input_latent"][:4 * rows], names["dit.hidden"][:rows]
 
 
 def check(source, shard, libref, trace, plugin):
-    # A still with one empty patch followed by one per upstream [dy, dx, channel] column.
-    latent = torch.zeros(14, 38, 33, dtype=torch.bfloat16)
-    for column in range(132):
-        y, x = divmod(column + 1, 19)
-        pixel, channel = divmod(column, 33)
-        latent[y * 2 + pixel // 2, x * 2 + pixel % 2, channel] = 1
+    # Independent, signed BF16 inputs at the sampler and scaled VAE boundaries.
+    height, width = 14, 38
+    rng = torch.Generator().manual_seed(2026)
+    shape = (1, height, width, 16)
+    noise = torch.randn(shape, generator=rng, dtype=torch.bfloat16)
+    encoded = (torch.randn(shape, generator=rng, dtype=torch.float16) * 0.9152).bfloat16()
     library = c.CDLL(str(libref.resolve()))
-    output = replay(trace, plugin, library, load_file(shard), latent)
+    conditioned, output = replay(trace, plugin, library, load_file(shard), noise, encoded)
 
+    # Pinned get_condition("sr") and NaPatchIn: THWC, then [dy, dx, channel].
+    reference = torch.cat([noise, encoded, torch.ones_like(encoded[..., :1])], dim=-1)
+    torch.testing.assert_close(conditioned, reference.reshape(-1, 33), atol=0, rtol=0)
+    patches = reference.reshape(height // 2, 2, width // 2, 2, 33)
+    patches = patches.permute(0, 2, 1, 3, 4).reshape(-1, 132)
     with safe_open(source, framework="pt", device="cpu") as checkpoint:
         bias = checkpoint.get_tensor("vid_in.proj.bias").float()
         weight = checkpoint.get_tensor("vid_in.proj.weight").float()
-    expected = torch.cat([bias[None], weight.T + bias]).bfloat16()
+    expected = torch.nn.functional.linear(patches.float(), weight, bias).bfloat16()
     torch.testing.assert_close(output, expected, atol=0, rtol=0)
-    print(f"{output.numel()} BF16 outputs matched exactly")
+    bf16 = torch.nn.functional.linear(patches, weight.bfloat16(), bias.bfloat16())
+    assert torch.all((bf16 == output) | (torch.nextafter(bf16, output) == output))
+    print(f"{conditioned.numel()} conditioning and {output.numel()} projected values match the "
+          f"FP32 reference rounded to BF16. PyTorch BF16 linear differences of one BF16 step: "
+          f"{(bf16 != output).sum().item()}")
 
 
 if __name__ == "__main__":
