@@ -20,8 +20,8 @@ struct EncoderBlocks {
 };
 static EncoderBlocks encoders[RAD_MAX_SLOTS];
 
-static int declare_blocks(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx, int count) {
-    RAD_ARCH_TRY(seedvr2_vae_stem::declare(b, meta, ctx));
+static int declare_blocks(RadBuilder* b, const RadModelMeta*, const RadBuildCtx* ctx, int count, bool temporal = false) {
+    RAD_ARCH_TRY(seedvr2_vae_stem::declare_stem(b, ctx, temporal));
     const int slot = rad_build_slot(ctx);
     const auto& stem = seedvr2_vae_stem::stems[slot];
     auto& e = encoders[slot];
@@ -74,30 +74,37 @@ static int issue_blocks(RadCtx* c, const RadBatch* batch, int count) {
     RAD_ARCH_TRY(seedvr2_vae_stem::encode(c, batch));
     const auto& stem = seedvr2_vae_stem::stems[rad_slot(c)];
     auto& e = encoders[rad_slot(c)];
-    int h = stem.shape[1], w = stem.shape[2];
+    int frames = stem.shape[0], h = stem.shape[1], w = stem.shape[2];
     rad_buf input = stem.output;
     for (int i = 0; i < count; ++i) {
         auto& level = e.levels[i];
-        const int64_t rows = int64_t(h) * w;
+        const int64_t plane = int64_t(h) * w;
+        const int64_t rows = frames * plane;
         if (i) {
-            level.shape[0] = 1;
+            level.shape[0] = frames;
             level.shape[1] = h;
             level.shape[2] = w;
             if (rad_memcpy_async(rad_buf_ptr(c, level.grid), level.shape, sizeof(level.shape), rad_stream(c)) < 0)
                 return rad_step_fail(c, "SeedVR2 encoder level grid upload failed");
         }
         for (const auto& block : level.blocks)
-            RAD_ARCH_TRY(issue_residual(c, block, e.stats, level.grid, rows, input));
+            RAD_ARCH_TRY(issue_residual(c, block, e.stats, level.grid, rows, input, frames));
         if (i == 3) break;
         if (!i) {
-            RAD_ARCH_TRY(RAD_ISSUE_N(c, level.down, rows / 4,
-                RAD_P_T2(rad_buf_ptr(c, input), RAD_BF16, h, w * widths[i]),
-                RAD_W(level.down_weight), RAD_W(level.down_bias),
-                RAD_P_T2(rad_buf_ptr(c, level.output), RAD_BF16, h / 2, (w / 2) * widths[i])));
+            const auto* src = static_cast<const uint16_t*>(rad_buf_ptr(c, input));
+            auto* dst = static_cast<uint16_t*>(rad_buf_ptr(c, level.output));
+            for (int t = 0; t < frames; ++t) {
+                RAD_ARCH_TRY(RAD_ISSUE_N(c, level.down, plane / 4,
+                    RAD_P_T2(src + t * plane * widths[i], RAD_BF16, h, w * widths[i]),
+                    RAD_W(level.down_weight), RAD_W(level.down_bias),
+                    RAD_P_T2(dst + t * (plane / 4) * widths[i], RAD_BF16, h / 2, (w / 2) * widths[i])));
+            }
         } else {
-            RAD_ARCH_TRY(RAD_ISSUE_N(c, level.down, rows / 4, brows(input, rows),
+            frames = (frames + 1) / 2;
+            const int64_t down_rows = frames * (plane / 4);
+            RAD_ARCH_TRY(RAD_ISSUE_N(c, level.down, down_rows, brows(input, rows),
                 RAD_W(level.down_weight), RAD_W(level.down_bias), RAD_B(level.grid), RAD_NONE,
-                brows(level.output, rows / 4)));
+                brows(level.output, down_rows)));
         }
         input = level.output;
         h /= 2;

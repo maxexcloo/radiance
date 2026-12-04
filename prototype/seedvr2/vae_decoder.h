@@ -140,6 +140,21 @@ static int decode_volume(RadCtx* c, int frames, int h, int w) {
     return issue_layer(c, d.output, d.stats, grid, int64_t(frames) * height * width, input, 0, frames);
 }
 
+static int decode_fresh_rgb8(RadCtx* c, const RadBatch* batch) {
+    const auto* clip = batch->vgen_b;
+    if (batch->gen != RAD_GEN_PASS_VDECODE || !clip || clip->chunk || clip->n_chunks != 1)
+        return rad_step_fail(c, "SeedVR2 decoder fixture requires one fresh complete clip");
+    const auto& g = clip->geom;
+    const auto slot = rad_slot(c);
+    const auto& decoder = decoders[slot];
+    if (g.lat_frames < 1 || g.lat_h < 1 || g.lat_w < 1 ||
+        int64_t(g.lat_h) * g.lat_w > decoder.capacity / g.lat_frames)
+        return rad_step_fail(c, "SeedVR2 decoder clip exceeds capacity");
+    RAD_ARCH_TRY(decode_volume(c, g.lat_frames, g.lat_h, g.lat_w));
+    const auto* shape = decoder.levels[2].up.shape;
+    return issue_rgb8(c, slot, int64_t(shape[0]) * shape[1] * shape[2]);
+}
+
 static int decode(RadCtx* c, const RadBatch* batch) {
     auto& d = decoders[rad_slot(c)];
     const auto* tile = batch->gen_b;

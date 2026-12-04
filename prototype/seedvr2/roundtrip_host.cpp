@@ -6,6 +6,7 @@
 #include "rad_device.h"
 #include "rad_plugin.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -14,12 +15,73 @@
 
 using namespace rad;
 
+template <class Lookup>
+static int check_video_vae(Ctx& ctx, const std::filesystem::path& fixture, int max_tok, Lookup buffer) {
+    constexpr int h = 16, w = 16, frames = 9;
+    std::vector<uint8_t> bytes(frames * h * w * 3);
+    if (!std::ifstream(fixture / "source.rgb", std::ios::binary)
+            .read(reinterpret_cast<char*>(bytes.data()), bytes.size())) return 1;
+    std::vector<float> pixels(bytes.begin(), bytes.end());
+    auto* encoded = static_cast<uint16_t*>(buffer("dit.encoded_lq", RAD_BF16, max_tok * 4, 16, RAD_BUF_PERSIST));
+    auto* denoised = static_cast<uint16_t*>(buffer("dit.denoised_latent", RAD_BF16, max_tok * 4, 16, RAD_BUF_PERSIST));
+    auto* rgb = static_cast<char*>(buffer("vae.rgb8", RAD_U8, max_tok * 1024, 3, RAD_BUF_PERSIST));
+    if (!encoded || !denoised || encoded == denoised || !rgb) return 1;
+    auto save = [&](const std::string& name, const void* ptr, size_t n) {
+        return bool(std::ofstream(fixture / name, std::ios::binary).write(static_cast<const char*>(ptr), n));
+    };
+    RadVideoGenBatch clip{};
+    clip.n_chunks = 1;
+    clip.enc_height = h;
+    clip.enc_width = w;
+    clip.enc_pixels = pixels.data();
+    RadBatch batch{};
+    batch.vgen_b = &clip;
+    const std::vector<uint16_t> sentinel(max_tok * 4 * 16, 0xa5a5);
+    for (int length : {frames, 5, 1}) {
+        batch.gen = RAD_GEN_PASS_VENCODE;
+        clip.enc_frames = length;
+        clip.n_chunks = 2;  // Decode chunk metadata is independent of the complete VENCODE volume.
+        std::copy(sentinel.begin(), sentinel.end(), encoded);
+        std::copy(sentinel.begin(), sentinel.end(), denoised);
+        if (ctx.run_step(&batch) < 0 || ctx.quiesce() < 0) return 1;
+        for (int level = 1; level <= 3; ++level) {
+            const auto name = "vae.encoder.down_blocks." + std::to_string(level) + ".grid";
+            auto* grid = static_cast<int32_t*>(buffer(name.c_str(), RAD_I32, 3, 0, RAD_BUF_PERSIST));
+            if (!grid || grid[0] != 1 + ((length - 1) >> (level - 1)) ||
+                grid[1] != (h >> level) || grid[2] != (w >> level)) return 1;
+        }
+        const int latent_frames = (length - 1) / 4 + 1;
+        const int elements = latent_frames * (h / 8) * (w / 8) * 16;
+        if (!std::equal(sentinel.begin() + elements, sentinel.end(), encoded + elements) ||
+            !std::equal(sentinel.begin(), sentinel.end(), denoised)) return 1;
+        if (!save("encoded-" + std::to_string(length) + ".bf16", encoded, elements * sizeof(uint16_t))) return 1;
+        if (length != frames) continue;
+        // Test-only sampler bypass between separate, scaled latent endpoints.
+        std::copy_n(encoded, elements, denoised);
+        batch.gen = RAD_GEN_PASS_VDECODE;
+        clip.n_chunks = 1;
+        clip.geom.lat_frames = latent_frames;
+        clip.geom.lat_h = h / 8;
+        clip.geom.lat_w = w / 8;
+        if (ctx.run_step(&batch) < 0 || ctx.quiesce() < 0 || !save("bypass.rgb", rgb, bytes.size())) return 1;
+    }
+    for (int invalid_length : {6, 13}) {
+        clip.enc_frames = invalid_length;
+        if (ctx.run_step(&batch) >= 0) return 1;
+    }
+    batch.gen = RAD_GEN_PASS_VDECODE;
+    clip.n_chunks = 2;
+    clip.chunk = 1;
+    return ctx.run_step(&batch) < 0 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     const bool sampler = argc == 5 && std::strcmp(argv[4], "--sampler") == 0;
     const bool head = argc == 5 && std::strcmp(argv[4], "--visual-head") == 0;
     const bool temporal = argc == 5 && std::strcmp(argv[4], "--temporal-upsample") == 0;
     const bool video_decoder = argc == 5 && std::strcmp(argv[4], "--temporal-decoder") == 0;
-    if (argc != 4 && !sampler && !head && !temporal && !video_decoder) return 2;
+    const bool video_vae = argc == 5 && std::strcmp(argv[4], "--temporal-vae") == 0;
+    if (argc != 4 && !video_vae && !sampler && !head && !temporal && !video_decoder) return 2;
     const std::filesystem::path fixture = argv[3];
     RadDeviceProps props{};
     if (rad_dev_props(0, &props) < 0 || !props.is_host_backend) return 2;
@@ -27,7 +89,8 @@ int main(int argc, char** argv) {
     if (model.open(argv[1]) < 0) return 1;
     LoadedPlugins plugins;
     const char* arch = "seedvr2_still_vae";
-    if (video_decoder) arch = "seedvr2_temporal_decoder_fixture";
+    if (video_vae) arch = "seedvr2_temporal_vae_fixture";
+    else if (video_decoder) arch = "seedvr2_temporal_decoder_fixture";
     else if (temporal) arch = "seedvr2_temporal_upsample_fixture";
     else if (head) arch = "seedvr2_visual_head_fixture";
     else if (sampler) arch = "seedvr2_sampler_fixture";
@@ -38,7 +101,7 @@ int main(int argc, char** argv) {
     RadBuildCtx build{};
     const int clip_frames = video_decoder ? 3 : 5, clip_height = 2, clip_width = video_decoder ? 2 : 3;
     const int clip_capacity = clip_frames * clip_height * clip_width;
-    build.max_tok = video_decoder ? clip_capacity / 4 : temporal ? clip_capacity : max_patches;
+    build.max_tok = video_vae ? 9 : video_decoder ? clip_capacity / 4 : temporal ? clip_capacity : max_patches;
     build.world_size = 1;
     build.scope = "";
     ContainerMeta meta(model);
@@ -66,6 +129,7 @@ int main(int argc, char** argv) {
         }
         return nullptr;
     };
+    if (video_vae) return check_video_vae(ctx, fixture, build.max_tok, buffer);
     if (temporal || video_decoder) {
         const int input_channels = video_decoder ? 16 : 512, output_channels = video_decoder ? 3 : 512;
         const int spatial_scale = video_decoder ? 8 : 2, temporal_scale = video_decoder ? 4 : 2;

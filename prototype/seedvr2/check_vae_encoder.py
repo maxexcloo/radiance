@@ -15,6 +15,7 @@ from prototype.seedvr2.check_patch_input import (
     resolve_params,
 )
 from prototype.seedvr2.check_vae_stem import causal_conv, rounded_params
+from prototype.seedvr2.prepare_vae_stem import SCALING_FACTOR
 
 
 class IssueRows:
@@ -57,21 +58,26 @@ def native_frame(names, name, h, w):
 
 
 def norm_silu(file, prefix, x):
-    dtype = x.dtype
-    norm = F.group_norm(x[None].float(), 32, *rounded_params(file, prefix, dtype), eps=1e-6)
-    return F.silu(norm.to(dtype).float()).to(dtype)[0]
+    frames = x[None] if x.ndim == 3 else x.transpose(0, 1)
+    norm = F.group_norm(frames.float(), 32, *rounded_params(file, prefix, x.dtype), eps=1e-6)
+    act = F.silu(norm.to(x.dtype).float()).to(x.dtype)
+    return act[0] if x.ndim == 3 else act.transpose(0, 1)
 
 
 def residual(file, prefix, x):
     dtype = x.dtype
+    still = x.ndim == 3
+    if still:
+        x = x[:, None]
     skip = x
     if file.get_slice(f"{prefix}.conv1.weight").get_shape()[0] != x.shape[0]:
         weight, bias = rounded_params(file, f"{prefix}.conv_shortcut", dtype)
-        skip = F.conv3d(x[None, :, None].float(), weight, bias)[0, :, 0].to(dtype)
+        skip = F.conv3d(x[None].float(), weight, bias)[0].to(dtype)
     for i in (1, 2):
         activated = norm_silu(file, f"{prefix}.norm{i}", x)
-        x = causal_conv(activated[:, None], *rounded_params(file, f"{prefix}.conv{i}", dtype))[:, 0].to(dtype)
-    return x + skip
+        x = causal_conv(activated, *rounded_params(file, f"{prefix}.conv{i}", dtype)).to(dtype)
+    x = x + skip
+    return x[:, 0] if still else x
 
 
 def downsample(clip, dw, db):
@@ -112,20 +118,24 @@ def attention(file, x, prefix="encoder.mid_block.attentions.0"):
 def moments_out(file, x):
     dtype = x.dtype
     act = norm_silu(file, "encoder.conv_norm_out", x)
-    return causal_conv(act[:, None], *rounded_params(file, "encoder.conv_out", dtype))[:, 0].to(dtype)
+    clip = act[:, None] if x.ndim == 3 else act
+    moments = causal_conv(clip, *rounded_params(file, "encoder.conv_out", dtype)).to(dtype)
+    return moments[:, 0] if x.ndim == 3 else moments
 
 
 def reference_latent(file, image, dtype):
-    x = causal_conv(image.to(dtype)[:, None], *rounded_params(file, "encoder.conv_in", dtype))[:, 0].to(dtype)
+    clip = image[:, None] if image.ndim == 3 else image
+    x = causal_conv(clip.to(dtype), *rounded_params(file, "encoder.conv_in", dtype)).to(dtype)
     for level in range(4):
         prefix = f"encoder.down_blocks.{level}"
         for block in range(2):
             x = residual(file, f"{prefix}.resnets.{block}", x)
         if level < 3:
-            x = downsample(x[:, None], *rounded_params(file, f"{prefix}.downsamplers.0.conv", dtype))[:, 0]
+            x = downsample(x, *rounded_params(file, f"{prefix}.downsamplers.0.conv", dtype))
     x = residual(file, "encoder.mid_block.resnets.0", x)
-    x = residual(file, "encoder.mid_block.resnets.1", attention(file, x))
-    return (moments_out(file, x)[:16].float() * 0.9152).to(dtype).permute(1, 2, 0)[None]
+    x = torch.stack([attention(file, frame) for frame in x.unbind(1)], dim=1)
+    x = residual(file, "encoder.mid_block.resnets.1", x)
+    return (moments_out(file, x)[:16].float() * SCALING_FACTOR).to(dtype).permute(1, 2, 3, 0)
 
 
 def check(source, shard, libref, trace, encoder, projection_shard, projection_source, fixture_dir=None):

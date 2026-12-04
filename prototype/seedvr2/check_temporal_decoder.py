@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from prototype.seedvr2.check_vae_encoder import attention, compare
+from prototype.seedvr2.check_vae_encoder import attention, compare, norm_silu, residual
 from prototype.seedvr2.check_vae_roundtrip import rgb8
 from prototype.seedvr2.check_vae_stem import causal_conv, rounded_params
 from prototype.seedvr2.prepare_vae_stem import SCALING_FACTOR
@@ -20,19 +20,6 @@ def reference(file, latent, dtype):
     def linear(x, key):
         return F.conv3d(x[None].float(), *rounded_params(file, key, dtype))[0].to(dtype)
 
-    def norm_silu(x, key):
-        # causal_norm_wrapper flattens batch and time, preserving a spatial GroupNorm per frame.
-        norm = F.group_norm(x.transpose(0, 1).float(), 32, *rounded_params(file, key, dtype), eps=1e-6)
-        return F.silu(norm.to(dtype).float()).to(dtype).transpose(0, 1)
-
-    def residual(x, prefix):
-        skip = x
-        x = conv(norm_silu(x, prefix + ".norm1"), prefix + ".conv1")
-        x = conv(norm_silu(x, prefix + ".norm2"), prefix + ".conv2")
-        if skip.shape[0] != x.shape[0]:
-            skip = linear(skip, prefix + ".conv_shortcut")
-        return x + skip
-
     def upsample(x, prefix, st):
         c, frames, h, w = x.shape
         packed = linear(x, prefix + ".upscale_conv").reshape(2, 2, st, c, frames, h, w)
@@ -43,19 +30,19 @@ def reference(file, latent, dtype):
 
     x = (latent.float() / SCALING_FACTOR).to(dtype).permute(3, 0, 1, 2)
     x = conv(x, "decoder.conv_in")
-    x = residual(x, "decoder.mid_block.resnets.0")
+    x = residual(file, "decoder.mid_block.resnets.0", x)
     x = torch.stack([attention(file, frame, "decoder.mid_block.attentions.0") for frame in x.unbind(1)], 1)
-    x = residual(x, "decoder.mid_block.resnets.1")
+    x = residual(file, "decoder.mid_block.resnets.1", x)
     level_one = None
     for level in range(4):
         prefix = f"decoder.up_blocks.{level}"
         for block in range(3):
-            x = residual(x, f"{prefix}.resnets.{block}")
+            x = residual(file, f"{prefix}.resnets.{block}", x)
         if level < 3:
             x = upsample(x, prefix + ".upsamplers.0", 2 if level < 2 else 1)
         if level == 1:
             level_one = x.permute(1, 2, 3, 0)
-    x = conv(norm_silu(x, "decoder.conv_norm_out"), "decoder.conv_out")
+    x = conv(norm_silu(file, "decoder.conv_norm_out", x), "decoder.conv_out")
     return level_one, x.permute(1, 2, 3, 0)
 
 

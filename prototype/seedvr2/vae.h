@@ -3,17 +3,24 @@
 #include "vae_encoder.h"
 #include "vae_decoder.h"
 
+namespace seedvr2_vae {
+static int declare_vae_bundle(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx, bool temporal) {
+    RAD_ARCH_TRY(seedvr2_vae_decoder_input::declare_decoder(b, ctx, temporal));
+    const int slot = rad_build_slot(ctx);
+    const auto& decoder = seedvr2_vae_decoder_input::decoders[slot];
+    // Encoder and sampler endpoints are separate BF16 grids with channels innermost.
+    const auto encoded = decl_b(b, "dit.encoded_lq", RAD_BF16, {decoder.capacity, seedvr2_vae_decoder_input::latent_channels}, RAD_BUF_PERSIST);
+    if (!encoded) return RAD_E_INVAL;
+    RAD_ARCH_TRY(seedvr2_vae_encode::declare(b, meta, ctx, encoded, temporal));
+    return seedvr2_vae_decoder_input::declare_rgb8(b, slot);
+}
+
+} // namespace seedvr2_vae
+
 namespace seedvr2_still_vae {
 using namespace rad::arch;
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    RAD_ARCH_TRY(seedvr2_vae_decoder_input::declare(b, meta, ctx));
-    const int slot = rad_build_slot(ctx);
-    const auto& decoder = seedvr2_vae_decoder_input::decoders[slot];
-    // Sampler endpoints are separate persistent BF16 grids, row-major [H/8 * W/8, 16].
-    const auto encoded = decl_b(b, "dit.encoded_lq", RAD_BF16, {decoder.capacity, seedvr2_vae_decoder_input::latent_channels}, RAD_BUF_PERSIST);
-    if (!encoded) return RAD_E_INVAL;
-    RAD_ARCH_TRY(seedvr2_vae_encode::declare(b, meta, ctx, encoded));
-    return seedvr2_vae_decoder_input::declare_rgb8(b, slot);
+    return seedvr2_vae::declare_vae_bundle(b, meta, ctx, false);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
