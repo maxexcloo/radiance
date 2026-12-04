@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Collect BF16 RADGRAM2 inputs for Qwen4-35B-A3B's IQR-V4 recipe on CPU."""
+"""Collect BF16 RADGRAM2 inputs for Qwen4-35B-A3B's IQR-V4 recipe."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -16,7 +16,7 @@ from safetensors import safe_open
 import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer, Qwen4MoeForConditionalGeneration
-from transformers.masking_utils import create_compression_mask
+from transformers.masking_utils import create_compression_mask, create_recurrent_attention_mask
 
 
 def calibration_ids(tokenizer, corpus, sequences, length, seed):
@@ -64,6 +64,57 @@ def draft_input(hidden, embedding, tensors, config):
     e = F.linear(embedding.float(), tensors["mtp.fc_embedding.weight"].float())
     return (h + e.unsqueeze(-2)).flatten(-2).bfloat16()
 
+def collect_on_gpu(trunk, draft, draft_tensors, samples, batch_size):
+    """Keep the corpus residuals on the card and move each BF16 decoder layer there once."""
+    device = torch.device("cuda:0")
+    cfg = trunk.config
+    trunk.rotary_emb.to(device)
+    batches = []
+    for start in range(0, len(samples), batch_size):
+        ids = torch.tensor(samples[start:start + batch_size])
+        embedding = trunk.embed_tokens(ids).to(device)
+        ids = ids.to(device)
+        pos = torch.arange(ids.size(1), device=device).view(1, 1, -1).expand(3, len(ids), -1)
+        recurrent = create_recurrent_attention_mask(config=cfg, inputs_embeds=embedding,
+                                                    attention_mask=None, cache=None)
+        ple_ids = ids
+        if recurrent is not None:
+            eos = cfg.eos_token_id[0] if isinstance(cfg.eos_token_id, list) else cfg.eos_token_id
+            ple_ids = torch.where(recurrent.bool(), ids, eos)
+        kwargs = dict(position_embeddings=trunk.rotary_emb(embedding, pos),
+                      attention_mask=create_compression_mask(cfg, embedding, None),
+                      conv_mask=recurrent, ple_input_ids=ple_ids, cache=None)
+        batches.append([embedding.repeat(1, 1, cfg.hc_count), kwargs, embedding[:, 1:]])
+
+    for index, layer in enumerate(trunk.layers):
+        # Qwen's PLE already gathers on the embedding weight's own device. Keep that
+        # table in RAM while its projections and the rest of this layer move to the card.
+        ple = layer.ple.ple_embedding if layer.ple is not None else None
+        if ple is not None:
+            table = ple.ngram_embedding
+            ple.ngram_embedding = None
+        try:
+            layer.to(device)
+        finally:
+            if ple is not None:
+                ple.ngram_embedding = table
+        for batch in batches:
+            batch[0] = layer(batch[0], **batch[1])
+        layer.cpu()
+        print("Calibrated trunk layer", index, flush=True)
+
+    entry_weights = {name: tensor.to(device) for name, tensor in draft_tensors.items()
+                     if name.startswith(("mtp.fc_", "mtp.pre_fc_"))}
+    draft.to(device)
+    for hidden, _, embedding in batches:
+        entry = draft_input(hidden[:, :-1], embedding, entry_weights, cfg)
+        pos = torch.arange(1, embedding.size(1) + 1, device=device)
+        pos = pos.view(1, 1, -1).expand(3, len(embedding), -1)
+        draft(entry, position_embeddings=trunk.rotary_emb(embedding, pos),
+              attention_mask=create_compression_mask(cfg, embedding, None), cache=None)
+    print("Calibrated MTP layer", flush=True)
+
+
 
 class DownInputs(torch.overrides.TorchFunctionMode):
     """Observe down_proj expert views inside Transformers' eager expert loop."""
@@ -88,7 +139,7 @@ def save_gram(directory, stem, gram, rows):
         raise ValueError(f"Invalid Gram for {stem}, {rows} rows")
     with (directory / f"gram.r0.{stem}.bin").open("wb") as file:
         file.write(struct.pack("<8sIIQII", b"RADGRAM2", gram.size(0), 0, rows, 0, 0))
-        gram.contiguous().numpy().tofile(file)
+        gram.cpu().contiguous().numpy().tofile(file)
 
 
 @torch.inference_mode()
@@ -134,7 +185,7 @@ def collect(args):
     def accumulate(name, x):
         x = x.reshape(-1, x.shape[-1]).float()
         if name not in grams:
-            grams[name] = torch.zeros((x.size(1), x.size(1)), dtype=torch.float32)
+            grams[name] = x.new_zeros((x.size(1), x.size(1)))
         grams[name].addmm_(x.T, x)
         counts[name] += len(x)
 
@@ -159,18 +210,23 @@ def collect(args):
             tap(block.linear_attn.in_proj_qkv, stem + "ssm_inz")
         tap_experts(block.mlp.experts, layer)
 
-    wide = []
-    trunk.hyper_connection_mixer.register_forward_pre_hook(lambda _, inputs: wide.append(inputs[0]))
-    for start in range(0, len(samples), args.batch_size):
-        ids = torch.tensor(samples[start:start + args.batch_size])
-        trunk(input_ids=ids, use_cache=False)
-        # x[t] is the uncollapsed trunk residual. The teacher gives the MTP block token t+1.
-        embedding = trunk.embed_tokens(ids[:, 1:])
-        entry = draft_input(wide.pop()[:, :-1], embedding, draft_tensors, cfg)
-        pos = torch.arange(1, ids.size(1)).view(1, 1, -1).expand(3, len(ids), -1)
-        draft(entry, position_embeddings=trunk.rotary_emb(embedding, pos),
-              attention_mask=create_compression_mask(cfg, embedding, None), cache=None)
-        print("Calibrated tokens", (start + len(ids)) * args.length, flush=True)
+    if args.device == "cuda":
+        if not torch.cuda.is_available():
+            raise ValueError("GPU calibration requested with no visible GPU")
+        collect_on_gpu(trunk, draft, draft_tensors, samples, args.batch_size)
+    else:
+        wide = []
+        trunk.hyper_connection_mixer.register_forward_pre_hook(lambda _, inputs: wide.append(inputs[0]))
+        for start in range(0, len(samples), args.batch_size):
+            ids = torch.tensor(samples[start:start + args.batch_size])
+            trunk(input_ids=ids, use_cache=False)
+            # x[t] is the uncollapsed trunk residual. The teacher gives the MTP block token t+1.
+            embedding = trunk.embed_tokens(ids[:, 1:])
+            entry = draft_input(wide.pop()[:, :-1], embedding, draft_tensors, cfg)
+            pos = torch.arange(1, ids.size(1)).view(1, 1, -1).expand(3, len(ids), -1)
+            draft(entry, position_embeddings=trunk.rotary_emb(embedding, pos),
+                  attention_mask=create_compression_mask(cfg, embedding, None), cache=None)
+            print("Calibrated tokens", (start + len(ids)) * args.length, flush=True)
 
     # Publish Grams together after verifying the routed-row count of every layer.
     gram_dir = Path(tempfile.mkdtemp(prefix="bf16-grams-", dir=output))
@@ -192,7 +248,7 @@ def collect(args):
         for expert in sorted(experts):
             x = torch.cat(experts.pop(expert)).float()
             gram = x.T @ x
-            pooled += gram
+            pooled += gram.cpu()
             energies[layer].append((expert, len(x), gram.trace().item()))
             total += len(x)
             if len(x) >= 4 * cfg.moe_intermediate_size:
@@ -204,7 +260,7 @@ def collect(args):
         save_gram(gram_dir, stem, pooled, total)
     (gram_dir / "expert-energy.json").write_text(json.dumps(energies))
     manifest = {"tokens": sum(map(len, samples)), "sequences": len(samples), "layers": len(blocks),
-                "individual_down_grams": own, "seed": args.seed, "reference": ref}
+                "individual_down_grams": own, "seed": args.seed, "device": args.device, "reference": ref}
     (gram_dir / "complete.json").write_text(json.dumps(manifest, indent=2))
     gram_dir.rename(target)
     print(target, manifest, flush=True)
@@ -218,6 +274,8 @@ if __name__ == "__main__":
     parser.add_argument("--sequences", type=int, default=32)
     parser.add_argument("--length", type=int, default=256)
     parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu",
+                        help="cuda streams one layer at a time on visible GPU 0 and keeps the PLE table in RAM")
     parser.add_argument("--threads", type=int, default=16)
     parser.add_argument("--seed", type=int, default=3540)
     args = parser.parse_args()
