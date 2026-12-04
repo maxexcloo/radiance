@@ -291,6 +291,8 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
     if (const char* mt = gs("model_type")) {
         out->arch.clear();
         for (const char* p = mt; *p; ++p) if (*p != '_') out->arch += *p;
+        /* The released Qwen4 MoE uses the Flash-Next graph. Its dimensions come from text_config. */
+        if (out->arch == "qwen4moe") out->arch = "qwen4exp";
         /* LFM2-VL names the wrapper, not the text model; one plugin serves LFM2 with or without
          * its tower. `model_type` stays in the free-form keys. */
         if (out->arch == "lfm2vl") out->arch = "lfm2";
@@ -1245,6 +1247,12 @@ int Checkpoint::open_safetensors(const std::string& path) {
         }
     }
     if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json")) tok_dir_ = meta_dir_;
+    /* Qwen4 ships its BPE JSON, special tokens and Jinja template together in tokenizer-compat/. */
+    if (const char* type = meta_.get("model_type"); type && std::strcmp(type, "qwen4_moe") == 0) {
+        const std::string compat = tok_dir() + "/tokenizer-compat";
+        if (!path_exists(tok_dir() + "/tokenizer.json") && path_exists(compat + "/tokenizer.json"))
+            tok_dir_ = compat;
+    }
     if (!is_file && !is_index) {
         RAD_TRY(add_companions());
         RAD_TRY(add_torch_files());
