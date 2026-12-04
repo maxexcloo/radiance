@@ -81,6 +81,11 @@ def replay_ops(lines, library, converted, inputs, row_limits, pixels=None):
             for operand in operands:
                 form, key, offset, length, cols = operand.split(",")
                 offset, cols = int(offset), int(cols)
+                if form == "v":
+                    assert offset == 0 and int(length) > 0 and cols > 0
+                    storage = tensors["b", key].view(-1)
+                    args.append(storage[:int(length) * cols].view(int(length), cols))
+                    continue
                 tensor = tensors[form, key]
                 if cols:
                     row, col = divmod(offset, tensor.shape[1])

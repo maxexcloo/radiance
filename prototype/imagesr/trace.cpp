@@ -12,7 +12,7 @@ struct RadCtx {};
 
 static uint16_t source[1024 * 1024 * 3];
 static int32_t bounds[2];
-static bool single_pass;
+static bool explicit_passes;
 
 extern "C" long long rad_meta_geti(const RadModelMeta* meta, const char* name, long long fallback) {
     const auto& b = *reinterpret_cast<const RadBuilder*>(meta);
@@ -49,7 +49,7 @@ extern "C" rad_weight rad_decl_weight(RadBuilder* b, const char* name, const Rad
 
 extern "C" int rad_decl_name_map(RadBuilder*, const RadNameMap* m) {
     if (m->n_src != 1) std::abort();
-    if (single_pass && m->mode != RAD_MAP_COPY) std::abort();
+    if (explicit_passes && m->mode != RAD_MAP_COPY) std::abort();
     std::printf("map\t%s\t%s\t%d\t%lld\n", m->declared, m->src[0], m->src_index[0], (long long)m->src_rows[0]);
     return RAD_OK;
 }
@@ -85,7 +85,7 @@ extern "C" rad_op rad_decl_op(RadBuilder* b, const char* name, const RadParam* p
     std::printf("op\t%u\t%s", id, name);
     for (int i = 0; i < count; ++i) {
         if (p[i].kind == RAD_P_STR) std::printf("\t%s=%s", p[i].key, p[i].sval);
-        else if (single_pass && p[i].kind == RAD_P_RANGE)
+        else if (explicit_passes && p[i].kind == RAD_P_RANGE)
             std::printf("\t%s=%lld..%lld", p[i].key, p[i].ival, p[i].ihi);
         else if (p[i].kind == RAD_P_F64) std::printf("\t%s=%.17g", p[i].key, p[i].dval);
         else std::printf("\t%s=%lld", p[i].key, p[i].ival);
@@ -107,7 +107,7 @@ extern "C" int rad_issue(RadCtx*, rad_op op, const RadOperand* operands, int cou
         case RAD_OPK_RAW:
             if (o.raw == source) { kind = 'p'; key = 0; }
             else if (o.raw == bounds || o.raw == bounds + 1) { kind = 'c'; key = o.raw == bounds + 1; }
-            else { kind = 'b'; key = reinterpret_cast<uintptr_t>(o.raw); }
+            else { kind = explicit_passes ? 'v' : 'b'; key = reinterpret_cast<uintptr_t>(o.raw); }
             break;
         default: std::abort();
         }
@@ -119,9 +119,11 @@ extern "C" int rad_issue(RadCtx*, rad_op op, const RadOperand* operands, int cou
 }
 
 int main(int argc, char** argv) {
-    const bool encode = argc > 2 && !std::strcmp(argv[2], "--encode");
-    single_pass = encode || (argc > 2 && !std::strcmp(argv[2], "--denoise"));
-    if (single_pass ? argc != 7 : (argc != 5 && argc != 6)) return 2;
+    const bool project_encoded = argc > 2 && !std::strcmp(argv[2], "--encode-denoise");
+    const bool encode = project_encoded || (argc > 2 && !std::strcmp(argv[2], "--encode"));
+    const bool decode = argc > 2 && !std::strcmp(argv[2], "--decode");
+    explicit_passes = encode || decode || (argc > 2 && !std::strcmp(argv[2], "--denoise"));
+    if (explicit_passes ? argc != 7 : (argc != 5 && argc != 6)) return 2;
     void* plugin = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!plugin) { std::fprintf(stderr, "%s\n", dlerror()); return 1; }
     auto declare = reinterpret_cast<decltype(&rad_arch_declare)>(dlsym(plugin, "rad_arch_declare"));
@@ -131,18 +133,18 @@ int main(int argc, char** argv) {
     RadBuilder builder;
     builder.layers = std::atoi(argv[2]);
     RadBuildCtx build{};
-    if (single_pass) {
+    if (explicit_passes) {
         build.max_tok = std::atoi(argv[3]);
         build.world_size = 1;
     }
     RadModelMeta meta{};
-    if (declare(&builder, single_pass ? &meta : reinterpret_cast<const RadModelMeta*>(&builder),
+    if (declare(&builder, explicit_passes ? &meta : reinterpret_cast<const RadModelMeta*>(&builder),
                 &build) != RAD_OK) return 1;
     RadGenBatch tile{};
     RadBatch batch{};
     RadCtx ctx{};
-    if (single_pass) {
-        batch.gen = encode ? RAD_GEN_PASS_COND : RAD_GEN_PASS_DENOISE;
+    if (explicit_passes) {
+        batch.gen = encode ? RAD_GEN_PASS_COND : decode ? RAD_GEN_PASS_DECODE : RAD_GEN_PASS_DENOISE;
         batch.n_tok = std::atoi(argv[4]);
         tile.dec_height = std::atoi(argv[5]);
         tile.dec_width = std::atoi(argv[6]);
@@ -154,6 +156,10 @@ int main(int argc, char** argv) {
         }
         batch.gen_b = &tile;
         step(&ctx, &batch);
+        if (project_encoded) {
+            batch.gen = RAD_GEN_PASS_DENOISE;
+            step(&ctx, &batch);
+        }
         return 0;
     }
     const auto h = std::atoi(argv[3]), w = std::atoi(argv[4]);
