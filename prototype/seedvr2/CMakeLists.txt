@@ -12,7 +12,9 @@ add_executable(seedvr2_trace ../imagesr/trace.cpp)
 target_link_libraries(seedvr2_trace PRIVATE radiance::abi ${CMAKE_DL_LIBS})
 set_target_properties(seedvr2_trace PROPERTIES ENABLE_EXPORTS ON)
 
-# Build the injected-prediction plugin only when the host fixture requests it.
+# These host fixtures inject inputs at unfinished model boundaries.
 set(RAD_PLUGIN_INSTALL OFF)
 rad_add_plugin(seedvr2_sampler_fixture architectures SOURCES sampler_fixture.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
 set_target_properties(seedvr2_sampler_fixture PROPERTIES EXCLUDE_FROM_ALL TRUE)
+rad_add_plugin(seedvr2_visual_head_fixture architectures SOURCES visual_head_fixture.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
+set_target_properties(seedvr2_visual_head_fixture PROPERTIES EXCLUDE_FROM_ALL TRUE)

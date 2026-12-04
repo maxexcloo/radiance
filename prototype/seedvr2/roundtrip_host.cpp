@@ -10,20 +10,25 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <vector>
 
 using namespace rad;
 
 int main(int argc, char** argv) {
     const bool sampler = argc == 5 && std::strcmp(argv[4], "--sampler") == 0;
-    if (argc != 4 && !sampler) return 2;
+    const bool head = argc == 5 && std::strcmp(argv[4], "--visual-head") == 0;
+    if (argc != 4 && !sampler && !head) return 2;
     const std::filesystem::path fixture = argv[3];
     RadDeviceProps props{};
     if (rad_dev_props(0, &props) < 0 || !props.is_host_backend) return 2;
     RadFile model;
     if (model.open(argv[1]) < 0) return 1;
     LoadedPlugins plugins;
-    if (rad_tools_load_plugins(argv[2], {"ref"}, sampler ? "seedvr2_sampler_fixture" : "seedvr2_still_vae", "", &plugins) < 0) return 1;
-    constexpr int max_patches = 3, latent_capacity = 4 * max_patches, pixel_capacity = 256 * max_patches;
+    const char* arch = head ? "seedvr2_visual_head_fixture" : sampler ? "seedvr2_sampler_fixture" : "seedvr2_still_vae";
+    if (rad_tools_load_plugins(argv[2], {"ref"}, arch, "", &plugins) < 0) return 1;
+    const int h = head ? 32 : 16, w = head ? 48 : 32;
+    const int max_patches = h * w / 256 + 1;
+    const int latent_capacity = 4 * max_patches, pixel_capacity = 256 * max_patches;
     RadBuildCtx build{};
     build.max_tok = max_patches;
     build.world_size = 1;
@@ -59,11 +64,10 @@ int main(int argc, char** argv) {
     auto* decoded = buffer("vae.decoder.rgb", RAD_BF16, pixel_capacity, 3, RAD_BUF_TRANSIENT);
     if (!decoded || !encoded || !denoised || encoded == denoised || !rgb) return 1;
 
-    constexpr int h = 16, w = 32;
-    std::array<uint8_t, h * w * 3> source;
+    std::vector<uint8_t> source(h * w * 3);
     if (!std::ifstream(fixture / "input.rgb", std::ios::binary).read(reinterpret_cast<char*>(source.data()),
                                                                      source.size())) return 1;
-    std::array<uint16_t, h * w * 3> normalised;
+    std::vector<uint16_t> normalised(source.size());
     for (size_t i = 0; i < source.size(); ++i)
         normalised[i] = rad_f32_to_bf16(2 * (source[i] / 255.0f) - 1);
     int32_t geometry[] = {0, h, w};
@@ -76,9 +80,8 @@ int main(int argc, char** argv) {
     RadBatch batch{};
     batch.gen_b = &tile;
     batch.n_tok = h * w / 256;
-    constexpr size_t latent_bytes = h / 8 * (w / 8) * 16 * sizeof(uint16_t);
-    std::array<uint8_t, latent_bytes> sentinel;
-    sentinel.fill(0xa5);
+    const size_t latent_bytes = h / 8 * (w / 8) * 16 * sizeof(uint16_t);
+    std::vector<uint8_t> sentinel(latent_bytes, 0xa5);
     std::memcpy(denoised, sentinel.data(), latent_bytes);
     batch.gen = RAD_GEN_PASS_COND;
     if (ctx.run_step(&batch) < 0 || ctx.quiesce() < 0) return 1;
@@ -88,7 +91,19 @@ int main(int argc, char** argv) {
         std::ofstream file(fixture / name, std::ios::binary);
         return bool(file.write(static_cast<const char*>(data), size));
     };
-    if (sampler) {
+    if (head) {
+        auto* hidden = buffer("fixture.post_transformer", RAD_BF16, max_patches, 2560, RAD_BUF_PERSIST);
+        auto* velocity = buffer("dit.vid_sample", RAD_BF16, latent_capacity, 16, RAD_BUF_TRANSIENT);
+        auto* noise = buffer("dit.x_t", RAD_BF16, latent_capacity, 16, RAD_BUF_PERSIST);
+        if (!hidden || !velocity || !noise) return 1;
+        if (!std::ifstream(fixture / "post-transformer.bf16", std::ios::binary).read(static_cast<char*>(hidden),
+                batch.n_tok * 2560 * sizeof(uint16_t)) ||
+            !std::ifstream(fixture / "shared-noise.bf16", std::ios::binary).read(static_cast<char*>(noise), latent_bytes))
+            return 1;
+        batch.gen = RAD_GEN_PASS_DENOISE;
+        if (ctx.run_step(&batch) < 0 || ctx.quiesce() < 0) return 1;
+        if (!save("velocity.bf16", velocity, latent_bytes) || !save("endpoint.bf16", denoised, latent_bytes)) return 1;
+    } else if (sampler) {
         auto* noise = buffer("dit.x_t", RAD_BF16, latent_capacity, 16, RAD_BUF_PERSIST);
         auto* velocity = buffer("fixture.vid_sample", RAD_BF16, latent_capacity, 16, RAD_BUF_PERSIST);
         auto* timestep = buffer("dit.timestep", RAD_BF16, 1, 0, RAD_BUF_PERSIST);
@@ -101,7 +116,7 @@ int main(int argc, char** argv) {
         batch.gen = RAD_GEN_PASS_DENOISE;
         auto run = [&] { return ctx.run_step(&batch) >= 0 && ctx.quiesce() >= 0; };
         if (!run()) return 1;
-        std::array<uint8_t, latent_bytes> first, endpoint;
+        std::vector<uint8_t> first(latent_bytes), endpoint(latent_bytes);
         std::memcpy(first.data(), noise, latent_bytes);
         std::memcpy(endpoint.data(), denoised, latent_bytes);
         const size_t hidden_bytes = batch.n_tok * 2560 * sizeof(uint16_t);
@@ -126,7 +141,7 @@ int main(int argc, char** argv) {
     if (!save("encoded.bf16", encoded, latent_bytes) || !save("decoded.bf16", decoded, source.size() * 2) ||
         !save("decoded.rgb", rgb, source.size())) return 1;
 
-    if (sampler) return 0;
+    if (sampler || head) return 0;
     batch.gen = RAD_GEN_PASS_DENOISE;
     return ctx.run_step(&batch) < 0 ? 0 : 1;
 }
