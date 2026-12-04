@@ -31,9 +31,11 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace rad {
+namespace gen { class RestorationDriver; struct RestorationRequest; }
 namespace server {
 
 struct Deps {
@@ -52,6 +54,7 @@ struct Deps {
     IImageGen*        images  = nullptr;   /* absent -> the images endpoints are 501 */
     IAudioGen*        audio   = nullptr;   /* absent -> /v1/audio/speech is 501 */
     IVideoGen*        videos  = nullptr;   /* absent -> /v1/videos is 501 */
+    gen::RestorationDriver* restoration = nullptr;
     IShapeGen*        shapes  = nullptr;   /* absent -> /generate is 501 */
     const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
 
@@ -397,6 +400,14 @@ private:
     void sweep_videos_locked(int64_t now);
     /* Cancels every job and joins its thread; at stop(). */
     void stop_videos();
+
+    struct RestorationJob;
+    HttpResponse handle_restoration_create(const HttpRequest&);
+    HttpResponse handle_restoration_job(const HttpRequest&);
+    static HttpResponse restoration_response(RestorationJob&, const HttpRequest&);
+    static json restoration_json(const RestorationJob&);
+    void restore_work(const std::shared_ptr<RestorationJob>&, gen::RestorationRequest);
+    void stop_restorations();
     static json video_json(const VideoJob& j);
     /* A finished or running job's file: *res, or false with *err. */
     static bool video_content(const VideoJob& j, const HttpRequest& req, HttpResponse* res, ApiError* err);
@@ -542,6 +553,8 @@ private:
     /* The video jobs, oldest first, and the threads that make them (videos.cpp); deleted jobs
      * wait in `videos_gone_` until their threads are done. */
     std::mutex                              videos_m_;
+    std::mutex restorations_m_;
+    std::vector<std::shared_ptr<RestorationJob>> restorations_;
     std::vector<std::shared_ptr<VideoJob>>  videos_;
     std::vector<std::shared_ptr<VideoJob>>  videos_gone_;
     /* The background shapes (/send), oldest first, and their threads (shapes.cpp). */

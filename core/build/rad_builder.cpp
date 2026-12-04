@@ -1254,6 +1254,10 @@ int Builder::declare_logits(rad_buf b) {
             prog_.sgen_name.c_str());
         return RAD_E_STATE;
     }
+    if (prog_.is_restoration()) {
+        err(RAD_E_STATE, "this program already declared restoration");
+        return RAD_E_STATE;
+    }
     prog_.logits_buf = b;
     return RAD_OK;
 }
@@ -1306,6 +1310,10 @@ int Builder::declare_pooled(rad_buf b) {
                          "one row a sequence of the step",
             prog_.buffers[b].name.c_str(), (long long)prog_.ctx.max_seqs);
         return RAD_E_INVAL;
+    }
+    if (prog_.is_restoration()) {
+        err(RAD_E_STATE, "this program already declared restoration");
+        return RAD_E_STATE;
     }
     prog_.pooled_buf = b;
     return RAD_OK;
@@ -1420,7 +1428,25 @@ int Builder::declare_encoder(const RadEncoderDecl* d) {
 /* Validates the whole generator at declare rather than at the first request (e.g. an image
  * buffer too small for the largest picture). The strings are copied because the Program outlives
  * the plugin's declare-time storage. */
+int Builder::declare_restoration(const RadRestorationDecl* d) {
+    if (finished_ || prog_.is_pass_driven() || prog_.logits_buf || prog_.pooled_buf)
+        return err(RAD_E_STATE, "cannot declare restoration alongside another engine");
+    if (!d || d->tile_side <= 0 || d->tile_side > 4096 || d->tile_side % 4 ||
+        d->latent_scale <= 0 || d->tile_side % d->latent_scale ||
+        !d->output || d->output >= prog_.buffers.size())
+        return err(RAD_E_INVAL, "invalid restoration tile geometry or output handle");
+    const RadBufDecl& px = prog_.buffers[d->output].decl;
+    if (px.dtype != RAD_BF16 || px.domain != RAD_DOMAIN_DEVICE || px.rank != 2 ||
+        px.shape[0] != int64_t(d->tile_side) * d->tile_side || px.shape[1] != 3)
+        return err(RAD_E_INVAL, "restoration output must be a device BF16 RGB tile");
+    prog_.restoration = *d;
+    return RAD_OK;
+}
+
 int Builder::declare_generator(const RadGeneratorDecl* d) {
+
+    if (prog_.is_restoration())
+        return err(RAD_E_STATE, "this program already declared restoration");
     if (finished_) { err(RAD_E_STATE, "declare_generator after declare finished"); return RAD_E_STATE; }
     if (!d) { err(RAD_E_INVAL, "declare_generator: null declaration"); return RAD_E_INVAL; }
     const char* nm = d->name && *d->name ? d->name : "(unnamed)";
@@ -1576,6 +1602,9 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
 /* Validated at declare for the reason the image generator is: a buffer too small for the longest
  * window, or a window that never ends, would otherwise show at the first request. */
 int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
+
+    if (prog_.is_restoration())
+        return err(RAD_E_STATE, "this program already declared restoration");
     if (finished_) {
         err(RAD_E_STATE, "declare_audio_generator after declare finished");
         return RAD_E_STATE;
@@ -1778,6 +1807,9 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
  * the largest chunk or the longest soundtrack, or a geometry whose frame count does not follow
  * from its chunks, would otherwise show at the first request. */
 int Builder::declare_video_generator(const RadVideoGenDecl* d) {
+
+    if (prog_.is_restoration())
+        return err(RAD_E_STATE, "this program already declared restoration");
     if (finished_) {
         err(RAD_E_STATE, "declare_video_generator after declare finished");
         return RAD_E_STATE;
@@ -2034,6 +2066,9 @@ int Builder::declare_video_generator(const RadVideoGenDecl* d) {
  * the picture's geometry, the sampler, the grid and the field's buffer, which the core reads back
  * after every query pass. */
 int Builder::declare_shape_generator(const RadShapeGenDecl* d) {
+
+    if (prog_.is_restoration())
+        return err(RAD_E_STATE, "this program already declared restoration");
     if (finished_) {
         err(RAD_E_STATE, "declare_shape_generator after declare finished");
         return RAD_E_STATE;
@@ -3036,6 +3071,11 @@ int rad_declare_encoder(RadBuilder* b, const RadEncoderDecl* d) {
 int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_generator(d);
+}
+
+int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->declare_restoration(d);
 }
 
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d) {

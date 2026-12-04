@@ -52,3 +52,16 @@ synthetic seeded operands from the model's declarations.
 ROCR_VISIBLE_DEVICES=99 rad-kbench -m imagesr-full-x1.rad --kernels imagesr_ref,libref --ref imagesr_ref --op imagesr_ --max-tok 4096 --record imagesr-gfx1201.rkb
 rad-kbench --fixture imagesr-gfx1201.rkb --kernels imagesr_gfx1201,imagesr_ref --ref imagesr_ref --op imagesr_ --strict --all-rows --no-ref
 ```
+
+## Restoration API
+
+The ImageSR build of the downstream container serves `POST /v1/upscales` for
+a configured TP1 ImageSR model. Send multipart fields `model`, `source`
+(PNG, JPEG or WebP) and either `scale` (1, 2 or 4) or `size` (`WIDTHxHEIGHT`).
+The default scale is 1. The result is PNG.
+
+Send one `Idempotency-Key` per job to retry a submission. Poll
+`GET /v1/upscales/{id}` and fetch `GET /v1/upscales/{id}/content` once it
+completes. `DELETE /v1/upscales/{id}` requests cancellation or removes a
+finished job. Completed results are retained for up to ten minutes, within
+the job cache limit.
