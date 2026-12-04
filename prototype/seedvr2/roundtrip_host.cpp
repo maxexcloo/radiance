@@ -17,20 +17,25 @@ using namespace rad;
 int main(int argc, char** argv) {
     const bool sampler = argc == 5 && std::strcmp(argv[4], "--sampler") == 0;
     const bool head = argc == 5 && std::strcmp(argv[4], "--visual-head") == 0;
-    if (argc != 4 && !sampler && !head) return 2;
+    const bool temporal = argc == 5 && std::strcmp(argv[4], "--temporal-upsample") == 0;
+    if (argc != 4 && !sampler && !head && !temporal) return 2;
     const std::filesystem::path fixture = argv[3];
     RadDeviceProps props{};
     if (rad_dev_props(0, &props) < 0 || !props.is_host_backend) return 2;
     RadFile model;
     if (model.open(argv[1]) < 0) return 1;
     LoadedPlugins plugins;
-    const char* arch = head ? "seedvr2_visual_head_fixture" : sampler ? "seedvr2_sampler_fixture" : "seedvr2_still_vae";
+    const char* arch = "seedvr2_still_vae";
+    if (temporal) arch = "seedvr2_temporal_upsample_fixture";
+    else if (head) arch = "seedvr2_visual_head_fixture";
+    else if (sampler) arch = "seedvr2_sampler_fixture";
     if (rad_tools_load_plugins(argv[2], {"ref"}, arch, "", &plugins) < 0) return 1;
     const int h = head ? 32 : 16, w = head ? 48 : 32;
     const int max_patches = h * w / 256 + 1;
     const int latent_capacity = 4 * max_patches, pixel_capacity = 256 * max_patches;
     RadBuildCtx build{};
-    build.max_tok = max_patches;
+    constexpr int clip_frames = 5, clip_height = 2, clip_width = 3;
+    build.max_tok = temporal ? clip_frames * clip_height * clip_width : max_patches;
     build.world_size = 1;
     build.scope = "";
     ContainerMeta meta(model);
@@ -58,6 +63,34 @@ int main(int argc, char** argv) {
         }
         return nullptr;
     };
+    if (temporal) {
+        constexpr int channels = 512;
+        const char* scope = "vae.decoder.up_blocks.0.upsamplers.0";
+        auto* input = static_cast<char*>(buffer("fixture.up_input", RAD_BF16, build.max_tok, channels, RAD_BUF_PERSIST));
+        auto* output = static_cast<const char*>(buffer((std::string(scope) + ".output").c_str(), RAD_BF16,
+                                                       8 * build.max_tok, channels, RAD_BUF_TRANSIENT));
+        auto* grid = static_cast<const int32_t*>(buffer((std::string(scope) + ".grid").c_str(), RAD_I32,
+                                                        3, 0, RAD_BUF_PERSIST));
+        if (!input || !output || !grid || !std::ifstream(fixture / "features.bf16", std::ios::binary)
+                .read(input, build.max_tok * channels * sizeof(uint16_t))) return 1;
+        RadVideoGenBatch clip{};
+        clip.n_chunks = 1;
+        clip.geom.lat_h = clip_height;
+        clip.geom.lat_w = clip_width;
+        RadBatch batch{};
+        batch.gen = RAD_GEN_PASS_VDECODE;
+        batch.vgen_b = &clip;
+        for (int frames : {clip_frames, 3, 1}) {
+            clip.geom.lat_frames = frames;
+            if (ctx.run_step(&batch) < 0 || ctx.quiesce() < 0) return 1;
+            if (grid[0] != 2 * frames - 1 || grid[1] != 2 * clip_height || grid[2] != 2 * clip_width) return 1;
+            const size_t bytes = grid[0] * grid[1] * grid[2] * channels * sizeof(uint16_t);
+            if (!std::ofstream(fixture / ("up-" + std::to_string(frames) + ".bf16"), std::ios::binary)
+                    .write(output, bytes)) return 1;
+        }
+        clip.geom.lat_frames = clip_frames + 1;
+        return ctx.run_step(&batch) < 0 ? 0 : 1;
+    }
     auto* encoded = buffer("dit.encoded_lq", RAD_BF16, latent_capacity, 16, RAD_BUF_PERSIST);
     auto* denoised = buffer("dit.denoised_latent", RAD_BF16, latent_capacity, 16, RAD_BUF_PERSIST);
     auto* rgb = buffer("vae.rgb8", RAD_U8, pixel_capacity, 3, RAD_BUF_PERSIST);
