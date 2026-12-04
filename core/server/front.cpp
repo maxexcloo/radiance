@@ -18,12 +18,13 @@ namespace {
 
 /* Requests that name a job by its id in the path. Without a model, ask the resident servers. */
 bool id_route(const std::string& path) {
-    return path.starts_with("/v1/videos/") || path.starts_with("/status/");
+    return path.starts_with("/v1/videos/") || path.starts_with("/status/") ||
+           path.starts_with("/v1/upscales/");
 }
 
 /* The id in such a path: the segment after the route's prefix. */
 std::string route_id(const std::string& path) {
-    const size_t at = path.starts_with("/status/") ? 8 : 11;
+    const size_t at = path.starts_with("/status/") ? 8 : path.find('/', 4) + 1;
     const size_t end = path.find('/', at);
     return path.substr(at, end == std::string::npos ? std::string::npos : end - at);
 }
@@ -798,7 +799,9 @@ Handler Front::kept_job(const HttpRequest& q) {
             return nullptr;
         }
         Handler h = jobs_[i].answer;
-        if (q.method == "DELETE") jobs_.erase(jobs_.begin() + (std::ptrdiff_t)i);
+        const bool upscale = q.path.starts_with("/v1/upscales/");
+        if (q.method == "DELETE" && (!upscale || q.path == "/v1/upscales/" + id))
+            jobs_.erase(jobs_.begin() + (std::ptrdiff_t)i);
         return h;
     }
     return nullptr;

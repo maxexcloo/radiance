@@ -177,9 +177,11 @@ static void declare_decoder(RadBuilder* b, Model& m) {
     x = dec.activate(x, "vae.decoder.conv_norm_out");
     m.pixels = dec.conv(x, 3, 3, 1, 1, "same", "vae.decoder.conv_out");
     dec.attn_reads(m.dec_cu);
+#ifndef IMAGESR_RESTORATION_DRIVER
     m.rgb = decl_b(b, "imagesr.rgb", RAD_U8, {tile * tile, 3}, RAD_BUF_PERSIST);
     m.quantise = rw(b, RAD_OP(b, "to_rgba8", RAD_PARAMS(RAD_RANGE("M", 1, tile * tile),
                      RAD_INT("n", 3), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS), {m.pixels.buf}, {m.rgb});
+#endif
 }
 
 static Linear linear(RadBuilder* b, Names& n, const char* name, rad_buf input,
@@ -305,6 +307,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
     declare_decoder(b, m);
 
+#ifdef IMAGESR_RESTORATION_DRIVER
+    RadRestorationDecl d{tile, 16, m.pixels.buf};
+    return rad_declare_restoration(b, &d);
+#else
     RadGeneratorDecl d{};
     d.name = "kandinsky-imagesr-fit";
     d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
@@ -330,6 +336,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     d.max_lanes = 1;
     d.image_out = m.rgb;
     return rad_declare_generator(b, &d);
+#endif
 }
 
 static void issue_linear(RadCtx* c, const Linear& l, rad_buf input) {
@@ -396,7 +403,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const rad_buf input = m.blocks.empty() ? m.latent : m.updated;
         RAD_ISSUE_N(c, m.dec_bounds, 2, praw(batch->cu_seqlens + 1, RAD_I32, 1), RAD_B(m.dec_cu));
         m.decoder.run(c, h / 8, w / 8, RAD_B(m.dec_cu), rad_buf_ptr(c, input));
+#ifndef IMAGESR_RESTORATION_DRIVER
         RAD_ISSUE_N(c, m.quantise, h * w, brows(m.pixels.buf, h * w), brows(m.rgb, h * w));
+#endif
     } else {
         rad_step_fail(c, "ImageSR fit received an unsupported tile pass");
     }

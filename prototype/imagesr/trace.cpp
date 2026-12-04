@@ -55,6 +55,7 @@ extern "C" int rad_decl_name_map(RadBuilder*, const RadNameMap* m) {
 extern "C" int rad_op_reads(RadBuilder*, rad_op, const rad_buf*, int) { return RAD_OK; }
 extern "C" int rad_op_writes(RadBuilder*, rad_op, const rad_buf*, int) { return RAD_OK; }
 extern "C" int rad_declare_generator(RadBuilder*, const RadGeneratorDecl*) { return RAD_OK; }
+extern "C" int rad_declare_restoration(RadBuilder*, const RadRestorationDecl*) { return RAD_OK; }
 extern "C" int rad_slot(RadCtx*) { return 0; }
 
 extern "C" void* rad_buf_ptr(RadCtx*, rad_buf id) {

@@ -116,6 +116,11 @@ void Server::register_routes() {
     router_.post("/v1/decisions",        [this](const HttpRequest& q) { return handle_systemone(q); });
     /* Speech to text, for a model whose plugin says how it transcribes (RadAudioFormat). */
     router_.post("/v1/audio/speech", [this](const HttpRequest& q) { return run_job(q, &Server::handle_speech); });
+    router_.post("/v1/upscales", [this](const HttpRequest& q) { return handle_restoration_create(q); });
+    router_.get("/v1/upscales/:id", [this](const HttpRequest& q) { return handle_restoration_job(q); });
+    router_.get("/v1/upscales/:id/content", [this](const HttpRequest& q) { return handle_restoration_job(q); });
+    router_.add("DELETE", "/v1/upscales/:id",
+                [this](const HttpRequest& q) { return handle_restoration_job(q); });
     router_.post("/v1/videos",       [this](const HttpRequest& q) { return handle_video_create(q); });
     router_.get ("/v1/videos",       [this](const HttpRequest& q) { return handle_video_list(q); });
     router_.get ("/v1/videos/:id",   [this](const HttpRequest& q) { return handle_video_get(q); });
@@ -394,6 +399,7 @@ void Server::retire() {
     stopping_.store(true);
     stop_videos();
     stop_shapes();
+    stop_restorations();
     drain_graveyard(2000);
 }
 
@@ -1567,6 +1573,7 @@ std::optional<HttpResponse> Server::refuse_text(const std::string& peer, ApiShap
         : is_reranker(deps_.embed) ? "this is a reranker: it serves /rerank and generates no text"
         : opt_.embedding_model     ? "this is an embedding model: it serves /v1/embeddings and "
                                      "generates no text"
+        : deps_.restoration        ? "this model serves /v1/upscales"
         : opt_.image_model         ? "this is an image model: it serves /v1/images/generations "
                                      "and /v1/images/edits and generates no text"
         : opt_.audio_model         ? "this is an audio model: it serves /v1/audio/speech and "
@@ -1858,7 +1865,8 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, bool rerank) {
         return error_response(err_not_implemented("this is a reranker; use /rerank"), req.peer);
     if (!deps_.embed)
         return error_response(err_not_implemented(
-            opt_.image_model ? "/v1/embeddings requires an embedding model; this one makes images"
+            deps_.restoration ? "/v1/embeddings requires an embedding model; this one restores images"
+            : opt_.image_model ? "/v1/embeddings requires an embedding model; this one makes images"
             : opt_.audio_model ? "/v1/embeddings requires an embedding model; this one makes audio"
             : opt_.video_model ? "/v1/embeddings requires an embedding model; this one makes video"
             : opt_.shape_model ? "/v1/embeddings requires an embedding model; this one makes shapes"
