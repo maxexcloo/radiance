@@ -121,7 +121,8 @@ extern "C" int rad_issue(RadCtx*, rad_op op, const RadOperand* operands, int cou
 int main(int argc, char** argv) {
     const bool project_encoded = argc > 2 && !std::strcmp(argv[2], "--encode-denoise");
     const bool encode = project_encoded || (argc > 2 && !std::strcmp(argv[2], "--encode"));
-    explicit_passes = encode || (argc > 2 && !std::strcmp(argv[2], "--denoise"));
+    const bool decode = argc > 2 && !std::strcmp(argv[2], "--decode");
+    explicit_passes = encode || decode || (argc > 2 && !std::strcmp(argv[2], "--denoise"));
     if (explicit_passes ? argc != 7 : (argc != 5 && argc != 6)) return 2;
     void* plugin = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!plugin) { std::fprintf(stderr, "%s\n", dlerror()); return 1; }
@@ -143,7 +144,7 @@ int main(int argc, char** argv) {
     RadBatch batch{};
     RadCtx ctx{};
     if (explicit_passes) {
-        batch.gen = encode ? RAD_GEN_PASS_COND : RAD_GEN_PASS_DENOISE;
+        batch.gen = encode ? RAD_GEN_PASS_COND : decode ? RAD_GEN_PASS_DECODE : RAD_GEN_PASS_DENOISE;
         batch.n_tok = std::atoi(argv[4]);
         tile.dec_height = std::atoi(argv[5]);
         tile.dec_width = std::atoi(argv[6]);

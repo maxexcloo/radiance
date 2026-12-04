@@ -9,17 +9,24 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save
 
+# configs_3b/main.yaml scales the deterministic posterior mode with this scalar.
+SCALING_FACTOR = 0.9152
+
+
+def copy_pair(file, tensors, prefix, shape):
+    for field, dims in (("weight", shape), ("bias", (shape[0],))):
+        key = f"{prefix}.{field}"
+        tensor = file.get_tensor(key)
+        if tensor.shape != dims or tensor.dtype != torch.float16:
+            raise ValueError(f"expected FP16 {key} {dims}, got {tensor.dtype} {tuple(tensor.shape)}")
+        tensors["vae." + key] = tensor.bfloat16()
+
 
 def convert(source, output, level0=False, encoder=False):
     tensors = {}
     with safe_open(source, framework="pt", device="cpu") as file:
         def pair(name, shape):
-            for field, dims in (("weight", shape), ("bias", (shape[0],))):
-                key = f"encoder.{name}.{field}"
-                tensor = file.get_tensor(key)
-                if tensor.shape != dims or tensor.dtype != torch.float16:
-                    raise ValueError(f"expected FP16 {key} {dims}, got {tensor.dtype} {tuple(tensor.shape)}")
-                tensors["vae." + key] = tensor.bfloat16()
+            copy_pair(file, tensors, f"encoder.{name}", shape)
 
         def residual(prefix, cin, cout):
             pair(f"{prefix}.norm1", (cin,))
@@ -58,8 +65,7 @@ def convert(source, output, level0=False, encoder=False):
             residual("mid_block.resnets.1", 512, 512)
             pair("conv_norm_out", (512,))
             pair("conv_out", (32, 512, 3, 3, 3))
-            # configs_3b/main.yaml scales the deterministic posterior mode with this scalar.
-            tensors["vae.scaling_factor"] = torch.tensor([0.9152], dtype=torch.float32)
+            tensors["vae.scaling_factor"] = torch.tensor([SCALING_FACTOR], dtype=torch.float32)
     with output.open("xb") as file:
         file.write(save(tensors))
 
