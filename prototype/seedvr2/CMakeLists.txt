@@ -7,6 +7,7 @@ rad_add_plugin(seedvr2_vae_stem architectures SOURCES vae_stem.cpp INCLUDES ${RA
 rad_add_plugin(seedvr2_vae_level0 architectures SOURCES vae_level0.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
 rad_add_plugin(seedvr2_vae_encoder architectures SOURCES vae_encoder.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
 rad_add_plugin(seedvr2_vae_decoder_input architectures SOURCES vae_decoder_input.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
+rad_add_plugin(seedvr2_still_vae architectures SOURCES vae.cpp INCLUDES ${RADIANCE_INCLUDE_DIR})
 add_executable(seedvr2_trace ../imagesr/trace.cpp)
 target_link_libraries(seedvr2_trace PRIVATE radiance::abi ${CMAKE_DL_LIBS})
 set_target_properties(seedvr2_trace PROPERTIES ENABLE_EXPORTS ON)

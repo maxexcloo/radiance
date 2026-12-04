@@ -115,9 +115,8 @@ def moments_out(file, x):
     return causal_conv(act[:, None], *rounded_params(file, "encoder.conv_out", dtype))[:, 0].to(dtype)
 
 
-def fp16_latent(file, image):
-    dtype = torch.float16
-    x = causal_conv(image.half()[:, None], *rounded_params(file, "encoder.conv_in", dtype))[:, 0].half()
+def reference_latent(file, image, dtype):
+    x = causal_conv(image.to(dtype)[:, None], *rounded_params(file, "encoder.conv_in", dtype))[:, 0].to(dtype)
     for level in range(4):
         prefix = f"encoder.down_blocks.{level}"
         for block in range(2):
@@ -126,7 +125,7 @@ def fp16_latent(file, image):
             x = downsample(x[:, None], *rounded_params(file, f"{prefix}.downsamplers.0.conv", dtype))[:, 0]
     x = residual(file, "encoder.mid_block.resnets.0", x)
     x = residual(file, "encoder.mid_block.resnets.1", attention(file, x))
-    return (moments_out(file, x)[:16].float() * 0.9152).half().permute(1, 2, 0)[None]
+    return (moments_out(file, x)[:16].float() * 0.9152).to(dtype).permute(1, 2, 0)[None]
 
 
 def check(source, shard, libref, trace, encoder, projection_shard, projection_source, fixture_dir=None):
@@ -193,7 +192,7 @@ def check(source, shard, libref, trace, encoder, projection_shard, projection_so
         x = residual(file, prefix, x)
         compare(prefix, native_frame(names, prefix + ".out2", h, w), x, 0.008)
         moments = moments_out(file, x)
-        fp16 = fp16_latent(file, normalised)
+        fp16 = reference_latent(file, normalised, torch.float16)
         actual_moments = native_frame(names, "encoder.moments", h, w)
         compare("moments", actual_moments, moments, 0.008)
 

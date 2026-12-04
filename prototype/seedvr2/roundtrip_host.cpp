@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+// Host fixture for a converted seedvr2_still_vae bundle. Only this fixture bypasses the sampler.
+#include "build/startup.h"
+#include "runtime/ctx.h"
+#include "iface.h"
+#include "rad_device.h"
+#include "rad_plugin.h"
+
+#include <array>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+
+using namespace rad;
+
+int main(int argc, char** argv) {
+    if (argc != 4) return 2;
+    const std::filesystem::path fixture = argv[3];
+    RadDeviceProps props{};
+    if (rad_dev_props(0, &props) < 0 || !props.is_host_backend) return 2;
+    RadFile model;
+    if (model.open(argv[1]) < 0) return 1;
+    LoadedPlugins plugins;
+    if (rad_tools_load_plugins(argv[2], {"ref"}, "seedvr2_still_vae", "", &plugins) < 0) return 1;
+    constexpr int max_patches = 3, latent_capacity = 4 * max_patches, pixel_capacity = 256 * max_patches;
+    RadBuildCtx build{};
+    build.max_tok = max_patches;
+    build.world_size = 1;
+    build.scope = "";
+    ContainerMeta meta(model);
+    Program program;
+    if (rad_tools_declare(plugins, meta.meta, build, &program, {}, nullptr, rad_container_sources(model)) < 0) return 1;
+    for (size_t i = 1; i < program.weights.size(); ++i) {
+        auto& w = program.weights[i];
+        const auto* entry = model.find(w.name);
+        if (!entry || !w.identity || w.logical_bytes != static_cast<int64_t>(entry->bytes)) return 1;
+        w.ptr = const_cast<uint8_t*>(model.data(*entry));
+    }
+    CtxDesc desc;
+    desc.program = &program;
+    desc.registry = &rad_tools_registry();
+    desc.arch_step = desc.registry->plugin(plugins.arch_plugin)->arch_step;
+    Ctx ctx;
+    if (ctx.init(desc) < 0 || ctx.bind_thread() < 0) return 1;
+    auto buffer = [&](const char* name, uint32_t dtype, int64_t capacity, int channels, int kind) -> void* {
+        for (size_t i = 1; i < program.buffers.size(); ++i) {
+            const auto& b = program.buffers[i];
+            if (b.name == name && b.decl.dtype == dtype && b.decl.rank == 2 &&
+                b.decl.kind == kind && b.decl.shape[0] == capacity && b.decl.shape[1] == channels)
+                return ctx.buf_ptr(i);
+        }
+        return nullptr;
+    };
+    auto* encoded = buffer("dit.encoded_lq", RAD_BF16, latent_capacity, 16, RAD_BUF_PERSIST);
+    auto* denoised = buffer("dit.denoised_latent", RAD_BF16, latent_capacity, 16, RAD_BUF_PERSIST);
+    auto* rgb = buffer("vae.rgb8", RAD_U8, pixel_capacity, 3, RAD_BUF_PERSIST);
+    auto* decoded = buffer("vae.decoder.rgb", RAD_BF16, pixel_capacity, 3, RAD_BUF_TRANSIENT);
+    if (!decoded || !encoded || !denoised || encoded == denoised || !rgb) return 1;
+
+    constexpr int h = 16, w = 32;
+    std::array<uint8_t, h * w * 3> source;
+    if (!std::ifstream(fixture / "input.rgb", std::ios::binary).read(reinterpret_cast<char*>(source.data()),
+                                                                     source.size())) return 1;
+    std::array<uint16_t, h * w * 3> normalised;
+    for (size_t i = 0; i < source.size(); ++i)
+        normalised[i] = rad_f32_to_bf16(2 * (source[i] / 255.0f) - 1);
+    int32_t geometry[] = {0, h, w};
+    RadGenBatch tile{};
+    tile.n_px = 1;
+    tile.px = normalised.data();
+    tile.px_h = geometry;
+    tile.dec_height = h;
+    tile.dec_width = w;
+    RadBatch batch{};
+    batch.gen_b = &tile;
+    batch.n_tok = h * w / 256;
+    constexpr size_t latent_bytes = h / 8 * (w / 8) * 16 * sizeof(uint16_t);
+    std::array<uint8_t, latent_bytes> sentinel;
+    sentinel.fill(0xa5);
+    std::memcpy(denoised, sentinel.data(), latent_bytes);
+    batch.gen = RAD_GEN_PASS_COND;
+    if (ctx.run_step(&batch) < 0 || ctx.quiesce() < 0) return 1;
+
+    if (std::memcmp(denoised, sentinel.data(), latent_bytes) != 0) return 1;
+    // Test-only identity between independent sampler endpoints, after the host encoder completes.
+    std::memcpy(denoised, encoded, latent_bytes);
+    batch.gen = RAD_GEN_PASS_DECODE;
+    if (ctx.run_step(&batch) < 0 || ctx.quiesce() < 0) return 1;
+    auto save = [&](const char* name, const void* data, size_t size) {
+        std::ofstream file(fixture / name, std::ios::binary);
+        return bool(file.write(static_cast<const char*>(data), size));
+    };
+    if (!save("encoded.bf16", encoded, latent_bytes) || !save("decoded.bf16", decoded, source.size() * 2) ||
+        !save("decoded.rgb", rgb, source.size())) return 1;
+
+    batch.gen = RAD_GEN_PASS_DENOISE;
+    return ctx.run_step(&batch) < 0 ? 0 : 1;
+}
