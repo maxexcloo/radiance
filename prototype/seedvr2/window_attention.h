@@ -12,18 +12,24 @@ struct WindowAttentionRows {
     rad_buf indices, visual_qkv, packed_qkv, packed_output, visual_output;
     rad_op gather, scatter;
     int64_t capacity;
+    static constexpr int hidden = 20 * 128;
 
-    int declare(RadBuilder* b, int64_t max_rows) {
+    int declare_partition(RadBuilder* b, int64_t max_rows) {
         using namespace rad::arch;
         capacity = max_rows;
-        constexpr int hidden = 20 * 128;
         gather = rw(b, RAD_OP(b, "gather_rows", RAD_PARAMS(RAD_RANGE("M", 1, capacity),
                       RAD_INT("n", 3 * hidden), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS),
                     {visual_qkv, indices}, {packed_qkv});
+        return gather ? RAD_OK : RAD_E_NOKERNEL;
+    }
+
+    int declare(RadBuilder* b, int64_t max_rows) {
+        using namespace rad::arch;
+        RAD_ARCH_TRY(declare_partition(b, max_rows));
         scatter = rw(b, RAD_OP(b, "scatter_rows", RAD_PARAMS(RAD_RANGE("M", 1, capacity),
                        RAD_INT("n", hidden), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS),
                      {packed_output, indices, visual_output}, {visual_output});
-        return gather && scatter ? RAD_OK : RAD_E_NOKERNEL;
+        return scatter ? RAD_OK : RAD_E_NOKERNEL;
     }
 
     int partition(RadCtx* c, const StillWindows& layout) const {
