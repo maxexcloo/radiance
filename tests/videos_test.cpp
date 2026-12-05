@@ -285,6 +285,24 @@ TEST(the_generator_gets_the_size_the_chunks_and_the_steps) {
     v.wait(str_at(json::parse(r.body, nullptr, false), "id"));
 }
 
+TEST(video_cards_distinguish_first_frame_inputs_from_keyframes) {
+    Videos v;
+    auto& info = v.gen.inf;
+    info.max_ref_images = 0;
+    for (const bool image_cond : {false, true}) {
+        for (const bool keyframes : {false, true}) {
+            info.image_cond = image_cond;
+            info.max_enc_side = keyframes ? 256 : 0;
+            const auto models = v.f->get("/v1/models");
+            REQUIRE_EQ(models.status, 200);
+            const auto caps = json::parse(models.body)["data"][0]["capabilities"];
+            CHECK_EQ(caps["video_image_cond"], image_cond);
+            CHECK_EQ(caps["video_keyframes"], keyframes);
+            CHECK_EQ(caps["video_max_ref_images"], 0);
+        }
+    }
+}
+
 TEST(a_short_first_chunk_is_counted_in_the_video_api_duration) {
     Videos v;
     auto& d = v.gen.inf;
@@ -293,6 +311,15 @@ TEST(a_short_first_chunk_is_counted_in_the_video_api_duration) {
     d.frames_tail = -3;
     d.min_chunks = d.default_chunks = 1;
     d.max_chunks = 3;
+
+    const auto models = v.f->get("/v1/models");
+    REQUIRE_EQ(models.status, 200);
+    const auto caps = json::parse(models.body)["data"][0]["capabilities"];
+    CHECK_EQ(caps["video_min_frames"], 1);
+    CHECK_EQ(caps["video_max_frames"], 9);
+    CHECK_EQ(caps["video_frame_step"], 4);
+    CHECK_EQ(caps["video_fps_num"], 16);
+    CHECK_EQ(caps["video_fps_den"], 1);
 
     for (const auto& [seconds, chunks] : std::vector<std::pair<double, int>>{
              {0.0625, 1}, {0.20, 2}, {0.33, 3}}) {
@@ -878,6 +905,9 @@ TEST(ref2va_requests_are_refused_naming_the_part) {
     json c;
     caps(&c);
     CHECK_EQ(c["video_generation"], true);
+    CHECK_EQ(c["video_min_frames"], 124);
+    CHECK_EQ(c["video_max_frames"], 345);
+    CHECK_EQ(c["video_frame_step"], 17);
     CHECK_EQ(c["video_max_text"], 64);
     CHECK_EQ(c["video_max_ref_images"], 9);
     CHECK_EQ(c["video_max_ref_videos"], 3);
@@ -1156,6 +1186,52 @@ TEST(input_reference_takes_the_models_h264_round_trip) {
     CHECK_EQ(out.h, 4);
 }
 
+TEST(video_subscribers_observe_ticket_progress_failure_and_deletion) {
+    if (!mm::decoder_available()) SKIP("video codec unavailable");
+    Videos v;
+    v.gen.hold_completion = true;
+    v.gen.finish_status = RAD_E_DEVICE;  /* Push ticket events from the test. */
+    for (bool remove : {false, true}) {
+        const auto created = v.create(Videos::body({{"size", "256x256"}}));
+        REQUIRE_EQ(created.status, 200);
+        HttpRequest q;
+        q.path = "/v1/videos/" + str_at(json::parse(created.body), "id");
+        q.query["stream"] = "true";
+        auto stream = v.f->srv->router().dispatch(q);
+        REQUIRE(stream.streaming());
+        std::string chunk;
+        CHECK(stream.next(chunk));
+        CHECK(has(chunk, "\"status\":\"queued\""));
+        auto ticket = v.gen.last().ticket;
+        gen::VideoEvent step;
+        step.kind = gen::VideoEvent::STEP;
+        step.steps_done = 1;
+        ticket->push(std::move(step));
+        auto read_event = [&] {
+            for (int i = 0; i < 5; ++i) {
+                const bool more = stream.next(chunk);
+                if (!chunk.starts_with(":")) return more;
+            }
+            return true;
+        };
+        CHECK(read_event());
+        CHECK(has(chunk, "\"progress\":45"));
+        CHECK(has(chunk, "\"steps_done\":1"));
+        if (remove) {
+            q.method = "DELETE";
+            CHECK_EQ(v.f->srv->router().dispatch(q).status, 200);
+            CHECK(ticket->cancel.load());
+        }
+        ticket->finish(RAD_E_DEVICE, "video backend failed");
+        CHECK(!read_event());
+        if (remove) CHECK(has(chunk, "event: video.deleted"));
+        else {
+            CHECK(has(chunk, "\"status\":\"failed\""));
+            CHECK(has(chunk, "video backend failed"));
+        }
+    }
+}
+
 TEST(a_fleet_video_holds_its_model_until_the_result_is_kept) {
     if (!mm::decoder_available()) SKIP("this build has no video codec support");
     Front front(TransportOptions{}, 0);
@@ -1201,6 +1277,7 @@ TEST(video_job_routes_skip_a_cold_default_and_survive_the_owner_draining) {
     options.host = "127.0.0.1";
     options.port = 0;
     options.n_threads = 2;
+    options.api_key = "test-key";
     Front front(options, 0);
     std::atomic<int> demands{0};
     front.add("cold-text", {"default"}, 5, false);
@@ -1227,6 +1304,7 @@ TEST(video_job_routes_skip_a_cold_default_and_survive_the_owner_draining) {
     REQUIRE(front.port() > 0);
     httplib::Client client("127.0.0.1", front.port());
     client.set_read_timeout(5, 0);
+    client.set_bearer_token_auth(options.api_key);
     json request = Videos::body({{"model", "video-owner"}});
     const auto created = client.Post("/v1/videos", request.dump(), "application/json");
     REQUIRE(created);
@@ -1241,6 +1319,22 @@ TEST(video_job_routes_skip_a_cold_default_and_survive_the_owner_draining) {
     REQUIRE(poll);
     CHECK_EQ(poll->status, 200);
     CHECK_EQ(front.activity("video-owner").uses, uses);
+    const std::string stream_path = path + "?stream=true";
+    httplib::Client guest("127.0.0.1", front.port());
+    const auto denied = guest.Get(stream_path);
+    REQUIRE(denied);
+    CHECK_EQ(denied->status, 401);
+    std::string first;
+    client.Get(stream_path, [&](const char* data, size_t size) {
+        first.append(data, size);
+        return first.find("\n\n") == std::string::npos;
+    });
+    CHECK(has(first, "event: video.updated\n"));
+    CHECK(has(first, path.substr(11)));
+    for (int i = 0; i < 250 && front.activity("video-owner").leases > 1; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK_EQ(front.activity("video-owner").leases, 1);  /* Only the running job remains. */
+    CHECK(!gen.last().ticket->cancel.load());
     gen.last().ticket->finish(RAD_OK, {});
     REQUIRE(front.detach("video-owner", 5000));
     poll = client.Get(path.c_str());
@@ -1251,6 +1345,10 @@ TEST(video_job_routes_skip_a_cold_default_and_survive_the_owner_draining) {
         has(str_at(completed["error"], "message"), "no libavcodec"))
         SKIP("this build has no libavcodec to finish the video");
     CHECK_EQ(str_at(completed, "status"), "completed");
+    const auto terminal = client.Get(stream_path);
+    REQUIRE(terminal);
+    CHECK_EQ(terminal->get_header_value("Content-Type"), std::string("text/event-stream"));
+    CHECK_EQ(terminal->body, "event: video.updated\ndata: " + completed.dump() + "\n\n");
     const auto content = client.Get((path + "/content").c_str());
     REQUIRE(content);
     CHECK_EQ(content->status, 200);
