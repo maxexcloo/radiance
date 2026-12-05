@@ -13,7 +13,8 @@ import torch.nn.functional as F
 
 from stage_block import rev, repo
 
-directory, vae_path, pipeline_path = map(Path, sys.argv[1:])
+quarter = sys.argv[4:] == ["--quarter"]
+directory, vae_path, pipeline_path = map(Path, sys.argv[1:4])
 directory.mkdir(parents=True, exist_ok=True)
 torch.set_num_threads(1)
 
@@ -87,7 +88,15 @@ load(compress, slice_weights("kvae-level1-down.f32", 5872394036, 2494464,
 level2 = upstream["Kandinsky6SRResnetBlock3D"](256, 256)
 load(level2, slice_weights("kvae-level2-block0.f32", 5874888500, 14159872,
                            "98ce62771e843038e190692acc04b81266be28caa932dcdfbdb22c6fc1220fb1"))
-video = torch.rand(1, 3, 21, 4, 8, generator=torch.Generator().manual_seed(144)) * 2 - 1
+if quarter:
+    last_block = upstream["Kandinsky6SRResnetBlock3D"](256, 256)
+    load(last_block, slice_weights("kvae-level2-block1.f32", 5889048372, 14159872,
+                                   "8fd7d54ac8e90db58789944415871c67c6909a3d65573d609ecdb558836f5aca"))
+    down2 = upstream["Kandinsky6SRDownsample"](256, compress_time=True)
+    load(down2, slice_weights("kvae-level2-down.f32", 5903208244, 9969664,
+                              "c90a72cf5e74578c208426e0455147e5cf981db06875e815f9cf624dd43b40a9"))
+h, w = (16, 16) if quarter else (4, 8)
+video = torch.rand(1, 3, 21, h, w, generator=torch.Generator().manual_seed(144)) * 2 - 1
 
 
 def write(out, tensor):
@@ -95,7 +104,7 @@ def write(out, tensor):
     out.write((x.view(torch.uint16) if x.dtype == torch.bfloat16 else x).numpy().tobytes())
 
 
-with torch.no_grad(), (directory / "kvae_compress.bin").open("wb") as out:
+with torch.no_grad(), (directory / ("kvae_quarter.bin" if quarter else "kvae_compress.bin")).open("wb") as out:
     write(out, video)
     for dtype in (torch.float32, torch.bfloat16):
         stem.to(dtype)
@@ -155,10 +164,11 @@ with torch.no_grad(), (directory / "kvae_compress.bin").open("wb") as out:
         phase_rms = (shifted.float() - reduced.float()).square().mean().sqrt().item()
         assert phase_rms > 0.05
         print(dtype, "downsample phase control RMS", phase_rms)
-        write(out, joined)
-        write(out, result)
-        write(out, second)
-        write(out, reduced)
+        if not quarter:
+            write(out, joined)
+            write(out, result)
+            write(out, second)
+            write(out, reduced)
         first_wide = torch.cat(widened, dim=2)
         last = torch.cat(followed, dim=2)
         torch.testing.assert_close(first_wide, wide(reduced, wide.make_cache()))
@@ -178,8 +188,9 @@ with torch.no_grad(), (directory / "kvae_compress.bin").open("wb") as out:
                 delta = default.float() - other.float()
                 print("BF16 convolution backend control:", (delta != 0).sum().item(),
                       "different, max", delta.abs().max().item(), "RMS", delta.square().mean().sqrt().item())
-        write(out, first_wide)
-        write(out, last)
+        if not quarter:
+            write(out, first_wide)
+            write(out, last)
         def stream(parts):
             history, block_history = compress.make_cache(), level2.make_cache()
             samples, encoded = [], []
@@ -191,7 +202,7 @@ with torch.no_grad(), (directory / "kvae_compress.bin").open("wb") as out:
         samples, encoded = stream([17, 4])
         assert [x.shape[2] for x in samples] == [9, 2]
         compressed = torch.cat(samples, 2)
-        assert compressed.shape == (1, 256, 11, 1, 2)
+        assert compressed.shape == (1, 256, 11, h // 4, w // 4)
         for parts in ([21], [1, 16, 4]):
             other, result = stream(parts)
             torch.testing.assert_close(compressed, torch.cat(other, 2))
@@ -208,5 +219,32 @@ with torch.no_grad(), (directory / "kvae_compress.bin").open("wb") as out:
         time_rms = (compressed.float() - shifted.float()).square().mean().sqrt().item()
         assert min(time_rms, carry_rms) > 0.001
         print(dtype, "temporal phase/carry control RMS", time_rms, carry_rms)
-        write(out, compressed)
+        if not quarter:
+            write(out, compressed)
         write(out, encoded)
+        if quarter:
+            last_block.to(dtype)
+            down2.to(dtype)
+            full_block = last_block(encoded, last_block.make_cache())
+            full_output = down2(full_block, down2.make_cache())
+            assert full_output.shape == (1, 512, 6, h // 8, w // 8)
+            for parts, counts in (([9, 2], [5, 1]), ([1, 8, 2], [1, 4, 1])):
+                bc, dc = last_block.make_cache(), down2.make_cache()
+                blocks, outputs = [], []
+                for part in encoded.split(parts, dim=2):
+                    blocks.append(last_block(part, bc))
+                    outputs.append(down2(blocks[-1], dc))
+                assert [x.shape[2] for x in outputs] == counts
+                torch.testing.assert_close(full_block, torch.cat(blocks, 2))
+                torch.testing.assert_close(full_output, torch.cat(outputs, 2), **({"atol": 3e-5, "rtol": 1e-5} if dtype == torch.float32 else {}))
+            dc = down2.make_cache()
+            down2(full_block[:, :, :9], dc)
+            dc["temporal_conv"][0]["padding"].zero_()
+            broken = down2(full_block[:, :, 9:], dc)
+            carry = (broken.float() - full_output[:, :, -1:].float()).square().mean().sqrt().item()
+            shifted = down2(torch.cat((full_block[:, :, :1], full_block[:, :, :-1]), 2), down2.make_cache())
+            phase = (shifted.float() - full_output.float()).square().mean().sqrt().item()
+            assert min(carry, phase) > 0.001
+            print(dtype, "second temporal phase/carry control RMS", phase, carry)
+            write(out, full_block)
+            write(out, full_output)

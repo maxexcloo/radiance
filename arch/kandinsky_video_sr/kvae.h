@@ -147,7 +147,7 @@ public:
         const int cin = w.spatial.weight.shape[1], cout = w.spatial.weight.shape[0];
         const bool temporal = w.temporal[0].weight.data != nullptr;
         const bool first = previous_spatial.empty();
-        const int out_frames = temporal ? (frames + int(first)) / 2 : frames;
+        const int out_frames = temporal ? compressed_frames(frames) : frames;
         const size_t in_frame = size_t(height) * width * cin, out_frame = size_t(height / 2) * (width / 2) * cout;
         if (height < 2 || width < 2 || height % 2 || width % 2 || frames < 1 ||
             (temporal && frames % 2 != int(first)) || input.size() != frames * in_frame ||
@@ -208,13 +208,20 @@ public:
         return rc;
     }
 
-    int run_blocks(const KvaeOps& ops, const std::array<KvaeResidualWeights, 2>& blocks, int frames,
-                   std::span<T> input, std::span<T> first, std::span<T> second) {
-        if (frames < 1 || height < 1 || width < 1) return RAD_E_SHAPE;
+    int compressed_frames(int frames) const {
+        return (frames + int(previous_spatial.empty())) / 2;
+    }
+
+    int run_compressing_level(const KvaeOps& ops, const std::array<KvaeResidualWeights, 2>& blocks,
+                              const KvaeDownWeights& down, int frames, std::span<T> input,
+                              std::span<T> first, std::span<T> second, std::span<T> output) {
+        if (frames < 1 || height < 2 || width < 2 || !down.temporal[0].weight.data) return RAD_E_SHAPE;
         auto next = history.blocks;
         int rc = residual(ops, blocks[0], next[0], frames, input, first);
         if (rc != RAD_OK) return rc;
         rc = residual(ops, blocks[1], next[1], frames, first, second);
+        if (rc != RAD_OK) return rc;
+        rc = run_downsample(ops, down, frames, second, output);
         if (rc == RAD_OK) history.blocks = std::move(next);
         return rc;
     }

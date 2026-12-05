@@ -407,10 +407,10 @@ TEST(kandinsky_dx_projection) {
 }
 
 template<class T>
-void check_kvae_levels(const std::vector<float>& raw, const std::vector<float>& video, std::ifstream& oracle) {
+void check_kvae_levels(const std::vector<float>& raw, const std::vector<float>& video, std::ifstream& oracle, bool quarter) {
     using namespace kandinsky_video_sr;
     constexpr bool fp32 = std::is_same_v<T, float>;
-    constexpr int h = 4, w = 8, plane = h * w, rows = 21 * plane;
+    const int h = quarter ? 16 : 4, w = quarter ? 16 : 8, plane = h * w, rows = 21 * plane;
     const auto dtype = fp32 ? RAD_F32 : RAD_BF16;
     std::vector<T> values(raw.size());
     std::transform(raw.begin(), raw.end(), values.begin(), [](float x) -> T {
@@ -437,31 +437,51 @@ void check_kvae_levels(const std::vector<float>& raw, const std::vector<float>& 
     auto linear = conv(32, 32, 1, 1), spatial = conv(32, 16, 1, 3);
     KvaeLevelWeights weights{input_conv, {first, second}, {spatial, linear}};
     std::array level1_weights{block_weights(32, 128), block_weights(128, 128)};
-    auto time_linear = conv(256, 256, 1, 1), time_spatial = conv(256, 128, 1, 3);
-    KvaeDownWeights compression{time_spatial, time_linear, {conv(256, 256, 2, 1), conv(256, 256, 2, 1)}};
-    auto level2_weights = block_weights(256, 256);
+    auto down_weights = [&](int cin) {
+        const int cout = 2 * cin;
+        auto linear = conv(cout, cout, 1, 1), spatial = conv(cout, cin, 1, 3);
+        return KvaeDownWeights{spatial, linear, {conv(cout, cout, 2, 1), conv(cout, cout, 2, 1)}};
+    };
+    auto compression = down_weights(128);
+    std::array<KvaeResidualWeights, 2> level2_weights{block_weights(256, 256), {}};
+    KvaeDownWeights down2{};
+    if (quarter) {
+        level2_weights[1] = block_weights(256, 256);
+        down2 = down_weights(256);
+    }
     REQUIRE(cursor == raw.size());
     std::vector<T> stem(rows * 16), output(rows * 16), level(rows * 16), down(rows / 4 * 32);
     std::vector<T> wide(rows / 4 * 128), follow(wide.size());
-    constexpr int compressed_plane = (h / 4) * (w / 4);
+    const int compressed_plane = (h / 4) * (w / 4);
     std::vector<T> compressed(11 * compressed_plane * 256), encoded(compressed.size());
+    const int quarter_frame = (h / 8) * (w / 8) * 512;
+    std::vector<T> last(quarter ? encoded.size() : 0), output2(6 * quarter_frame);
     KvaeOps ops{ref_conv3d_ndhwc, ref_l2norm_chan, ref_add, ref_conv2d_nhwc, ref_s2d_avg_add};
-    auto run = [&](std::initializer_list<int> chunks) {
+    auto run = [&](const std::vector<int>& chunks) {
         KvaeEncoderLevel<T> encoder(h, w), level1(h / 2, w / 2), level2(h / 4, w / 4);
-        int row = 0, emitted = 0;
+        int row = 0, emitted = 0, emitted2 = 0;
         for (int frames : chunks) {
             const int n = frames * plane;
             REQUIRE_OK(encoder.run_level0(ops, weights, frames,
                 std::span(video).subspan(row * 3, n * 3), std::span(stem).subspan(row * 16, n * 16),
                 std::span(output).subspan(row * 16, n * 16), std::span(level).subspan(row * 16, n * 16),
                 std::span(down).subspan(row / 4 * 32, n / 4 * 32)));
-            REQUIRE_OK(level1.run_blocks(ops, level1_weights, frames, std::span(down).subspan(row / 4 * 32, n / 4 * 32),
-                std::span(wide).subspan(row / 4 * 128, n / 4 * 128), std::span(follow).subspan(row / 4 * 128, n / 4 * 128)));
-            const int count = (frames + int(row == 0)) / 2;
+            const int count = level1.compressed_frames(frames);
             auto sample = std::span(compressed).subspan(emitted * compressed_plane * 256, count * compressed_plane * 256);
-            REQUIRE_OK(level1.run_downsample(ops, compression, frames, std::span(follow).subspan(row / 4 * 128, n / 4 * 128), sample));
-            REQUIRE_OK(level2.run_first_block(ops, level2_weights, count, sample,
-                std::span(encoded).subspan(emitted * compressed_plane * 256, sample.size())));
+            REQUIRE_OK(level1.run_compressing_level(ops, level1_weights, compression, frames,
+                std::span(down).subspan(row / 4 * 32, n / 4 * 32), std::span(wide).subspan(row / 4 * 128, n / 4 * 128),
+                std::span(follow).subspan(row / 4 * 128, n / 4 * 128), sample));
+            auto first2 = std::span(encoded).subspan(emitted * compressed_plane * 256, sample.size());
+            if (quarter) {
+                const int count2 = level2.compressed_frames(count);
+                REQUIRE_OK(level2.run_compressing_level(ops, level2_weights, down2, count, sample, first2,
+                    std::span(last).subspan(emitted * compressed_plane * 256, sample.size()),
+                    std::span(output2).subspan(emitted2 * quarter_frame, count2 * quarter_frame)));
+                emitted2 += count2;
+                CHECK(emitted2 == 1 + (row / plane + frames - 1) / 4);
+            } else {
+                REQUIRE_OK(level2.run_first_block(ops, level2_weights[0], count, sample, first2));
+            }
             emitted += count;
             row += n;
         }
@@ -496,6 +516,27 @@ void check_kvae_levels(const std::vector<float>& raw, const std::vector<float>& 
         CHECK(maximum <= max_limit);
         CHECK(rms <= rms_limit);
     };
+    if (quarter) {
+        auto ref_encoded = read_values<T>(oracle, encoded.size());
+        auto ref_last = read_values<T>(oracle, last.size());
+        auto ref_quarter = read_values<T>(oracle, output2.size());
+        check("second level-two residual", last, ref_last, fp32 ? 5e-5f : 0.125f, fp32 ? 8e-6 : 0.015, false);
+        check("quarter-rate output", output2, ref_quarter, fp32 ? 5e-5f : 0.125f, fp32 ? 8e-6 : 0.015, false);
+        // This fresh single-block executor takes the reference input to block 1 directly.
+        KvaeEncoderLevel<T> isolated(h / 4, w / 4);
+        std::vector<T> same(last.size()), same_down(output2.size());
+        REQUIRE_OK(isolated.run_first_block(ops, level2_weights[1], 11, ref_encoded, same));
+        check("same-input second residual", same, ref_last, fp32 ? 5e-5f : 0.03125f, fp32 ? 8e-6 : 0.001, false);
+        REQUIRE_OK(isolated.run_downsample(ops, down2, 11, ref_last, same_down));
+        check("same-input quarter-rate output", same_down, ref_quarter, fp32 ? 5e-5f : 0.03125f, fp32 ? 8e-6 : 0.001, false);
+        const auto segmented = output2, segmented_block = last;
+        for (auto parts : {std::vector<int>{1, 16, 4}, std::vector<int>{21}}) {
+            run(parts);
+            CHECK(output2 == segmented);
+            CHECK(last == segmented_block);
+        }
+        return;
+    }
     check("stem", stem, read_values<T>(oracle, stem.size()), 1e-6f, 1e-7);
     check("residual", output, read_values<T>(oracle, output.size()), 3e-6f, 4e-7);
     check("second residual", level, read_values<T>(oracle, level.size()), 1e-5f, 1e-6);
@@ -512,7 +553,7 @@ void check_kvae_levels(const std::vector<float>& raw, const std::vector<float>& 
     std::vector<T> isolated(compressed.size());
     REQUIRE_OK(isolated_down.run_downsample(ops, compression, 21, ref_follow, isolated));
     check("same-input temporal downsample", isolated, ref_compressed, fp32 ? 3e-5f : 0.0625f, fp32 ? 5e-6 : 0.004, false);
-    REQUIRE_OK(isolated_block.run_first_block(ops, level2_weights, 11, ref_compressed, isolated));
+    REQUIRE_OK(isolated_block.run_first_block(ops, level2_weights[0], 11, ref_compressed, isolated));
     check("same-input level-two residual", isolated, ref_encoded, fp32 ? 5e-5f : 0.0625f, fp32 ? 6e-6 : 0.006, false);
     const auto segmented_compressed = compressed, segmented_encoded = encoded;
     const auto segmented_wide = wide, segmented_follow = follow;
@@ -534,19 +575,22 @@ void check_kvae_levels(const std::vector<float>& raw, const std::vector<float>& 
 TEST(kandinsky_kvae_encoder_input) {
     const char* cache = std::getenv("RAD_KANDINSKY_KVAE_CACHE");
     if (!cache) SKIP("set RAD_KANDINSKY_KVAE_CACHE to the gen_kvae.py fixture directory");
+    const bool quarter = std::getenv("RAD_KANDINSKY_KVAE_QUARTER") != nullptr;
     std::vector<float> weights;
     for (const auto& [name, bytes] : {std::pair{"kvae-encoder-stem.f32", 5248}, {"kvae-block0.f32", 55552},
                                       {"kvae-block1.f32", 55552}, {"kvae-down0.f32", 22784},
                                       {"kvae-level1-block0.f32", 2230400}, {"kvae-level1-block1.f32", 3540992},
-                                      {"kvae-level1-down.f32", 2494464}, {"kvae-level2-block0.f32", 14159872}}) {
+                                      {"kvae-level1-down.f32", 2494464}, {"kvae-level2-block0.f32", 14159872},
+                                      {"kvae-level2-block1.f32", 14159872}, {"kvae-level2-down.f32", 9969664}}) {
+        if (!quarter && std::string_view(name) == "kvae-level2-block1.f32") break;
         std::ifstream f(std::string(cache) + "/" + name, std::ios::binary);
         auto range = read_values<float>(f, bytes / 4);
         weights.insert(weights.end(), range.begin(), range.end());
     }
-    std::ifstream oracle(std::string(cache) + "/kvae_compress.bin", std::ios::binary);
-    auto video = read_values<float>(oracle, 21 * 4 * 8 * 3);
-    check_kvae_levels<float>(weights, video, oracle);
-    check_kvae_levels<uint16_t>(weights, video, oracle);
+    std::ifstream oracle(std::string(cache) + (quarter ? "/kvae_quarter.bin" : "/kvae_compress.bin"), std::ios::binary);
+    auto video = read_values<float>(oracle, 21 * (quarter ? 16 * 16 : 4 * 8) * 3);
+    check_kvae_levels<float>(weights, video, oracle, quarter);
+    check_kvae_levels<uint16_t>(weights, video, oracle, quarter);
     CHECK_EQ(oracle.peek(), EOF);
 }
 

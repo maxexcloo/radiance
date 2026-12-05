@@ -28,3 +28,16 @@ RAD_KANDINSKY_KVAE_CACHE="$CACHE" "$TEST" kandinsky_kvae_encoder_input
 ```
 
 The first level-one block widens 32 channels to 128 with a causal convolution and a learned pointwise skip. The second block retains 128 channels. Level-one downsampling keeps the initial frame and pairs subsequent frames. The 17+4 and 1+16+4 splits yield 9+2 and 1+8+2 outputs. Level two begins with a 256-channel residual on the resulting 11 frames. Its next block is `encoder.down.2.block.1`, followed by the second temporal downsampler. The encoder compresses time at levels 1 and 2. Its final `encoder.conv_out` projects 1,024 channels to 128 posterior moments. The pipeline takes the 64-channel mode and multiplies by `0.910344004631042`.
+
+## KVAE Quarter-Rate Replay
+
+Use the larger 21-frame, 16×16 RGB clip to exercise both compressing levels with the same trained weights. The two additional FP32 ranges from VAE revision `97dec7ebe8b617aecbaac1938d265c7b6cdb35a3` are [5889048372, 5903208244) for `encoder.down.2.block.1` and [5903208244, 5913177908) for its downsampler. The generator verifies their SHA-256 hashes and caches the 24,129,536 additional bytes.
+
+```sh
+python gen_kvae.py "$CACHE" "$VAE" "$PIPELINE" --quarter
+RAD_KANDINSKY_KVAE_CACHE="$CACHE" RAD_KANDINSKY_KVAE_QUARTER=1 "$TEST" kandinsky_kvae_encoder_input
+```
+
+At level two the 11×4×4 grid has 256 channels. The second residual preserves it, then the downsampler emits 6×2×2 with 512 channels. The 17+4 split emits 5+1 frames and the 1+16+4 split emits 1+4+1. The replay checks both against whole-clip execution and feeds each new transition its upstream input separately. The next learned boundary is `encoder.down.3.block.0` on that six-frame grid. Level three retains time and halves the spatial axes again before the final encoder level and posterior moments.
+
+The recorded replay matched native chunk partitions bit for bit in FP32 and BF16. The chained quarter-rate BF16 result exceeded the 0.004 relative RMS limit at 0.005526 (absolute RMS 0.040427, maximum 0.25). On upstream input the same downsampler had absolute RMS 0.003598 and maximum 0.125. The FP32 chained output had absolute RMS 0.00000782 and maximum 0.00004196. The optional quarter-rate test retains its failing numerical limits for diagnosis. To localise the carried BF16 difference, compare the 16×16 fixture at the preceding encoder boundaries before changing either operator or tolerance.
