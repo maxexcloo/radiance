@@ -1,0 +1,93 @@
+/* The fleet's guarded status route and the front wait queue, without starting a model. */
+#include "rad_test.h"
+#include "engine_priv.h"
+#include "server/server.h"
+#include "../core/fleet/fleet.cpp"
+#include "cpp-httplib/httplib.h"
+
+namespace rad::fleet {
+namespace {
+
+struct FleetActivityTestAccess {
+    static void run() {
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  video:\n    model: /m/video.rad\n", "activity.yaml", &config),
+                   RAD_OK);
+        config.models.front().cfg.host = "127.0.0.1";
+        config.models.front().cfg.port = 0;
+        Fleet fleet(config);
+        auto& front = fleet.front_;
+        front.add("video", {}, 5000, false);
+        fleet.add_routes();
+        std::thread listener([&] { front.run(); });
+        struct Stop {
+            server::Front& front;
+            std::thread& listener;
+            ~Stop() { front.stop(); listener.join(); }
+        } stop{front, listener};
+        for (int i = 0; !front.port() && i < 200; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        REQUIRE(front.port() > 0);
+        httplib::Client client("127.0.0.1", front.port());
+        client.set_read_timeout(5, 0);
+        const char* path = "/admin/fleet?stream=true";
+        const auto denied = client.Get(path, httplib::Headers{{"Origin", "https://other.example"}});
+        REQUIRE(denied);
+        CHECK_EQ(denied->status, 403);
+
+        std::vector<json> rows;
+        std::thread waiter;
+        std::string buffer;
+        int waiting_status = 0;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        client.Get(path, [&](const char* data, size_t n) {
+            buffer.append(data, n);
+            size_t end;
+            while ((end = buffer.find("\n\n")) != std::string::npos) {
+                const auto event = buffer.substr(0, end);
+                buffer.erase(0, end + 2);
+                if (event.starts_with(":")) continue;
+                const std::string prefix = "event: fleet.updated\ndata: ";
+                if (!event.starts_with(prefix)) return false;
+                auto payload = json::parse(event.substr(prefix.size()));
+                rows.push_back(payload["models"][0]);
+                if (rows.size() == 1) front.loading("video");
+                else if (rows.size() == 2) {
+                    waiter = std::thread([&] {
+                        server::HttpRequest q;
+                        q.method = "POST";
+                        q.path = "/v1/completions";
+                        q.body = R"({"model":"video","prompt":"hello","max_tokens":1})";
+                        waiting_status = front.forward(std::move(q)).status;
+                    });
+                } else if (rows.size() == 3) front.fail("video", "load failed", 5000);
+                else if (rows.back()["state"] == "failed" && rows.back()["front_waiting"] == 0) {
+                    front.retry("video");
+                    front.set_parked("video", true);
+                } else if (rows.back()["state"] == "parked") return false;
+            }
+            return std::chrono::steady_clock::now() < deadline;
+        });
+        if (waiter.joinable()) waiter.join();
+        REQUIRE(rows.size() >= 4);
+        CHECK_EQ(rows[0]["state"], "cold");
+        CHECK_EQ(rows[1]["state"], "loading");
+        CHECK_EQ(rows[2]["front_waiting"], 1);
+        CHECK_EQ(rows.back()["front_waiting"], 0);
+        CHECK_EQ(rows.back()["state"], "parked");
+        CHECK_EQ(waiting_status, 503);
+
+        const auto snapshot = client.Get("/admin/fleet");
+        REQUIRE(snapshot);
+        CHECK_EQ(json::parse(snapshot->body)["models"][0]["state"], "parked");
+        CHECK_EQ(front.activity("video").leases, 0);
+    }
+};
+
+}  /* namespace */
+}  /* namespace rad::fleet */
+
+TEST(fleet_stream_guards_and_tracks_front_waiters) {
+    rad::fleet::FleetActivityTestAccess::run();
+}
+RAD_TEST_MAIN()
