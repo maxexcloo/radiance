@@ -21,7 +21,7 @@ TEST(turbo_candidates_and_kv_match_dense_history_across_chunks) {
         const int first = std::max(0, start - grid);
         const int end = start + 2 * grid;
         std::vector<unsigned> visits(2 * grid * (end - first));
-        stream.chunk(keys, values, [&](std::size_t q, std::size_t k, const auto& key, const auto& value) {
+        auto verify = [&](std::size_t q, std::size_t k, const auto& key, const auto& value) {
             REQUIRE(q < 2 * grid);
             REQUIRE(k < static_cast<std::size_t>(end - first));
             ++visits[q * (end - first) + k];
@@ -30,6 +30,10 @@ TEST(turbo_candidates_and_kv_match_dense_history_across_chunks) {
                 CHECK_EQ(key[i], expected);
                 CHECK_EQ(value[i], static_cast<std::uint16_t>(~expected));
             }
+        };
+        stream.chunk(keys, values, [&](std::size_t count, auto candidates) {
+            REQUIRE_EQ(count, static_cast<std::size_t>(end - first));
+            candidates(verify);
         });
         for (int q = 0; q < 2 * grid; ++q) {
             for (int k = first; k < end; ++k) {
