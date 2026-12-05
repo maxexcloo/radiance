@@ -6,6 +6,7 @@
 #include "pass.h"
 #include "staging_slab.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -32,6 +33,8 @@ public:
     void shutdown(const char* why, int status) override {
         std::lock_guard<std::mutex> lk(mu_);
         closed_ = true;
+        pending_jobs_ = 0;
+        set_pending(0);
         closed_why_ = why ? why : "the engine stopped";
         closed_status_ = status;
         for (auto& j : jobs_) j->req->ticket->finish(status, closed_why_);
@@ -43,8 +46,10 @@ public:
         self().on_next_reset();
         rb_.clear();
         if (closed_) return nullptr;
+        const int64_t before = pending_jobs_;
         retire_locked();
         self().admit_locked();
+        if (pending_jobs_ != before) set_pending(pending_jobs_);
         return self().pick_pass_locked(step);
     }
 
@@ -69,8 +74,10 @@ public:
         return !jobs_.empty();
     }
 
-    int64_t queued() const override { return count_admitted(false); }
-    int64_t running() const override { return count_admitted(true); }
+    int64_t running() const override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return std::count_if(jobs_.begin(), jobs_.end(), [](const auto& j) { return j->admitted; });
+    }
 
 protected:
     using Region = StagingRegion;
@@ -113,6 +120,7 @@ protected:
         j->id = next_id_++;
         j->req = std::move(r);
         jobs_.push_back(std::move(j));
+        set_pending(++pending_jobs_);
         return RAD_OK;
     }
 
@@ -123,6 +131,7 @@ protected:
     }
 
     void fail_locked(Job& j, int status, const std::string& why) {
+        if (!j.admitted && !j.failed) --pending_jobs_;
         j.failed = true;
         j.req->ticket->finish(status, why);
     }
@@ -146,7 +155,7 @@ protected:
             if (free_lanes_.empty()) break;
             j.lane = free_lanes_.back();
             free_lanes_.pop_back();
-            j.admitted = true;
+            mark_admitted(j);
         }
     }
 
@@ -160,17 +169,15 @@ protected:
             if (!(j.failed || cancelled || finished)) { ++it; continue; }
             if (cancelled && !j.failed && !finished)
                 j.req->ticket->finish(RAD_E_CANCELLED, "the request was cancelled");
+            if (!j.admitted && !j.failed) --pending_jobs_;
             self().release_locked(j);
             it = jobs_.erase(it);
         }
     }
 
-    int64_t count_admitted(bool want_admitted) const {
-        std::lock_guard<std::mutex> lk(mu_);
-        int64_t n = 0;
-        for (const auto& j : jobs_)
-            if (j->admitted == want_admitted) ++n;
-        return n;
+    void mark_admitted(Job& j) {
+        j.admitted = true;
+        --pending_jobs_;
     }
 
     std::vector<RankIO>              ranks_;
@@ -183,6 +190,7 @@ protected:
     mutable std::mutex               mu_;
     std::deque<std::unique_ptr<Job>> jobs_;     /* arrival order */
     std::vector<int32_t>             free_lanes_;
+    int64_t                          pending_jobs_ = 0;  /* published after each admission batch */
     uint64_t                         next_id_ = 1;
     bool                             closed_ = false;
     std::string                      closed_why_;

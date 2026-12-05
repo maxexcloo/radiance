@@ -398,6 +398,10 @@ HttpResponse Server::handle_tokenizer_info(const HttpRequest& req) {
 /* ================================================================== capabilities */
 std::optional<int64_t> Server::engine_queued() const {
     if (deps_.restoration) return deps_.restoration->queued();
+    if (deps_.images) return deps_.images->queued();
+    if (deps_.videos) return deps_.videos->queued();
+    if (deps_.audio) return deps_.audio->queued();
+    if (deps_.shapes) return deps_.shapes->queued();
     return std::nullopt;
 }
 

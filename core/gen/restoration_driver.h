@@ -35,8 +35,6 @@ struct ClipRestorationRequest {
 
 class RestorationDriver final : public IPassDriver {
 public:
-    explicit RestorationDriver(std::function<void()> queue_changed = {})
-        : queue_changed_(std::move(queue_changed)) {}
     ~RestorationDriver() override;
     using EncodeGeometry = decltype(&rad_arch_encode_geom);
     static int64_t device_bytes(const Program&, EncodeGeometry = nullptr);
@@ -51,14 +49,9 @@ public:
     const RadBatch* batch_for(int) const override { return clip_ ? &clip_batch_ : &batch_; }
     const std::vector<Readback>& readbacks() const override { return readbacks_; }
     int done() override;
-    int64_t queued() const override { return pending_.load(); }
     int64_t running() const override;
 
 private:
-    void set_pending(bool pending);
-    std::atomic<bool> pending_{false};
-    const std::function<void()> queue_changed_;
-
     void finish(int status, const char* why = "");
     void publish();
     const RadBatch* next_clip(int step);
