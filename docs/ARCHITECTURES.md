@@ -52,6 +52,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/fishomni` | `/v1/audio/speech` | Fish Audio drama-3 (int8, 44.1 kHz mono, speaker tags & voice cloning) |
 | `arch/minimaxmusic3` | `/v1/audio/speech` | MiniMax-Music3 (BF16, 44.1 kHz stereo songs from lyrics + prompt) |
 | `arch/hunyuan3d2` | `/generate`, `/send` | Hunyuan3D-2 3D shape generation |
+| `arch/kandinsky_imagesr` | `/v1/upscales` | Kandinsky ImageSR (BF16, 1x, 2x and 4x still restoration in 1024-pixel tiles; built with `-DRAD_BUILD_IMAGESR=ON`, kernels in `plugin/imagesr_ref`) |
 
 ## Embeddings, Rerankers & ASR
 
