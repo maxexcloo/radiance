@@ -21,7 +21,11 @@ for arg in ("upstream", "weights", "fixture"):
 parser.add_argument("--trace", type=Path, help="save first-chunk BF16 boundaries and stop before decoding")
 parser.add_argument("--frames", type=int, choices=(9, 17), default=9)
 parser.add_argument("--reset-kv", action="store_true", help="discard only DiT KV before the second chunk")
+parser.add_argument("--decode-latent", type=Path, nargs=2, metavar=("LATENT", "RGB"),
+                    help="decode a saved BF16 latent with the nine-frame fixture")
 args = parser.parse_args()
+if args.decode_latent and (args.action != "reference" or args.frames != 9 or args.reset_kv or args.trace):
+    parser.error("--decode-latent requires the nine-frame RGB reference")
 if args.reset_kv and (args.action != "reference" or args.frames != 17 or args.trace):
     parser.error("--reset-kv requires the 17-frame RGB reference")
 if args.trace and args.frames != 9:
@@ -36,6 +40,7 @@ from inference.decoders import TinyDecoder
 from inference.decoders.tiny_model import TAEHV
 from inference.loading.model_bundle import FlowMatchInferenceScheduler, ModelBundle
 from inference.output import tensor_to_uint8_frame
+from inference.preprocessing import repeat_last_frame
 from inference.preprocessing.input import pil_center_crop_resize
 from inference.presets import stream_config_for_mode
 from inference.runners.stream import StreamRunner
@@ -82,11 +87,33 @@ class StreamedCPUModel(FlashVSRDiT):
             raise ValueError("this reference runs on CPU")
         return self
 
+def load_decoder(tiny):
+    sd = torch.load(args.weights / "TCDecoder.ckpt", map_location="cpu", weights_only=True, mmap=True)
+    tiny.load_state_dict({k: v.bfloat16() for k, v in sd.items()}, strict=True, assign=True)
+
+def input_video():
+    rgb = np.fromfile(args.fixture / "input.rgb", dtype=np.uint8).reshape(args.frames, 128, 128, 3)
+    return torch.from_numpy(rgb).float().div(127.5).sub(1).permute(3, 0, 1, 2).unsqueeze(0)
+
+with torch.device("meta"):
+    tiny = TAEHV(None, channels=[512, 256, 128, 128], latent_channels=784)
+
+if args.decode_latent:
+    latent_path, output_path = args.decode_latent
+    with torch.inference_mode():
+        z = torch.from_numpy(np.fromfile(latent_path, dtype=np.uint16)).view(torch.bfloat16).reshape(1, 16, 4, 16, 16)
+        load_decoder(tiny)
+        decoder = TinyDecoder(tiny.eval(), parallel_mode="parallel", channels_last=False)
+        decoded = decoder.decode(z, lq_video=repeat_last_frame(input_video(), 13), stream=True).video
+        assert decoded.shape == (1, 3, 13, 128, 128) and decoded.isfinite().all()
+        with output_path.open("xb") as output:
+            np.stack([tensor_to_uint8_frame(frame) for frame in decoded[0, :, :9].transpose(0, 1)]).tofile(output)
+    sys.exit(0)
+
 with torch.device("meta"):
     dit = StreamedCPUModel(FlashVSRModelConfig(attention=cfg.attention_config(),
                       lq_projection=LQProjectionConfig(num_injection_layers=1),
                       replacement=BlockReplacementConfig(layers=cfg.replacement_layers)))
-    tiny = TAEHV(None, channels=[512, 256, 128, 128], latent_channels=784)
 
 def bind(module, checkpoint, prefix):
     module.load_state_dict({k: checkpoint.get_tensor(prefix + k).bfloat16() for k in module.state_dict()},
@@ -138,13 +165,10 @@ with torch.inference_mode(), safe_open(args.weights / "dit.safetensors", framewo
             raise TraceComplete
         scheduler.step = save_latent
     else:
-        sd = torch.load(args.weights / "TCDecoder.ckpt", map_location="cpu", weights_only=True, mmap=True)
-        tiny.load_state_dict({k: v.bfloat16() for k, v in sd.items()}, strict=True, assign=True)
-        del sd
+        load_decoder(tiny)
     bundle = ModelBundle(dit, TinyDecoder(tiny, parallel_mode="parallel", channels_last=False),
                          scheduler, prompt).eval()
-    rgb = np.fromfile(args.fixture / "input.rgb", dtype=np.uint8).reshape(args.frames, 128, 128, 3)
-    video = torch.from_numpy(rgb).float().div(127.5).sub(1).permute(3, 0, 1, 2).unsqueeze(0)
+    video = input_video()
     with sdpa_kernel(SDPBackend.MATH):
         try:
             result = StreamRunner(cfg, bundle).run(video, None).video

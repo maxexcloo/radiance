@@ -80,7 +80,7 @@ int replay_block10(char** argv) {
     return 0;
 }
 
-int replay(char** argv, bool compare) {
+int replay(char** argv, bool compare, bool capture) {
     double limit = 0;
     if (compare) {
         std::size_t used;
@@ -108,7 +108,7 @@ int replay(char** argv, bool compare) {
         throw std::runtime_error("opening Turbo DiT or LQ checkpoint");
     std::string why;
     rad::TorchZipFile tiny;
-    if (!compare && tiny.open((dir/"TCDecoder.ckpt").string(), &why) != RAD_OK) throw std::runtime_error(why);
+    if (!compare && !capture && tiny.open((dir/"TCDecoder.ckpt").string(), &why) != RAD_OK) throw std::runtime_error(why);
     KernelPlugin plugin;
     plugin.open_named_or_throw("libref", false);
     auto op = [&](const char* key) { return plugin.row_or_throw(key)->launch; };
@@ -133,7 +133,7 @@ int replay(char** argv, bool compare) {
         q.linear("linear_layers.0",1536,3072), q.tensor("norm1.weight",{2048,1,1,1}),q.tensor("norm2.weight",{3072,1,1,1})};
     std::vector<std::vector<uint16_t>> decoder_storage;
     TurboDecoderWeights decoder_weights;
-    if (!compare) decoder_weights = bind_decoder(tiny, decoder_storage);
+    if (!compare && !capture) decoder_weights = bind_decoder(tiny, decoder_storage);
     TurboLQProjection projection(height,width);
     TurboBlockStack stack(height/16,width/16,30);
     TurboTinyDecoder decoder(height/8,width/8);
@@ -166,7 +166,7 @@ int replay(char** argv, bool compare) {
         return 0;
     }
     // Publish only complete frames from a successful clip; a retry cannot overwrite an input.
-    const std::filesystem::path destination(argv[7]);
+    const std::filesystem::path destination(argv[capture ? 8 : 7]);
     if (std::filesystem::exists(destination)) throw std::runtime_error("RGB output already exists");
     struct Temp {
         std::string path;
@@ -182,6 +182,11 @@ int replay(char** argv, bool compare) {
     std::vector<uint8_t> frame(bytes);
     for (uint64_t i = 0; i < chunks; ++i) {
         auto z = denoise(i);
+        if (capture) {
+            if (std::fwrite(z.data(), sizeof(uint16_t), z.size(), out.get()) != z.size())
+                throw std::runtime_error("writing first updated latent");
+            break;
+        }
         const int count = i ? 16 : 13;
         const uint64_t start = i ? 16*i-3 : 0;
         auto video = decoder.chunk(op("ref_conv2d_nhwc"),decoder_weights,4,z,window(start,count));
@@ -203,12 +208,13 @@ int replay(char** argv, bool compare) {
 
 int main(int argc, char** argv) {
     const bool compare = argc == 10 && std::string_view(argv[7]) == "--compare";
+    const bool capture = argc == 9 && std::string_view(argv[7]) == "--first-latent";
     const bool single = argc == 6 && std::string_view(argv[1]) == "--block10";
-    if (argc != 8 && !compare && !single) {
-        std::cerr << "usage: flashvsr_turbo_replay MODEL_DIR PROMPT.bf16 INPUT.rgb NOISE.bf16 WIDTH HEIGHT (OUTPUT.rgb | --compare REFERENCE_DIR RELATIVE_L2_LIMIT)\n"
+    if (argc != 8 && !compare && !capture && !single) {
+        std::cerr << "usage: flashvsr_turbo_replay MODEL_DIR PROMPT.bf16 INPUT.rgb NOISE.bf16 WIDTH HEIGHT (OUTPUT.rgb | --first-latent OUTPUT.bf16 | --compare REFERENCE_DIR RELATIVE_L2_LIMIT)\n"
                      "       flashvsr_turbo_replay --block10 DIT TRACE_DIR MODULATION.bf16 TEXT.bf16\n";
         return 2;
     }
-    try { return single ? replay_block10(argv) : replay(argv, compare); }
+    try { return single ? replay_block10(argv) : replay(argv, compare, capture); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }
