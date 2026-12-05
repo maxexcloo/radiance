@@ -1,6 +1,8 @@
 // Kandinsky Video SR 2.0 NABLA geometry, Diffusers v0.42.0 transformer_kandinsky6_sr.py.
 #pragma once
 
+#include "rad_plugin.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -44,16 +46,20 @@ struct NablaGrid {
     }
 };
 
-// One FP32 query block of one head. Keys start at the same head in pooled
+// One query block of one head. Keys start at the same head in pooled
 // [block, heads * dim] rows. The output marks full 64-token KV blocks.
 inline std::vector<uint8_t> nabla_mask_row(const NablaGrid& grid, int block,
                                             const float* query, const float* keys,
-                                            int dim, int stride) {
+                                            int dim, int stride, bool bf16 = false) {
+    auto round_output = [bf16](float value) {
+        return bf16 ? rad_bf16_to_f32(rad_f32_to_bf16(value)) : value;
+    };
     const int count = grid.blocks();
     std::vector<float> weights(count);
     for (int k = 0; k < count; ++k) {
         const float* key = keys + static_cast<size_t>(k) * stride;
-        weights[k] = std::inner_product(query, query + dim, key, 0.0f) / std::sqrt(float(dim));
+        const float dot = std::inner_product(query, query + dim, key, 0.0f);
+        weights[k] = round_output(round_output(dot) / std::sqrt(float(dim)));
     }
     const float peak = *std::max_element(weights.begin(), weights.end());
     float total = 0;
@@ -62,6 +68,8 @@ inline std::vector<uint8_t> nabla_mask_row(const NablaGrid& grid, int block,
         total += weight;
     }
 
+    for (float& weight : weights) weight = round_output(weight / total);
+
     std::vector<int> order(count);
     std::iota(order.begin(), order.end(), 0);
     // Equal scores retain key order; Torch does not specify an order for ties.
@@ -69,8 +77,8 @@ inline std::vector<uint8_t> nabla_mask_row(const NablaGrid& grid, int block,
     std::vector<uint8_t> selected(count);
     float mass = 0;
     for (int k : order) {
-        mass += weights[k] / total;
-        selected[k] = mass >= 0.2f || grid.local(block, k);
+        mass += weights[k];
+        selected[k] = round_output(mass) >= round_output(0.2f) || grid.local(block, k);
     }
     return selected;
 }

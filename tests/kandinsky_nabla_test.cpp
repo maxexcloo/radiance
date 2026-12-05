@@ -1,7 +1,9 @@
 #include "rad_test.h"
 #include "rad_dev_buf.h"
-#include "../arch/kandinsky_video_sr/nabla.h"
+#include "../arch/kandinsky_video_sr/attention.h"
 #include "../libref/ref_ops.h"
+
+#include <fstream>
 
 namespace {
 
@@ -57,6 +59,80 @@ TEST(kandinsky_nabla_reference) {
         }
         CHECK_EQ(hash, expected[head]);
     }
+}
+
+TEST(kandinsky_bf16_attention_trained_head) {
+    constexpr int blocks = 8, dim = 64, stride = dim * 2;
+    constexpr int rows = blocks * NablaGrid::tokens_per_block;
+    NablaGrid grid(1, 8, 64);
+    std::ifstream file(RAD_KANDINSKY_GOLDEN, std::ios::binary);
+    std::vector<uint8_t> masks(blocks * blocks);
+    REQUIRE(file.read(reinterpret_cast<char*>(masks.data()), masks.size()));
+    // Put head 0 beside a sentinel head to exercise the packed multi-head pitch.
+    constexpr uint16_t sentinel = 0x7fc0;
+    std::vector<uint16_t> q(rows * stride, sentinel), k(q), v(q), out(q), expected(q), sdpa(q);
+    for (auto* plane : {&q, &k, &v, &expected, &sdpa})
+        for (int r = 0; r < rows; ++r)
+            REQUIRE(file.read(reinterpret_cast<char*>(plane->data() + r * stride), dim * sizeof(uint16_t)));
+    CHECK_EQ(file.peek(), EOF);
+
+    auto pool = [&](std::vector<uint16_t>& plane) {
+        std::vector<uint16_t> means(blocks * dim);
+        int status = rad_launch(ref_seg_mean, {
+            rad_tensor_2d(plane.data(), RAD_BF16, rows, dim, stride),
+            rad_tensor(grid.cu.data(), RAD_I32, {blocks + 1}),
+            rad_tensor_2d(means.data(), RAD_BF16, blocks, dim)}, {rad_pint("n", dim)});
+        CHECK_EQ(status, RAD_OK);
+        std::vector<float> widened(means.size());
+        std::transform(means.begin(), means.end(), widened.begin(), rad_bf16_to_f32);
+        return widened;
+    };
+    const auto qa = pool(q), ka = pool(k);
+    for (int b = 0; b < blocks; ++b) {
+        auto mask = nabla_mask_row(grid, b, qa.data() + b * dim, ka.data(), dim, dim, true);
+        REQUIRE(std::equal(mask.begin(), mask.end(), masks.begin() + b * blocks));
+        REQUIRE_OK(nabla_attention_bf16(ref_attn_cross, grid, b, mask, stride,
+                                         q.data(), k.data(), v.data(), out.data()));
+    }
+    int differing = 0;
+    float max_error = 0, max_sdpa_error = 0;
+    bool finite = true, neighbour_untouched = true;
+    for (int r = 0; r < rows; ++r) {
+        for (int d = 0; d < dim; ++d) {
+            const size_t i = r * stride + d;
+            const float error = std::abs(rad_bf16_to_f32(out[i]) - rad_bf16_to_f32(expected[i]));
+            finite &= std::isfinite(error);
+            max_error = std::max(max_error, error);
+            max_sdpa_error = std::max(max_sdpa_error, std::abs(rad_bf16_to_f32(out[i]) - rad_bf16_to_f32(sdpa[i])));
+            differing += out[i] != expected[i];
+            neighbour_untouched &= out[i + dim] == sentinel;
+        }
+    }
+    CHECK(finite);
+    CHECK(neighbour_untouched);
+    std::printf("  trained head: %d/%d differ from rounded FP32; max errors FP32 %g, BF16 SDPA %g\n",
+                differing, rows * dim, max_error, max_sdpa_error);
+    CHECK(max_sdpa_error <= 0.004f);
+    CHECK(max_error <= 0.002f);
+    CHECK(differing <= rows * dim / 100);
+}
+
+TEST(kandinsky_bf16_cutoff_and_empty_mask) {
+    constexpr int blocks = 10, dim = 64, rows = blocks * NablaGrid::tokens_per_block;
+    NablaGrid grid(1, 8, blocks * 8);
+    std::vector<float> means(blocks * dim);
+    // Equal softmax masses in ascending key order. At the far edge, STA cannot
+    // rescue key 0. Key 1 crosses the inclusive BF16 0.2 cutoff and survives.
+    auto selected = nabla_mask_row(grid, blocks - 1, means.data(), means.data(), dim, dim, true);
+    CHECK_EQ(selected.front(), 0);
+    CHECK_EQ(std::count(selected.begin(), selected.end(), 1), blocks - 1);
+    selected.assign(blocks, 0);
+    std::vector<uint16_t> input(rows * dim, rad_f32_to_bf16(1)), out(input);
+    REQUIRE_OK(nabla_attention_bf16(ref_attn_cross, grid, blocks - 1, selected, dim,
+                                     input.data(), input.data(), input.data(), out.data()));
+    const auto start = out.begin() + grid.cu[blocks - 1] * dim;
+    CHECK(std::equal(out.begin(), start, input.begin()));
+    CHECK(std::all_of(start, out.end(), [](uint16_t x) { return x == 0; }));
 }
 }  // namespace
 
