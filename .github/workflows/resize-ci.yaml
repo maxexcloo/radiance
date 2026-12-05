@@ -1,0 +1,42 @@
+name: Radiance Resize Comparison
+
+on:
+  push:
+    branches: [resize-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare upstream and release on the same runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d)
+          git show e96d7d3f0f510e583c915d0cf1e2752199064b24:core/mm/imaging.cpp > "$scratch/upstream.cpp"
+          docker run --rm -v "$PWD:/src:ro" -v "$scratch:/scratch" ubuntu:24.04 bash -euc '
+            apt-get -qq update
+            apt-get -qq install --no-install-recommends -y g++-14 > /scratch/install.log
+            g++-14 --version | head -1
+            nproc
+            cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpuset.cpus.effective
+            for kind in upstream release; do
+              src=/scratch/upstream.cpp
+              if [ "$kind" = release ]; then src=/src/core/mm/imaging.cpp; fi
+              g++-14 -std=c++20 -O2 -g -DNDEBUG -pthread -I/src/core -I/src/abi \
+                /src/.github/resize-ci.cpp "$src" /src/core/util/rowpool.cpp -o "/scratch/$kind"
+            done
+            for attempt in 1 2 3 4 5; do
+              if [ $((attempt % 2)) -eq 0 ]; then order="release upstream"; else order="upstream release"; fi
+              for kind in $order; do printf "%s " "$kind"; "/scratch/$kind"; done
+            done | tee /scratch/results.log
+            test "$(sed -n "s/.*rgba_hash=//p" /scratch/results.log | sort -u | wc -l)" -eq 1
+          '
