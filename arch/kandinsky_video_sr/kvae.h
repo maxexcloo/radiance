@@ -3,6 +3,7 @@
 
 #include "rad_plugin.h"
 #include <algorithm>
+#include <array>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -16,11 +17,12 @@ struct KvaeConv {
 struct KvaeResidualWeights {
     KvaeConv conv1, conv2;
     RadTensor gamma1, gamma2;
+    KvaeConv shortcut{};
 };
 
 struct KvaeLevelWeights {
     KvaeConv stem;
-    KvaeResidualWeights blocks[2];
+    std::array<KvaeResidualWeights, 2> blocks;
     KvaeConv spatial, linear;
 };
 
@@ -29,12 +31,12 @@ struct KvaeOps {
 };
 
 template<class T>
-class KvaeEncoderLevel0 {
+class KvaeEncoderLevel {
     static_assert(std::is_same_v<T, float> || std::is_same_v<T, uint16_t>);
     static constexpr auto dtype = std::is_same_v<T, float> ? RAD_F32 : RAD_BF16;
     int height, width;
     struct BlockHistory { std::vector<T> conv1, conv2; };
-    struct History { std::vector<T> rgb; BlockHistory blocks[2]; } history;
+    struct History { std::vector<T> rgb; std::array<BlockHistory, 2> blocks; } history;
 
     static RadTensor matrix(T* data, int64_t rows, int channels) {
         return {data, dtype, 2, {rows, channels}, {channels, 1}};
@@ -77,21 +79,33 @@ class KvaeEncoderLevel0 {
 
     int residual(const KvaeOps& ops, const KvaeResidualWeights& weights, BlockHistory& carry,
                  int frames, std::span<T> input, std::span<T> output) {
-        const int channels = weights.conv1.weight.shape[1];
+        const int cin = weights.conv1.weight.shape[1], cout = weights.conv2.weight.shape[0];
         const int64_t rows = int64_t(frames) * height * width;
-        std::vector<T> normalized(input.size()), branch(input.size());
-        auto x = matrix(input.data(), rows, channels), norm = matrix(normalized.data(), rows, channels);
-        auto y = matrix(branch.data(), rows, channels);
+        if (input.size() != size_t(rows) * cin || output.size() != size_t(rows) * cout ||
+            (cin != cout && !weights.shortcut.weight.data)) return RAD_E_SHAPE;
+        std::vector<T> normalized(std::max(input.size(), output.size())), branch(output.size());
+        auto x = matrix(input.data(), rows, cin), norm = matrix(normalized.data(), rows, cin);
+        auto y = matrix(branch.data(), rows, cout), out = matrix(output.data(), rows, cout);
         int rc = norm_silu(ops.l2norm_chan, x, weights.gamma1, norm);
         if (rc != RAD_OK) return rc;
-        rc = convolve(ops.conv3d, weights.conv1, frames, normalized, carry.conv1, branch);
+        rc = convolve(ops.conv3d, weights.conv1, frames, std::span(normalized).first(input.size()), carry.conv1, branch);
         if (rc != RAD_OK) return rc;
+        norm = matrix(normalized.data(), rows, cout);
         rc = norm_silu(ops.l2norm_chan, y, weights.gamma2, norm);
         if (rc != RAD_OK) return rc;
-        rc = convolve(ops.conv3d, weights.conv2, frames, normalized, carry.conv2, branch);
+        rc = convolve(ops.conv3d, weights.conv2, frames, std::span(normalized).first(output.size()), carry.conv2, branch);
         if (rc != RAD_OK) return rc;
-        RadTensor sum[] = {x, y, matrix(output.data(), rows, channels)};
-        RadParam n = RAD_INT("n", channels);
+        if (weights.shortcut.weight.data) {
+            int32_t geom[] = {frames, height, width};
+            RadTensor tensors[] = {x, weights.shortcut.weight, weights.shortcut.bias, {geom, RAD_I32, 1, {3}, {1}}, {}, out};
+            RadParam params[] = {RAD_INT("cin", cin), RAD_INT("cout", cout), RAD_INT("kt", 1), RAD_INT("k", 1)};
+            RadArgs projection{tensors, 6, params, 4};
+            rc = ops.conv3d(&projection, nullptr);
+            if (rc != RAD_OK) return rc;
+            x = out;
+        }
+        RadTensor sum[] = {x, y, out};
+        RadParam n = RAD_INT("n", cout);
         RadArgs args{sum, 3, &n, 1};
         return ops.add(&args, nullptr);
     }
@@ -127,9 +141,20 @@ class KvaeEncoderLevel0 {
     }
 
 public:
-    KvaeEncoderLevel0(int h, int w) : height(h), width(w) {}
+    KvaeEncoderLevel(int h, int w) : height(h), width(w) {}
 
-    int run(const KvaeOps& ops, const KvaeLevelWeights& weights,
+    int run_blocks(const KvaeOps& ops, const std::array<KvaeResidualWeights, 2>& blocks, int frames,
+                   std::span<T> input, std::span<T> first, std::span<T> second) {
+        if (frames < 1 || height < 1 || width < 1) return RAD_E_SHAPE;
+        auto next = history.blocks;
+        int rc = residual(ops, blocks[0], next[0], frames, input, first);
+        if (rc != RAD_OK) return rc;
+        rc = residual(ops, blocks[1], next[1], frames, first, second);
+        if (rc == RAD_OK) history.blocks = std::move(next);
+        return rc;
+    }
+
+    int run_level0(const KvaeOps& ops, const KvaeLevelWeights& weights,
             int frames, std::span<const float> video, std::span<T> stem, std::span<T> first,
             std::span<T> second, std::span<T> down) {
         const int64_t rows = int64_t(frames) * height * width;

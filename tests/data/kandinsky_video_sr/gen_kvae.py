@@ -75,6 +75,12 @@ load(block1, slice_weights("kvae-block1.f32", 5866544308, 55552,
 down = upstream["Kandinsky6SRDownsample"](16, compress_time=False)
 load(down, slice_weights("kvae-down0.f32", 5866599860, 22784,
                          "edfed26a15124e4d99a717c431ffde97998b5f251614af1ba6ba473c93b519a3"))
+wide = upstream["Kandinsky6SRResnetBlock3D"](32, 128)
+load(wide, slice_weights("kvae-level1-block0.f32", 5866622644, 2230400,
+                         "eba52c645f0862a3fbb28a2cd527fcef6b4d7422dc22fdad5d88cf5411262f9f"))
+follow = upstream["Kandinsky6SRResnetBlock3D"](128, 128)
+load(follow, slice_weights("kvae-level1-block1.f32", 5868853044, 3540992,
+                           "1ff743c2593c64e5a63caf8265476e5466afdb01005a296c246e9647c74d142f"))
 video = torch.rand(1, 3, 21, 4, 8, generator=torch.Generator().manual_seed(144)) * 2 - 1
 
 
@@ -83,25 +89,31 @@ def write(out, tensor):
     out.write((x.view(torch.uint16) if x.dtype == torch.bfloat16 else x).numpy().tobytes())
 
 
-with torch.no_grad(), (directory / "kvae_level0.bin").open("wb") as out:
+with torch.no_grad(), (directory / "kvae_level1.bin").open("wb") as out:
     write(out, video)
     for dtype in (torch.float32, torch.bfloat16):
         stem.to(dtype)
         block.to(dtype)
         block1.to(dtype)
         down.to(dtype)
+        wide.to(dtype)
+        follow.to(dtype)
         # The identity posterior captures exactly the video passed to vae.encode.
         identity = SimpleNamespace(dtype=dtype, config=SimpleNamespace(scaling_factor=1),
                                    encode=lambda x, **kwargs: (SimpleNamespace(mode=lambda: x),))
         x = upstream["encode_video"](SimpleNamespace(vae=identity), video)
         stem_cache, block_cache = stem.make_cache(), block.make_cache()
         carry1 = block1.make_cache()
+        carry_wide, carry_follow = wide.make_cache(), follow.make_cache()
+        widened, followed = [], []
         stems, outputs, seconds, downs = [], [], [], []
         for segment in x.split([17, 4], dim=2):
             stems.append(stem(segment, stem_cache))
             outputs.append(block(stems[-1], block_cache))
             seconds.append(block1(outputs[-1], carry1))
             downs.append(down(seconds[-1], {}))
+            widened.append(wide(downs[-1], carry_wide))
+            followed.append(follow(widened[-1], carry_follow))
         joined = torch.cat(stems, dim=2)
         result = torch.cat(outputs, dim=2)
         whole = stem(x, stem.make_cache())
@@ -139,3 +151,24 @@ with torch.no_grad(), (directory / "kvae_level0.bin").open("wb") as out:
         write(out, result)
         write(out, second)
         write(out, reduced)
+        first_wide = torch.cat(widened, dim=2)
+        last = torch.cat(followed, dim=2)
+        torch.testing.assert_close(first_wide, wide(reduced, wide.make_cache()))
+        torch.testing.assert_close(last, follow(first_wide, follow.make_cache()))
+        hook = wide.nin_shortcut.register_forward_hook(lambda module, inputs, output: torch.zeros_like(output))
+        without_skip = wide(reduced, wide.make_cache())
+        hook.remove()
+        skip_rms = (first_wide.float() - without_skip.float()).square().mean().sqrt().item()
+        assert skip_rms > 0.05
+        print(dtype, "learned skip control RMS", skip_rms)
+        if dtype == torch.bfloat16:
+            # Same rounded input and weights, with the CPU convolution backend changed.
+            with torch.backends.mkldnn.flags(enabled=False):
+                alternate = wide(reduced, wide.make_cache())
+                alternate_last = follow(alternate, follow.make_cache())
+            for default, other in ((first_wide, alternate), (last, alternate_last)):
+                delta = default.float() - other.float()
+                print("BF16 convolution backend control:", (delta != 0).sum().item(),
+                      "different, max", delta.abs().max().item(), "RMS", delta.square().mean().sqrt().item())
+        write(out, first_wide)
+        write(out, last)

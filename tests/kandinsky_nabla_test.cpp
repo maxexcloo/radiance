@@ -407,7 +407,7 @@ TEST(kandinsky_dx_projection) {
 }
 
 template<class T>
-void check_kvae_level0(const std::vector<float>& raw, const std::vector<float>& video, std::ifstream& oracle) {
+void check_kvae_levels(const std::vector<float>& raw, const std::vector<float>& video, std::ifstream& oracle) {
     using namespace kandinsky_video_sr;
     constexpr bool fp32 = std::is_same_v<T, float>;
     constexpr int h = 4, w = 8, plane = h * w, rows = 21 * plane;
@@ -427,37 +427,46 @@ void check_kvae_level0(const std::vector<float>& raw, const std::vector<float>& 
         auto bias = tensor({cout});
         return KvaeConv{tensor({cout, cin, kt, k, k}), bias};
     };
-    auto block_weights = [&]() {
-        return KvaeResidualWeights{conv(16, 16, 3, 3), conv(16, 16, 3, 3), tensor({16}), tensor({16})};
+    auto block_weights = [&](int cin, int cout) {
+        auto conv1 = conv(cout, cin, 3, 3), conv2 = conv(cout, cout, 3, 3);
+        auto shortcut = cin == cout ? KvaeConv{} : conv(cout, cin, 1, 1);
+        return KvaeResidualWeights{conv1, conv2, tensor({cin}), tensor({cout}), shortcut};
     };
     auto input_conv = conv(16, 3, 3, 3);
-    auto first = block_weights(), second = block_weights();
+    auto first = block_weights(16, 16), second = block_weights(16, 16);
     auto linear = conv(32, 32, 1, 1), spatial = conv(32, 16, 1, 3);
     KvaeLevelWeights weights{input_conv, {first, second}, spatial, linear};
+    std::array level1_weights{block_weights(32, 128), block_weights(128, 128)};
     REQUIRE(cursor == raw.size());
     std::vector<T> stem(rows * 16), output(rows * 16), level(rows * 16), down(rows / 4 * 32);
+    std::vector<T> wide(rows / 4 * 128), follow(wide.size());
     KvaeOps ops{ref_conv3d_ndhwc, ref_l2norm_chan, ref_add, ref_conv2d_nhwc, ref_s2d_avg_add};
     auto run = [&](std::initializer_list<int> chunks) {
-        KvaeEncoderLevel0<T> encoder(h, w);
+        KvaeEncoderLevel<T> encoder(h, w), level1(h / 2, w / 2);
         int row = 0;
         for (int frames : chunks) {
             const int n = frames * plane;
-            REQUIRE_OK(encoder.run(ops, weights, frames,
+            REQUIRE_OK(encoder.run_level0(ops, weights, frames,
                 std::span(video).subspan(row * 3, n * 3), std::span(stem).subspan(row * 16, n * 16),
                 std::span(output).subspan(row * 16, n * 16), std::span(level).subspan(row * 16, n * 16),
                 std::span(down).subspan(row / 4 * 32, n / 4 * 32)));
+            REQUIRE_OK(level1.run_blocks(ops, level1_weights, frames, std::span(down).subspan(row / 4 * 32, n / 4 * 32),
+                std::span(wide).subspan(row / 4 * 128, n / 4 * 128), std::span(follow).subspan(row / 4 * 128, n / 4 * 128)));
             row += n;
         }
         REQUIRE(row == rows);
     };
     run({17, 4});
-    auto check = [&](const char* name, const std::vector<T>& result, float max_limit, double rms_limit) {
+    auto check = [&](const char* name, const std::vector<T>& result, float max_limit, double rms_limit, bool exact_bf16 = true) {
         auto expected = read_values<T>(oracle, result.size());
-        if constexpr (!fp32) CHECK(result == expected);
+        if constexpr (!fp32) {
+            if (exact_bf16) CHECK(result == expected);
+        }
         auto widen = [](T x) -> float {
             if constexpr (fp32) return x;
             return rad_bf16_to_f32(x);
         };
+        size_t different = 0;
         double sum = 0;
         float maximum = 0;
         for (size_t i = 0; i < result.size(); ++i) {
@@ -465,9 +474,11 @@ void check_kvae_level0(const std::vector<float>& raw, const std::vector<float>& 
             REQUIRE(std::isfinite(delta));
             maximum = std::max(maximum, std::abs(delta));
             sum += double(delta) * delta;
+            different += result[i] != expected[i];
         }
         const double rms = std::sqrt(sum / result.size());
-        std::printf("  %s %s: max %g, RMS %g\n", fp32 ? "FP32" : "BF16", name, maximum, rms);
+        std::printf("  %s %s: %zu/%zu differ, max %g, RMS %g\n", fp32 ? "FP32" : "BF16", name,
+                    different, result.size(), maximum, rms);
         CHECK(maximum <= max_limit);
         CHECK(rms <= rms_limit);
     };
@@ -475,12 +486,17 @@ void check_kvae_level0(const std::vector<float>& raw, const std::vector<float>& 
     check("residual", output, 3e-6f, 4e-7);
     check("second residual", level, 1e-5f, 1e-6);
     check("spatial downsample", down, 3e-5f, 4e-6);
+    check("32-to-128 residual", wide, fp32 ? 1e-5f : 0.015625f, fp32 ? 1e-6 : 0.0002, false);
+    check("128-channel residual", follow, fp32 ? 1e-5f : 0.015625f, fp32 ? 1e-6 : 0.0005, false);
+    const auto segmented_wide = wide, segmented_follow = follow;
     const auto segmented_stem = stem, segmented_output = output, segmented_level = level, segmented_down = down;
     run({1, 16, 4});
     CHECK(stem == segmented_stem);
     CHECK(output == segmented_output);
     CHECK(level == segmented_level);
     CHECK(down == segmented_down);
+    CHECK(wide == segmented_wide);
+    CHECK(follow == segmented_follow);
 }
 
 TEST(kandinsky_kvae_encoder_input) {
@@ -488,15 +504,16 @@ TEST(kandinsky_kvae_encoder_input) {
     if (!cache) SKIP("set RAD_KANDINSKY_KVAE_CACHE to the gen_kvae.py fixture directory");
     std::vector<float> weights;
     for (const auto& [name, bytes] : {std::pair{"kvae-encoder-stem.f32", 5248}, {"kvae-block0.f32", 55552},
-                                      {"kvae-block1.f32", 55552}, {"kvae-down0.f32", 22784}}) {
+                                      {"kvae-block1.f32", 55552}, {"kvae-down0.f32", 22784},
+                                      {"kvae-level1-block0.f32", 2230400}, {"kvae-level1-block1.f32", 3540992}}) {
         std::ifstream f(std::string(cache) + "/" + name, std::ios::binary);
         auto range = read_values<float>(f, bytes / 4);
         weights.insert(weights.end(), range.begin(), range.end());
     }
-    std::ifstream oracle(std::string(cache) + "/kvae_level0.bin", std::ios::binary);
+    std::ifstream oracle(std::string(cache) + "/kvae_level1.bin", std::ios::binary);
     auto video = read_values<float>(oracle, 21 * 4 * 8 * 3);
-    check_kvae_level0<float>(weights, video, oracle);
-    check_kvae_level0<uint16_t>(weights, video, oracle);
+    check_kvae_levels<float>(weights, video, oracle);
+    check_kvae_levels<uint16_t>(weights, video, oracle);
     CHECK_EQ(oracle.peek(), EOF);
 }
 
