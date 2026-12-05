@@ -8,6 +8,8 @@
 #
 #   docker/build.sh                       HEAD, here
 #   docker/build.sh -s HOST               HEAD, built on and kept by HOST
+#   docker/build.sh --restoration -r COMMIT  load the tested gfx1201 runtime with ImageSR and SeedVR2
+#                                         locally as ghcr.io/maxexcloo/radiance:<commit>-gfx1201
 #   docker/build.sh -r COMMIT             another commit
 #   docker/build.sh -t 'gfx1200;gfx1201'  other GPU architectures (default
 #                                         'gfx1201;gfx12-generic;gfx11-generic;gfx1151')
@@ -26,7 +28,8 @@ cd "$(dirname "$0")/.."
 
 REV=HEAD
 HOST=
-TARGETS='gfx1201;gfx12-generic;gfx11-generic;gfx1151'
+TARGETS=
+RESTORATION=OFF
 JOBS=
 TEST_JOBS=
 BUDGET_SCALE=
@@ -41,11 +44,21 @@ while [ $# -gt 0 ]; do
         -J) shift; TEST_JOBS="$1" ;;
         -B) shift; BUDGET_SCALE="$1" ;;
         -E) shift; TEST_EXCLUDE="$1" ;;
+        --restoration) RESTORATION=ON ;;
         --target) shift; STAGE="$1" ;;
         *)  echo "docker/build.sh: unknown option $1" >&2; exit 2 ;;
     esac
     shift
 done
+
+if [ "$RESTORATION" = ON ]; then
+    if [ "${TARGETS:-gfx1201}" != gfx1201 ] || [ -n "$STAGE$TEST_EXCLUDE" ]; then
+        echo "docker/build.sh: --restoration builds the gfx1201 runtime with the full image test gate" >&2
+        exit 2
+    fi
+    TARGETS=gfx1201
+fi
+TARGETS=${TARGETS:-'gfx1201;gfx12-generic;gfx11-generic;gfx1151'}
 
 # A device-kernel translation unit takes 2-3 GB under hipcc, and the llvm stage's compiles are
 # similar: one job per core runs a 32-thread host with 16 GB out of memory, and the kernel's OOM
@@ -66,12 +79,21 @@ SHA=$(git rev-parse --short=12 "$REV^{commit}")
 VERSION=$(git show "$SHA:CMakeLists.txt" | sed -n 's/^project(radiance VERSION \([0-9.]*\).*/\1/p')
 [ -n "$VERSION" ] || { echo "docker/build.sh: no project version in CMakeLists.txt" >&2; exit 1; }
 
-if [ -n "$STAGE" ]; then
+if [ "$RESTORATION" = ON ]; then
+    # BuildKit accepts unused build arguments on a revision predating the restoration image.
+    git grep -q '^ARG BUILD_SEEDVR2=' "$SHA" -- Dockerfile || {
+        echo "docker/build.sh: $SHA lacks the restoration image build argument" >&2; exit 2;
+    }
+    TAGS="-t ghcr.io/maxexcloo/radiance:$SHA-gfx1201"
+elif [ -n "$STAGE" ]; then
     TAGS="-t radiance-$STAGE --target $STAGE"
 else
     TAGS="-t radiance:$VERSION -t radiance:$SHA -t radiance:latest"
 fi
 CMD="docker buildx build --load --build-arg GPU_TARGETS='$TARGETS' --build-arg JOBS='$JOBS'"
+if [ "$RESTORATION" = ON ]; then
+    CMD="$CMD --build-arg BUILD_IMAGESR=ON --build-arg BUILD_SEEDVR2=ON"
+fi
 CMD="$CMD --build-arg TEST_JOBS='$TEST_JOBS' --build-arg TEST_CPU_BUDGET_SCALE='$BUDGET_SCALE'"
 CMD="$CMD --build-arg TEST_EXCLUDE='$TEST_EXCLUDE'"
 CMD="$CMD --build-arg VERSION='$VERSION' --build-arg REVISION='$SHA' $TAGS -"

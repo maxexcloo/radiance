@@ -187,6 +187,7 @@ COPY . .
 # Declared after COPY so changing -t or -j keeps the layers above.
 ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1151"
 ARG BUILD_IMAGESR=OFF
+ARG BUILD_SEEDVR2=OFF
 # Parallel compile jobs; empty means one per core. A device-kernel translation unit takes 2-3 GB
 # of RAM under hipcc, so lower it on a host that is also serving.
 ARG JOBS=
@@ -205,7 +206,7 @@ RUN --mount=type=cache,id=radiance-ccache,target=/ccache \
  && cmake -S . -B /build -G Ninja \
       -DCMAKE_INSTALL_PREFIX=/opt/radiance \
       -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON "-DRAD_BUILD_IMAGESR=${BUILD_IMAGESR}" \
-      "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
+      "-DRAD_BUILD_SEEDVR2=${BUILD_SEEDVR2}" "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
       -DCMAKE_HIP_COMPILER=/opt/rocm-repeatable/lib/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
       -DCMAKE_HIP_FLAGS=--rocm-path=/opt/rocm \
       -DRAD_HIP_VOPD_REPEATABLE=ON \
@@ -245,7 +246,13 @@ ARG TEST_EXCLUDE=
 # (tests/oot_plugins.sh). The `parity` entry (halo_parity: libhalo's tables against libr4d's) is
 # left out until libhalo has ported the ops libr4d added after it (the test names each one).
 RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
-    bash /src/docker/llvm-check.sh /build \
+    if [ "$BUILD_IMAGESR:$BUILD_SEEDVR2" = ON:ON ]; then \
+        for plugin in architectures/kandinsky_imagesr architectures/seedvr2_3b_still \
+                      kernels/imagesr_gfx1201 kernels/seedvr2_gfx1201 kernels/libr4d kernels/libgeneric; do \
+            test -s "/stage/opt/radiance/share/radiance/$plugin.so" || { echo "Missing staged $plugin.so" >&2; exit 1; }; \
+        done; \
+    fi \
+ && bash /src/docker/llvm-check.sh /build \
  && RAD_TEST_CPU_BUDGET_SCALE="${TEST_CPU_BUDGET_SCALE}" \
     ctest --test-dir /build -LE 'gpu|oot|parity' ${TEST_EXCLUDE:+-E "${TEST_EXCLUDE}"} \
       -j"${TEST_JOBS:-${JOBS:-$(( ($(nproc) + 1) / 2 ))}}" --output-on-failure \
