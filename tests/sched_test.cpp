@@ -1958,6 +1958,33 @@ TEST(add_all_queues_a_set_under_one_lock_and_refuses_members_singly) {
     CHECK_EQ(f.sch.metrics().admitted, 2);
 }
 
+TEST(queue_notifications_follow_pending_sequences) {
+    Fixture f;
+    CHECK_EQ(f.sch.queued(), -1);
+    REQUIRE_EQ(f.start(), RAD_OK);
+    REQUIRE_EQ(f.sch.set_max_in_flight(1), RAD_OK);
+    CHECK_EQ(f.sch.queued(), 0);
+    std::vector<int64_t> depths;
+    f.sch.on_queue_change([&] {
+        depths.push_back(f.sch.queued());
+        CHECK_EQ(depths.back(), f.sch.metrics().queue_depth);
+    });
+    std::unique_ptr<Request> batch[] = {f.request(32, 8), f.request(32, 8), f.request(32, 8)};
+    const uint64_t id = batch[2]->id;
+    int rc[3];
+    f.sch.add_all(batch, 3, rc);
+    for (int status : rc) REQUIRE_EQ(status, RAD_OK);
+    REQUIRE(f.sch.step());
+    f.commit_plain();
+    REQUIRE(f.sch.step());
+    f.commit_plain();
+    CHECK_OK(f.sch.cancel(id));
+    CHECK_OK(f.sch.cancel(id));
+    CHECK_EQ(f.sch.preempt_until([] { return false; }), 1);
+    f.sch.shutdown("closed", RAD_E_STATE);
+    CHECK(depths == std::vector<int64_t>({3, 2, 1, 2, 0}));
+}
+
 /* A scored prompt (Request::token_scores) names real vocabulary rows, and drafts nothing. */
 TEST(a_scored_request_names_real_vocabulary_rows) {
     Fixture f(/*blocks=*/20, /*states=*/64);

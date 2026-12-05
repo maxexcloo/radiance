@@ -3117,11 +3117,13 @@ json Fleet::status() {
     for (const std::string& n : front_.names()) {
         json j = json::parse(describe(n), nullptr, false);
         if (!j.is_object()) j = json::object();
-        const server::Front::Activity a = front_.activity(n);
+        std::optional<int64_t> engine_queued;
+        const server::Front::Activity a = front_.activity(n, &engine_queued);
         j["id"] = n;
         j["state"] = server::Front::state_name(a.state);
         j["in_flight"] = a.leases;
         j["waiting"] = a.waiting;
+        if (engine_queued) j["engine_queued"] = *engine_queued;
         j.update(placement(n));
         /* A model that is not serving and waits for room is shown as waiting, whatever it was
          * doing when the wait began (a load, a return from its park). */

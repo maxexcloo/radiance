@@ -413,6 +413,10 @@ bool Front::detach(const std::string& name, int wait_ms) {
     return idle;
 }
 
+std::optional<int64_t> Front::Entry::engine_queued() const {
+    return state == State::Open && server ? server->engine_queued() : std::nullopt;
+}
+
 void Front::engine_queue_changed() {
     std::lock_guard<std::mutex> lk(mu_);
     activity_changed_locked();
@@ -436,9 +440,7 @@ HttpResponse Front::activity_stream() {
             seen = activity_revision_;
             for (const auto& p : entries_)
                 if (!p->removed && p->members.empty())
-                    rows.push_back({p->name, p->state, p->waiting,
-                                    p->state == State::Open && p->server
-                                        ? p->server->engine_queued() : std::nullopt});
+                    rows.push_back({p->name, p->state, p->waiting, p->engine_queued()});
         }
         json models = json::array();
         for (const auto& row : rows) {
@@ -462,15 +464,17 @@ std::string Front::capabilities(const std::string& name) const {
     return std::string();
 }
 
-Front::Activity Front::activity(const std::string& name) const {
+Front::Activity Front::activity(const std::string& name, std::optional<int64_t>* engine_queued) const {
     std::lock_guard<std::mutex> lk(mu_);
     Activity a;
+    if (engine_queued) engine_queued->reset();
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
             /* A virtual name's activity is the member it currently routes to: what /admin/fleet
              * and the dashboards show for it is what could actually serve it right now. */
             const Entry* x = routed_locked(p.get());
             if (!x) x = p.get();
+            if (engine_queued) *engine_queued = x->engine_queued();
             a.state = x->state;
             a.leases = x->leases;
             a.waiting = x->waiting;

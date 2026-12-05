@@ -24,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -243,6 +244,9 @@ public:
         return a;
     }
     void fini();
+    /* Installed before the engine starts serving. Readers never take the scheduler lock. */
+    void on_queue_change(std::function<void()> notify) { queue_changed_ = std::move(notify); }
+    int64_t queued() const { return queued_.load(std::memory_order_relaxed); }
 
     /* ---------------------------------------------------------- off the step path */
     int      add(std::unique_ptr<Request> r);
@@ -1152,6 +1156,17 @@ private:
 
     /* The conv rolling window, width-1 + num_spec + 1 entries (spec §10). */
     int32_t conv_window() const;
+
+    std::atomic<int64_t> queued_{-1};  /* unavailable until init succeeds */
+    std::function<void()> queue_changed_;
+    /* Publish the final waiting count once per operation, after admission rollback or a batch
+     * of submissions. Release the scheduler before waking the front. */
+    struct QueueUpdate {
+        Scheduler& scheduler;
+        std::unique_lock<std::mutex> lock;
+        explicit QueueUpdate(Scheduler& s) : scheduler(s), lock(s.mu_) {}
+        ~QueueUpdate();
+    };
 };
 
 }  /* namespace rad */
