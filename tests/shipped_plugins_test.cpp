@@ -101,6 +101,9 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "deepseek41", "" }, { "gemma3", "" }, { "gemma4", "" },
         { "gemma4", "compressed-tensors" }, { "glm5next", "" }, { "gptoss", "" },
         { "hunyuan3d2", "" }, { "hyv3", "" }, { "hyv3", "fp8" }, { "hyv3", "gguf_ftype_15" },
+#ifdef RAD_TEST_HAS_IMAGESR
+        { "kandinskyimagesr", "" },
+#endif
         { "inkling2", "" }, { "laya", "" }, { "lfm2", "" }, { "lfm3", "" }, { "llama", "" }, { "mistral3", "" },
         { "llama", "fp8_e4m3" }, { "nemotronh", "" }, { "nomicbert", "" }, { "qwen3", "" },
         { "qwen3", "w8a8_ffn_fwht128" }, { "qwen35", "" },
@@ -112,6 +115,9 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "minimaxmusic3", "" }, { "mossimage", "" }, { "qwen3vl", "" }, { "qwen4exp", "" },
         { "qwen4exp", "gguf_ftype_15" },
         { "qwenimage21", "" }, { "qwenimageeditplus", "" },
+#ifdef RAD_TEST_HAS_SEEDVR2
+        { "seedvr2_3b_still", "" },
+#endif
         { "spark25", "" }, { "spark25", "w8a8_fwht128" }, { "sdxl", "" },
         { "raon1mini", "" }, { "unlimitedocr", "" }, { "wan", "" } };
     std::set<std::pair<std::string, std::string>> got;
