@@ -650,6 +650,8 @@ struct ImageGenInfo {
     bool    refs_encoder_only = false;
     bool    refs_fit_output = false;
 
+    int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
+
     /* These generator declarations encode the repaint source and apply its mask at each step. */
     bool supports_mask() const {
         return max_refs > 0 && (name == "qwen-image-2.1" || name == "qwen-image-2.1-turbo" ||

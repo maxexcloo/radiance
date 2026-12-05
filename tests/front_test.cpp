@@ -391,6 +391,58 @@ TEST(model_discovery_does_not_restart_the_idle_clock) {
     CHECK_EQ(after_work.leases, 0);
 }
 
+TEST(discovery_reports_declared_limits_while_parked_without_waking_a_model) {
+    FakeImageGen image;
+    image.inf.max_refs = 0;
+    image.inf.max_tokens = 768;
+    Fixture model(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        o.model_id = "painter";
+        d.images = &image;
+    }});
+    LoopbackFront lf;
+    Front& front = lf.front;
+    DemandLog demands;
+    demands.wire(front);
+    front.add("painter", {}, 100, false);
+    front.add("gallery", {"gallery-alias"}, 100, false, {"painter"});
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+
+    auto check = [&](const char* state, const json& expected) {
+        const auto listing = client.Get("/v1/models");
+        REQUIRE(listing && listing->status == 200);
+        const json data = json::parse(listing->body)["data"];
+        for (const char* id : {"painter", "gallery", "gallery-alias"}) {
+            const json* listed = find_card(data, id);
+            REQUIRE(listed);
+            CHECK_EQ(listed->value("state", ""), state);
+            const auto detail = client.Get(std::string("/v1/models/") + id);
+            REQUIRE(detail && detail->status == 200);
+            const json card = json::parse(detail->body);
+            for (const json* item : {listed, &card}) {
+                CHECK_EQ(item->contains("capabilities"), !expected.is_null());
+                if (!expected.is_null()) CHECK(item->at("capabilities") == expected);
+            }
+        }
+        CHECK(demands.empty());
+        CHECK_EQ(front.activity("painter").uses, 0);
+    };
+    check("cold", nullptr);
+    front.attach("painter", {}, model.srv.get());
+    const json caps = json::parse(model.srv->capabilities_json());
+    CHECK(caps.value("image_generation", false));
+    CHECK(!caps.value("image_edit_mask", true));
+    CHECK_EQ(caps.value("image_max_ref_images", -1), 0);
+    CHECK_EQ(caps.value("image_max_output_pixels", -1), 196608);
+    CHECK_EQ(caps.value("image_size_multiple", -1), 32);
+    check("resident", caps);
+    REQUIRE(front.detach("painter", 0));
+    front.set_parked("painter", true);
+    check("parked", caps);
+    front.set_parked("painter", false);
+    check("cold", nullptr);
+}
+
 /* A virtual id (§8.5) is not a model: it routes to whichever member answers, refuses reads
  * without waking one, and its card describes the member it routes to. */
 TEST(a_virtual_id_routes_to_the_resident_member) {
