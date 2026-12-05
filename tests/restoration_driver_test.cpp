@@ -19,7 +19,8 @@ TEST(restoration_executes_each_pass_and_rounds_after_stitching) {
     program.restoration = {16, 4, 1};
     Stream stream;
     REQUIRE_EQ(rad_stream_create(&stream.value, 0), RAD_OK);
-    RestorationDriver driver;
+    int changes = 0;
+    RestorationDriver driver([&] { ++changes; });
     REQUIRE_EQ(driver.init(program, 0, stream.value), RAD_OK);
     auto ticket = std::make_shared<RestorationTicket>();
     std::string why;
@@ -55,6 +56,7 @@ TEST(restoration_executes_each_pass_and_rounds_after_stitching) {
     CHECK_EQ(result.px.back(), 255);
     CHECK_EQ(ticket->status(), RAD_OK);
     CHECK_EQ(driver.running(), 0);
+    CHECK_EQ(changes, 2);
 }
 
 TEST(restoration_cancellation_releases_the_request_at_a_pass_boundary) {

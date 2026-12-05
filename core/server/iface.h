@@ -807,6 +807,7 @@ public:
     /* Queue a job; refused at once, with `why`, when it cannot run. */
     virtual int submit(gen::RestorationRequest r, std::string* why) = 0;
     virtual int submit(gen::ClipRestorationRequest r, std::string* why) = 0;
+    virtual int64_t queued() const = 0;
 };
 
 }  /* namespace server */

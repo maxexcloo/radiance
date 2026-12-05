@@ -2,6 +2,7 @@
 #include "rad_test.h"
 #include "engine_priv.h"
 #include "server/server.h"
+#include "gen/restoration_driver.h"
 #include "../core/fleet/fleet.cpp"
 #include "cpp-httplib/httplib.h"
 
@@ -35,38 +36,44 @@ struct FleetActivityTestAccess {
         REQUIRE(denied);
         CHECK_EQ(denied->status, 403);
 
+        auto read_rows = [&](auto consume) {
+            std::string buffer;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            client.Get(path, [&](const char* data, size_t n) {
+                buffer.append(data, n);
+                size_t end;
+                while ((end = buffer.find("\n\n")) != std::string::npos) {
+                    const auto event = buffer.substr(0, end);
+                    buffer.erase(0, end + 2);
+                    if (event.starts_with(":")) continue;
+                    const std::string prefix = "event: fleet.updated\ndata: ";
+                    if (!event.starts_with(prefix)) return false;
+                    auto payload = json::parse(event.substr(prefix.size()));
+                    if (!consume(payload["models"][0])) return false;
+                }
+                return std::chrono::steady_clock::now() < deadline;
+            });
+        };
         std::vector<json> rows;
         std::thread waiter;
-        std::string buffer;
         int waiting_status = 0;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        client.Get(path, [&](const char* data, size_t n) {
-            buffer.append(data, n);
-            size_t end;
-            while ((end = buffer.find("\n\n")) != std::string::npos) {
-                const auto event = buffer.substr(0, end);
-                buffer.erase(0, end + 2);
-                if (event.starts_with(":")) continue;
-                const std::string prefix = "event: fleet.updated\ndata: ";
-                if (!event.starts_with(prefix)) return false;
-                auto payload = json::parse(event.substr(prefix.size()));
-                rows.push_back(payload["models"][0]);
-                if (rows.size() == 1) front.loading("video");
-                else if (rows.size() == 2) {
-                    waiter = std::thread([&] {
-                        server::HttpRequest q;
-                        q.method = "POST";
-                        q.path = "/v1/completions";
-                        q.body = R"({"model":"video","prompt":"hello","max_tokens":1})";
-                        waiting_status = front.forward(std::move(q)).status;
-                    });
-                } else if (rows.size() == 3) front.fail("video", "load failed", 5000);
-                else if (rows.back()["state"] == "failed" && rows.back()["front_waiting"] == 0) {
-                    front.retry("video");
-                    front.set_parked("video", true);
-                } else if (rows.back()["state"] == "parked") return false;
-            }
-            return std::chrono::steady_clock::now() < deadline;
+        read_rows([&](const json& row) {
+            rows.push_back(row);
+            if (rows.size() == 1) front.loading("video");
+            else if (rows.size() == 2) {
+                waiter = std::thread([&] {
+                    server::HttpRequest q;
+                    q.method = "POST";
+                    q.path = "/v1/completions";
+                    q.body = R"({"model":"video","prompt":"hello","max_tokens":1})";
+                    waiting_status = front.forward(std::move(q)).status;
+                });
+            } else if (rows.size() == 3) front.fail("video", "load failed", 5000);
+            else if (rows.back()["state"] == "failed" && rows.back()["front_waiting"] == 0) {
+                front.retry("video");
+                front.set_parked("video", true);
+            } else if (rows.back()["state"] == "parked") return false;
+            return true;
         });
         if (waiter.joinable()) waiter.join();
         REQUIRE(rows.size() >= 4);
@@ -81,6 +88,38 @@ struct FleetActivityTestAccess {
         REQUIRE(snapshot);
         CHECK_EQ(json::parse(snapshot->body)["models"][0]["state"], "parked");
         CHECK_EQ(front.activity("video").leases, 0);
+        for (const auto& row : rows) CHECK(!row.contains("engine_queued"));
+
+        gen::RestorationDriver driver([&] { front.engine_queue_changed(); });
+        struct Bridge final : server::IRestorationGen {
+            gen::RestorationDriver& drv;
+            explicit Bridge(gen::RestorationDriver& d) : drv(d) {}
+            const RadRestorationDecl& info() const override { return drv.info(); }
+            int submit(gen::RestorationRequest r, std::string* why) override { return drv.submit(std::move(r), why); }
+            int submit(gen::ClipRestorationRequest r, std::string* why) override { return drv.submit(std::move(r), why); }
+            int64_t queued() const override { return drv.queued(); }
+        } restoration_bridge(driver);
+        server::Deps deps;
+        deps.restoration = &restoration_bridge;
+        server::Server restoration(deps, {});
+        front.attach("video", {}, &restoration);
+        auto ticket = std::make_shared<gen::RestorationTicket>();
+        std::vector<int> depths;
+        read_rows([&](const json& row) {
+            depths.push_back(row.value("engine_queued", -1));
+            CHECK_EQ(row["front_waiting"], 0);
+            if (depths.size() == 1) {
+                std::string why;
+                CHECK_EQ(driver.submit({1, 1, 1, {0, 0, 0}, ticket}, &why), RAD_OK);
+            } else if (depths.size() == 2) {
+                ticket->cancel.store(true);
+                CHECK(driver.next(0) == nullptr);
+            } else return false;
+            return true;
+        });
+        CHECK(depths == std::vector<int>({0, 1, 0}));
+        CHECK_EQ(ticket->status(), RAD_E_CANCELLED);
+        CHECK(front.detach("video", 0));
     }
 };
 
