@@ -358,9 +358,46 @@ TEST(an_auto_background_follows_the_pictures_alpha) {
     CHECK_EQ(edit(opaque).value("background", ""), std::string("opaque"));
     CHECK_EQ(edit(half).value("background", ""), std::string("transparent"));
     CHECK_EQ(s.gen({ { "prompt", "x" } }).value("background", ""), std::string("opaque"));
+    s.img.inf.name = "qwen-image-2.1";
     const json m = json::parse(s.post("/v1/images/edits",
         { { "prompt", "x" }, { "image", data_url(opaque) }, { "mask", data_url(png(10, 10, 0, 0)) } }).body);
     CHECK_EQ(str_at(m["error"], "param"), std::string("mask"));
+}
+
+TEST(mask_discovery_matches_image_edit_admission) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    const json body = { { "prompt", "x" }, { "size", "64x64" },
+                        { "image", data_url(png(64, 64, 255, 255)) },
+                        { "mask", data_url(png(64, 64, 0, 255)) } };
+    auto caps = [&] {
+        return json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"];
+    };
+    for (const char* name : { "qwen-image-2.1", "qwen-image-2.1-turbo",
+                              "flux-3-image-klein", "flux-3-image-klein-base" }) {
+        s.img.inf.name = name;
+        CHECK_EQ(caps()["image_edit_mask"], true);
+        REQUIRE_EQ(s.post("/v1/images/edits", body).status, 200);
+        CHECK(s.last().inpaint);
+        REQUIRE_EQ(s.last().inp_mask.size(), (size_t)16);
+        CHECK_EQ(s.last().inp_mask.front(), 1.0f);
+        CHECK_EQ(s.last().inp_mask.back(), 0.0f);
+    }
+    json unmasked = body;
+    unmasked.erase("mask");
+    for (const char* name : { "krea-2", "krea-2-turbo", "unknown" }) {
+        s.img.inf.name = name;
+        CHECK_EQ(caps()["image_edit_mask"], false);
+        const auto r = s.post("/v1/images/edits", body);
+        CHECK_EQ(r.status, 400);
+        CHECK_EQ(str_at(json::parse(r.body)["error"], "param"), std::string("mask"));
+        REQUIRE_EQ(s.post("/v1/images/edits", unmasked).status, 200);
+        CHECK(!s.last().inpaint);
+    }
+    s.img.inf.name = "qwen-image-2.1";
+    s.img.inf.max_refs = 0;
+    CHECK_EQ(caps()["image_edit_mask"], false);
+    CHECK_EQ(s.post("/v1/images/edits", body).status, 501);
 }
 
 /* ================================================================== failures */

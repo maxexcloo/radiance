@@ -436,8 +436,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             r.images.push_back(std::move(f));
         }
         if (have_mask) {
-            if (info.refs_fit_output || info.vit_ref_area > 0)
-                return error_response(err_unsupported("mask", "masks are not supported for instruction edits"), req.peer);
+            if (!info.supports_mask())
+                return error_response(err_unsupported("mask", info.refs_fit_output || info.vit_ref_area > 0
+                    ? "masks are not supported for instruction edits"
+                    : "this model does not support masked edits"), req.peer);
             std::string why;
             if (mm::decode_image_rgba(mask_bytes.data(), mask_bytes.size(), kMaxSourcePixels,
                                       &r.mask, &why) < 0)
