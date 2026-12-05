@@ -23,7 +23,8 @@ struct RadModelMeta;
 
 namespace rad {
 namespace gen { struct Request; struct AudioRequest; class AudioTicket; struct VideoRequest; class VideoTicket;
-                struct ShapeRequest; struct ShapeGenInfo; }
+                struct ShapeRequest; struct ShapeGenInfo; struct RestorationRequest;
+                struct ClipRestorationRequest; }
 namespace mm { struct Frame; struct Item; }
 namespace server {
 
@@ -794,6 +795,18 @@ public:
     virtual int submit(std::unique_ptr<gen::ShapeRequest> r, std::string* why) = 0;
     virtual int64_t queued() const = 0;
     virtual int64_t running() const = 0;
+};
+
+/* The restoration engine (core/gen/restoration_driver.h), for a model that restores images and
+ * clips: its declared tile and clip geometry, and its queue of one job. The server decodes and
+ * fits the source, queues the job, and encodes what the ticket hands back. */
+class IRestorationGen {
+public:
+    virtual ~IRestorationGen() = default;
+    virtual const RadRestorationDecl& info() const = 0;
+    /* Queue a job; refused at once, with `why`, when it cannot run. */
+    virtual int submit(gen::RestorationRequest r, std::string* why) = 0;
+    virtual int submit(gen::ClipRestorationRequest r, std::string* why) = 0;
 };
 
 }  /* namespace server */

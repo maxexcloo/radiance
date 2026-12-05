@@ -7,6 +7,7 @@
 #include "gen/driver.h"
 #include "gen/audio_driver.h"
 #include "gen/video_driver.h"
+#include "gen/restoration_driver.h"
 #include "gen/shape_driver.h"
 #include "kld.h"
 #include "mm/processor.h"
@@ -3233,6 +3234,11 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     const bool audio_gen = ranks_[0]->program.is_audio_generator();
     const bool video_gen = ranks_[0]->program.is_video_generator();
     const bool shape_gen = ranks_[0]->program.is_shape_generator();
+    const bool restoration = ranks_[0]->program.is_restoration();
+    if (restoration && ranks_.size() != 1) {
+        RAD_ERR("the restoration engine requires tensor parallelism of one");
+        return RAD_E_UNSUPPORTED;
+    }
     const bool generator = ranks_[0]->program.is_pass_driven();
     if (ranks_[0]->program.logits_buf == RAD_NULL_HANDLE && !embedding_ && !generator) {
         RAD_ERR("the '%s' plugin declared no logits buffer (rad_declare_logits), no pooled output "
@@ -3245,7 +3251,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
     }
     if (generator) {
         const char* const what = audio_gen ? "audio" : video_gen ? "video"
-                               : shape_gen ? "shapes" : "images";
+                               : shape_gen ? "shapes" : restoration ? "restorations" : "images";
         if (cfg_.kld() || cfg_.n_spec > 0) {
             RAD_ERR("the '%s' plugin makes %s: --kld and speculative decoding have no tokens to "
                     "work on", plugins_.arch_plugin.c_str(), what);
@@ -3255,6 +3261,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
             if (ranks_[i]->program.is_audio_generator() != audio_gen ||
                 ranks_[i]->program.is_video_generator() != video_gen ||
                 ranks_[i]->program.is_shape_generator() != shape_gen ||
+                ranks_[i]->program.is_restoration() != restoration ||
                 !ranks_[i]->program.is_pass_driven()) {
                 RAD_ERR("rank %zu declared a different generator from rank 0's", i);
                 return RAD_E_STATE;
@@ -3265,6 +3272,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
               "after them"
             : video_gen
             ? "a video generator: a prompt is read by its own request's steps and keeps no KV"
+            : restoration
+            ? "a restoration model: each image tile comes from the source and keeps no KV"
             : shape_gen
             ? "a shape generator: a picture is read by its own request's steps and keeps no KV"
             : "an image generator: a conditioning is read by its own request's images and by "
@@ -3430,7 +3439,13 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         rio.push_back({ rk->device, rk->ctx.stream(), &rk->program, rk->pools.kv().base(),
                         rank_stream_views_[r].data() });
     }
-    if (shape_gen) {
+    if (restoration) {
+        auto d = std::make_unique<gen::RestorationDriver>();
+        RAD_TRY(d->init(ranks_[0]->program, ranks_[0]->device, ranks_[0]->ctx.stream(),
+                        rad_tools_encode_geom(plugins_)));
+        restoration_ = d.get();
+        gen_ = std::move(d);
+    } else if (shape_gen) {
         /* As for the image generator below. */
         std::vector<gen::ShapeDriver::RankIO> gio;
         for (auto& rk : ranks_) gio.push_back({ rk->device, rk->ctx.stream() });
@@ -6319,6 +6334,20 @@ int Engine::run_server() {
                  cfg_.mm_max_patches == 0 ? "is served text only (--mm-max-patches 0)"
                                           : "takes no images or video");
 
+    struct RestorationBridge final : server::IRestorationGen {
+        gen::RestorationDriver* drv = nullptr;
+        const RadRestorationDecl& info() const override { return drv->info(); }
+        int submit(gen::RestorationRequest r, std::string* why) override {
+            return drv->submit(std::move(r), why);
+        }
+        int submit(gen::ClipRestorationRequest r, std::string* why) override {
+            return drv->submit(std::move(r), why);
+        }
+    } restoration_bridge;
+    if (restoration_) {
+        restoration_bridge.drv = restoration_;
+        d.restoration = &restoration_bridge;
+    }
     server::Server srv(d, o);
     srv_ = &srv;
     struct ClearSrv { server::Server** p; ~ClearSrv() { *p = nullptr; } } clear_srv{ &srv_ };
@@ -6391,6 +6420,8 @@ int Engine::run_server() {
     else if (vid_gen_)
         RAD_INFO("model %s serves  (/v1/videos; completions and chat are 501%s)",
                  cfg_.served_model_name.c_str(), keyed);
+    else if (restoration_)
+        RAD_INFO("model %s serves (/v1/upscales%s)", cfg_.served_model_name.c_str(), keyed);
     else if (shp_gen_)
         RAD_INFO("model %s serves  (/generate, /send and /status/{uid}; completions and "
                  "chat are 501%s)", cfg_.served_model_name.c_str(), keyed);
