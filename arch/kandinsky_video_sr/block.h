@@ -12,7 +12,6 @@ struct BlockOps {
 
 struct TimeWeights {
     RadTensor first, first_bias, second, second_bias, pooled_bias;
-    RadTensor modulation, modulation_bias;  // [shift | scale | gate] per sublayer
 };
 
 inline int block_launch(RadLaunchFn fn, std::initializer_list<RadTensor> tensors,
@@ -21,8 +20,7 @@ inline int block_launch(RadLaunchFn fn, std::initializer_list<RadTensor> tensors
     return fn(&args, nullptr);
 }
 
-inline int block_modulation(const BlockOps& ops, const TimeWeights& w, float timestep,
-                                float* time_embedding, uint16_t* params) {
+inline int embed_timestep(const BlockOps& ops, const TimeWeights& w, float timestep, float* time_embedding) {
     constexpr int width = 1792, time_dim = 512;
     float sinusoidal[width], first[time_dim];
     RadTensor step{&timestep, RAD_F32, 1, {1}, {1}};
@@ -37,18 +35,22 @@ inline int block_modulation(const BlockOps& ops, const TimeWeights& w, float tim
     if (rc != RAD_OK) return rc;
     rc = project_linear(ops.head.gemm_nt_bias, w.second, w.second_bias, act, temb);
     if (rc != RAD_OK) return rc;
-    rc = block_launch(ops.add, {temb, w.pooled_bias, temb}, {RAD_INT("n", time_dim)});
-    if (rc != RAD_OK) return rc;
+    return block_launch(ops.add, {temb, w.pooled_bias, temb}, {RAD_INT("n", time_dim)});
+}
+
+inline int project_modulation(const BlockOps& ops, RadTensor weight, RadTensor bias,
+                              const float* time_embedding, uint16_t* params) {
+    constexpr int time_dim = 512;
 
     // The time MLP stays FP32. The BF16-loaded visual_modulation casts before SiLU.
     uint16_t narrow[time_dim];
     std::transform(time_embedding, time_embedding + time_dim, narrow, rad_f32_to_bf16);
     RadTensor cond{narrow, RAD_BF16, 2, {1, time_dim}, {time_dim, 1}};
-    rc = block_launch(ops.silu, {cond, cond});
+    int rc = block_launch(ops.silu, {cond, cond});
     if (rc != RAD_OK) return rc;
-    const auto channels = w.modulation.shape[0];
+    const auto channels = weight.shape[0];
     RadTensor mod{params, RAD_BF16, 2, {1, channels}, {channels, 1}};
-    return project_linear(ops.head.gemm_nt_bias, w.modulation, w.modulation_bias, cond, mod);
+    return project_linear(ops.head.gemm_nt_bias, weight, bias, cond, mod);
 }
 
 inline int modulated_input(RadLaunchFn layernorm, RadTensor hidden, uint16_t* params, RadTensor conditioned) {

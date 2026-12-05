@@ -8,6 +8,7 @@ Append --residual to generate block-zero attention residual inputs in the same c
 Set RAD_KANDINSKY_FULL_CACHE and RAD_KANDINSKY_RESIDUAL_CACHE to the fixture directory
 when running the corresponding cases in kandinsky_nabla_test. Use --block and set
 RAD_KANDINSKY_BLOCK=1 alongside the residual cache for the trained feed-forward continuation.
+Use --chain and RAD_KANDINSKY_CHAIN_CACHE for the two-block replay.
 """
 import ast
 import functools
@@ -50,7 +51,8 @@ module.body = [f for f in module.body if getattr(f, "name", "") in {
 exec(compile(module, sys.argv[1], "exec"))
 
 # The cached head contains Q/K/V rows in that order, then their biases and both RMS gains.
-complete = sys.argv[3:] == ["--block"]
+chain = sys.argv[3:] == ["--chain"]
+complete = chain or sys.argv[3:] == ["--block"]
 residual = complete or sys.argv[3:] == ["--residual"]
 full = len(sys.argv) == 3 or residual
 directory = Path(sys.argv[2]) if full else Path(__file__).parent
@@ -128,7 +130,7 @@ def dispatch_attention_fn(query, key, value, *, attn_mask, **kwargs):
 
 if residual:
     from gen_residual import generate
-    generate(directory, read_range, source, attn, Kandinsky6SRAttnProcessor(), shape, rope, prior, intermediate, complete)
+    generate(directory, read_range, source, attn, Kandinsky6SRAttnProcessor(), shape, rope, prior, intermediate, complete, chain)
     sys.exit(0)
 
 with torch.no_grad():

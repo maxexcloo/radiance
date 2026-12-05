@@ -13,7 +13,7 @@ from diffusers.models.embeddings import Timesteps, TimestepEmbedding
 
 
 @torch.no_grad()
-def generate(directory, read_range, source, attn, processor, shape, rope, prior, intermediate, complete):
+def generate(directory, read_range, source, attn, processor, shape, rope, prior, intermediate, complete, chain):
     # Diffusers v0.42.0 model_loading_utils matches whole path components for
     # retained FP32 modules: time_embeddings and pooled_bias match, visual_modulation does not.
     specs = [
@@ -141,6 +141,7 @@ def generate(directory, read_range, source, attn, processor, shape, rope, prior,
         result.extend([temb, captured["params"], captured["conditioned"]])
         if step == 1000:
             result.extend([captured["update"], captured["residual"]])
+            first_mask = intermediate["mask"]
             if complete:
                 params = captured["ff_params"]
                 # Replacing the FF gate by zero returns the attention residual.
@@ -150,13 +151,17 @@ def generate(directory, read_range, source, attn, processor, shape, rope, prior,
                 with (directory / "block.bin").open("wb") as out:
                     for value in (params, output):
                         out.write(value.contiguous().view(torch.uint16).numpy().tobytes())
+                if chain:
+                    import gen_chain
+                    gen_chain.generate(directory, read_range, source, upstream, processor, attn, mod, ff,
+                                       packed, temb, output, rope, prior, intermediate)
             control = captured["conditioned"]
         else:
             change = (control.float() - captured["conditioned"].float()).square().mean().sqrt().item()
             print(f"timestep control: conditioned input RMS change {change:.6g}")
             assert change > 0.05
     with (directory / "residual.bin").open("wb") as out:
-        out.write(intermediate["mask"].byte().numpy().tobytes())
+        out.write(first_mask.byte().numpy().tobytes())
         for x in result:
             dtype = "<f4" if x.dtype == torch.float32 else "<u2"
             data = x if x.dtype == torch.float32 else x.view(torch.uint16)
