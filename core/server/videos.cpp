@@ -7,6 +7,8 @@
  * the first frame as WebP). GET /v1/videos lists the jobs, newest first, and DELETE removes one,
  * cancelling it when it is still running. A finished video is kept for `video_ttl_s` seconds
  * (`expires_at`), at most `max_videos` of them.
+ * Add `?stream=true` to the status GET for SSE. Each video.updated carries the latest video
+ * object, coalescing intermediate updates. Completion, failure or a video.deleted event ends it.
  *
  * The request takes OpenAI's fields (`prompt`, `model`, `seconds`, `size`) as JSON or as a
  * multipart form, and SGLang's for the same model: `task` (t2va), `target` {`short_edge`,
@@ -77,6 +79,27 @@
 namespace rad {
 namespace server {
 
+namespace {
+
+/* Subscribers share the latest status, independently of the media, ticket and model. */
+struct VideoUpdates {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::string event;
+    uint64_t revision = 0;
+    bool finished = false;
+
+    void publish(std::string next, bool terminal) {
+        std::lock_guard<std::mutex> lock(mutex);
+        event = std::move(next);
+        finished = terminal;
+        ++revision;
+        changed.notify_all();
+    }
+};
+
+}  /* namespace */
+
 struct Server::VideoJob {
     std::string id, model, prompt, seconds, size;
     int64_t     created_at = 0;
@@ -119,6 +142,42 @@ struct Server::VideoJob {
     bool        worker_done = false;   /* its thread has nothing left to do but return */
     /* Deleted, by the server or through the Front: nothing answers for it from here on. */
     std::atomic<bool> deleted{false};
+    std::weak_ptr<VideoUpdates> updates;
+
+    void publish_status() const {
+        if (auto feed = updates.lock(); feed && !deleted.load())
+            feed->publish(sse_named_event("video.updated", video_json(*this)), worker_done);
+    }
+
+    HttpResponse read_status(const HttpRequest& req) {
+        const auto stream = req.query.find("stream");
+        if (stream == req.query.end() || stream->second != "true")
+            return HttpResponse::json_body(200, json_dump(video_json(*this)));
+        HttpResponse res;
+        init_sse_response(&res);
+        if (worker_done) {
+            res.body = sse_named_event("video.updated", video_json(*this));
+            return res;
+        }
+        auto feed = updates.lock();
+        if (!feed) {
+            feed = std::make_shared<VideoUpdates>();
+            updates = feed;
+            publish_status();
+        }
+        res.next = [feed, seen = uint64_t{0}](std::string& chunk) mutable {
+            std::unique_lock<std::mutex> lock(feed->mutex);
+            if (!feed->changed.wait_for(lock, std::chrono::seconds(1),
+                                        [&] { return feed->revision != seen; })) {
+                chunk = ": keep-alive\n\n";
+                return true;
+            }
+            seen = feed->revision;
+            chunk = feed->event;
+            return !feed->finished;
+        };
+        return res;
+    }
 };
 
 namespace {
@@ -1119,6 +1178,7 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
             j->progress = t.steps > 0 ? (int)(90LL * e.steps_done / t.steps) : 0;
             j->steps_done = e.steps_done;
             j->steps_total = t.steps;
+            j->publish_status();
             if (!j->step_ns0) j->step_ns0 = now;
             /* A line a step, its rate the mean since the first step, so the eta of an upscaled
              * video, whose small steps are faster, is an estimate. */
@@ -1133,6 +1193,7 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
         } else if (e.kind == gen::VideoEvent::LENGTH) {
             std::lock_guard<std::mutex> lk(videos_m_);
             j->seconds = rad::fmt("%.2f", (double)e.n * info.fps_den / info.fps_num);
+            j->publish_status();
         } else if (e.kind == gen::VideoEvent::AUDIO) {
             if (t.channels > 0)
                 st = mp4.add_audio(e.samples.data(), (int64_t)e.samples.size() / t.channels, &why);
@@ -1147,6 +1208,7 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
             frames += e.n;
             std::lock_guard<std::mutex> lk(videos_m_);
             j->progress = 90 + (t.frames > 0 ? (int)(10LL * frames / t.frames) : 0);
+            j->publish_status();
         }
     }
     if (st < 0) t.cancel.store(true);
@@ -1190,6 +1252,7 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
         RAD_WARN("video %s: failed: %s", j->id.c_str(), j->err_message.c_str());
     }
     j->worker_done = true;
+    j->publish_status();
     /* A finished job no longer changes, so it can be read without this server, which may be gone
      * by the time its client comes for it. */
     if (deps_.front && !j->deleted.load())
@@ -1205,7 +1268,7 @@ void Server::video_work(std::shared_ptr<VideoJob> j) {
                 if (video_content(*j, q, &res, &e)) return res;
                 return HttpResponse::json_body(e.status, error_body(q.path, e.status, e.type.c_str(), e.message));
             }
-            return HttpResponse::json_body(200, json_dump(video_json(*j)));
+            return j->read_status(q);
         });
 }
 
@@ -1326,7 +1389,7 @@ HttpResponse Server::handle_video_get(const HttpRequest& req) {
     std::lock_guard<std::mutex> lk(videos_m_);
     for (const auto& j : videos_)
         if (j->id == id && !j->deleted.load())
-            return HttpResponse::json_body(200, json_dump(video_json(*j)));
+            return j->read_status(req);
     return error_response(err_not_found("id", "no video '" + id + "'; it may have expired"),
                           req.peer);
 }
@@ -1390,6 +1453,8 @@ HttpResponse Server::handle_video_delete(const HttpRequest& req) {
      * pass, which may be seconds away); it is joined then. */
     j->ticket->cancel.store(true);
     j->deleted.store(true);
+    if (auto feed = j->updates.lock(); feed && !j->worker_done)
+        feed->publish(sse_named_event("video.deleted", json{{"id", id}}), true);
     videos_gone_.push_back(j);
     sweep_videos_locked(unix_now());
     return video_deleted(id);
