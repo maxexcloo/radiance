@@ -77,6 +77,11 @@ TEST(checkpoint_blocks_accumulate_both_text_residuals) {
         CHECK_EQ(rad_bf16_to_f32(values.front()), layer == 0 ? 3.f : 11.f);
     });
     CHECK_EQ(observed, 2);
+    TurboBlockStack second(8, 8, 1, 1);
+    std::vector<uint16_t> resumed(4 * 8 * 8 * turbo_width, rad_f32_to_bf16(1.f));
+    auto isolated = second.chunk(ops, checkpoint, std::move(resumed), condition,
+        [](int layer, TurboBF16) { CHECK_EQ(layer, 1); });
+    CHECK_EQ(rad_bf16_to_f32(isolated.front()), 9.f);
     REQUIRE_EQ(output.size(), 4u * 8 * 8 * turbo_width);
     for (std::size_t i = 0; i < output.size(); ++i)
         REQUIRE_EQ(rad_bf16_to_f32(output[i]), i % turbo_width == 0 ? 11.f : 1.f);

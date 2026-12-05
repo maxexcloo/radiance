@@ -51,6 +51,35 @@ TurboDecoderWeights bind_decoder(const rad::TorchZipFile& file, std::vector<std:
     return w;
 }
 
+TurboHostKernels block_kernels(KernelPlugin& plugin) {
+    auto op = [&](const char* key) { return plugin.row_or_throw(key)->launch; };
+    return TurboHostKernels{op("ref_gemm_nt_bias"),op("ref_rmsnorm_p"),op("ref_ln_mod"),op("ref_gate_add"),
+                               op("ref_layernorm"),op("ref_attn_cross")};
+}
+
+int replay_block10(char** argv) {
+    const std::filesystem::path trace = argv[3];
+    auto read = [](const std::filesystem::path& path, std::size_t count) {
+        std::vector<uint16_t> data(count);
+        if (std::filesystem::file_size(path) != 2 * count ||
+            !std::ifstream(path, std::ios::binary).read(reinterpret_cast<char*>(data.data()), 2 * count))
+            throw std::runtime_error("invalid BF16 tensor " + path.string());
+        return data;
+    };
+    rad::SafeTensorsFile dit;
+    if (dit.open(argv[2]) != RAD_OK) throw std::runtime_error("opening DiT checkpoint");
+    KernelPlugin plugin;
+    plugin.open_named_or_throw("libref", false);
+    TurboCondition condition;
+    condition.modulation = read(argv[4], 6 * turbo_width);
+    condition.text = read(argv[5], 512 * turbo_width);
+    TurboBlockStack block(8, 8, 1, 10);
+    auto input = read(trace / "blocks.9.bf16", 4 * 8 * 8 * turbo_width);
+    const auto out = block.chunk(block_kernels(plugin), dit, std::move(input), condition);
+    compare_turbo_boundary(trace, "blocks.10", out, 0.01);
+    return 0;
+}
+
 int replay(char** argv, bool compare) {
     double limit = 0;
     if (compare) {
@@ -83,8 +112,7 @@ int replay(char** argv, bool compare) {
     KernelPlugin plugin;
     plugin.open_named_or_throw("libref", false);
     auto op = [&](const char* key) { return plugin.row_or_throw(key)->launch; };
-    const TurboHostKernels ops{op("ref_gemm_nt_bias"),op("ref_rmsnorm_p"),op("ref_ln_mod"),op("ref_gate_add"),
-                               op("ref_layernorm"),op("ref_attn_cross")};
+    const auto ops = block_kernels(plugin);
     TurboCondition condition;
     {
         TurboSafeWeights s(dit);
@@ -175,10 +203,12 @@ int replay(char** argv, bool compare) {
 
 int main(int argc, char** argv) {
     const bool compare = argc == 10 && std::string_view(argv[7]) == "--compare";
-    if (argc != 8 && !compare) {
-        std::cerr << "usage: flashvsr_turbo_replay MODEL_DIR PROMPT.bf16 INPUT.rgb NOISE.bf16 WIDTH HEIGHT (OUTPUT.rgb | --compare REFERENCE_DIR RELATIVE_L2_LIMIT)\n";
+    const bool single = argc == 6 && std::string_view(argv[1]) == "--block10";
+    if (argc != 8 && !compare && !single) {
+        std::cerr << "usage: flashvsr_turbo_replay MODEL_DIR PROMPT.bf16 INPUT.rgb NOISE.bf16 WIDTH HEIGHT (OUTPUT.rgb | --compare REFERENCE_DIR RELATIVE_L2_LIMIT)\n"
+                     "       flashvsr_turbo_replay --block10 DIT TRACE_DIR MODULATION.bf16 TEXT.bf16\n";
         return 2;
     }
-    try { return replay(argv, compare); }
+    try { return single ? replay_block10(argv) : replay(argv, compare); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

@@ -1,4 +1,4 @@
-"""Prepare the 9-frame CPU replay fixture or evaluate it with the pinned upstream StreamRunner.
+"""Prepare the 9- or 17-frame CPU replay fixture or evaluate it with the pinned upstream StreamRunner.
 
 Usage: python reference.py {prepare,reference} UPSTREAM_CHECKOUT MODEL_DIR FIXTURE_DIR
 Install upstream CPU dependencies in the reference environment. Model files are external.
@@ -19,7 +19,13 @@ parser.add_argument("action", choices=("prepare", "reference"))
 for arg in ("upstream", "weights", "fixture"):
     parser.add_argument(arg, type=Path)
 parser.add_argument("--trace", type=Path, help="save first-chunk BF16 boundaries and stop before decoding")
+parser.add_argument("--frames", type=int, choices=(9, 17), default=9)
+parser.add_argument("--reset-kv", action="store_true", help="discard only DiT KV before the second chunk")
 args = parser.parse_args()
+if args.reset_kv and (args.action != "reference" or args.frames != 17 or args.trace):
+    parser.error("--reset-kv requires the 17-frame RGB reference")
+if args.trace and args.frames != 9:
+    parser.error("--trace requires the nine-frame fixture")
 if args.trace and args.action != "reference":
     parser.error("--trace requires reference")
 pin = "b515ffc6dba57fdc9ad84c66cadd87d05f27590a"
@@ -50,16 +56,25 @@ if args.action == "prepare":
     if hashlib.sha256(path.read_bytes()).hexdigest() != "21ba41fe5e11d15f62b7ee98424bb97e6f797e7d69aad229bc81ba7f1896bd30":
         raise ValueError("released example checksum mismatch")
     raw = subprocess.check_output([imageio_ffmpeg.get_ffmpeg_exe(), "-loglevel", "error", "-threads", "1", "-i", str(path),
-                                   "-frames:v", "9", "-f", "rawvideo", "-pix_fmt", "rgb24", "-threads", "1", "-"])
-    video = np.frombuffer(raw, dtype=np.uint8).reshape(9, 1080, 1920, 3)
+                                   "-frames:v", str(args.frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "-threads", "1", "-"])
+    video = np.frombuffer(raw, dtype=np.uint8).reshape(args.frames, 1080, 1920, 3)
     rgb = pil_center_crop_resize(video, 128, 128, resample=Image.Resampling.BICUBIC)
     rgb.tofile(args.fixture / "input.rgb")
     prompt.bfloat16().contiguous().view(torch.uint16).numpy().tofile(args.fixture / "prompt.bf16")
-    noise = torch.randn(1, 16, 4, 16, 16, generator=torch.Generator().manual_seed(cfg.seed), dtype=torch.bfloat16)
-    noise.view(torch.uint16).numpy().tofile(args.fixture / "noise.bf16")
+    generator = torch.Generator().manual_seed(cfg.seed)
+    with (args.fixture / "noise.bf16").open("wb") as file:
+        for _ in range(1 if args.frames == 9 else 2):
+            noise = torch.randn(1, 16, 4, 16, 16, generator=generator, dtype=torch.bfloat16)
+            noise.view(torch.uint16).numpy().tofile(file)
     sys.exit(0)
 
 class StreamedCPUModel(FlashVSRDiT):
+    def forward_stream(self, *inputs, state, **kwargs):
+        if args.reset_kv and state.chunk_index == 1:
+            state.attention_cache.clear()
+            state.attention_cache_ready_events.clear()
+        return super().forward_stream(*inputs, state=state, **kwargs)
+
     def to(self, device):
         # StreamRunner moves the whole DiT to CPU for decoding, then back.
         # Resident parameters are already on CPU and unloaded blocks have no storage.
@@ -88,6 +103,8 @@ def streamed(block, weights, prefix):
     def evaluate(*inputs, **kwargs):
         if args.trace and prefix == "blocks.0.":
             capture("conditioned", inputs[0])
+            capture("text", inputs[1])
+            capture("modulation", inputs[2])
         bind(block, weights, prefix)
         try:
             result = forward(*inputs, **kwargs)
@@ -126,13 +143,13 @@ with torch.inference_mode(), safe_open(args.weights / "dit.safetensors", framewo
         del sd
     bundle = ModelBundle(dit, TinyDecoder(tiny, parallel_mode="parallel", channels_last=False),
                          scheduler, prompt).eval()
-    rgb = np.fromfile(args.fixture / "input.rgb", dtype=np.uint8).reshape(9, 128, 128, 3)
+    rgb = np.fromfile(args.fixture / "input.rgb", dtype=np.uint8).reshape(args.frames, 128, 128, 3)
     video = torch.from_numpy(rgb).float().div(127.5).sub(1).permute(3, 0, 1, 2).unsqueeze(0)
     with sdpa_kernel(SDPBackend.MATH):
         try:
             result = StreamRunner(cfg, bundle).run(video, None).video
         except TraceComplete:
             sys.exit(0)
-    assert result.shape == (1, 3, 9, 128, 128) and result.isfinite().all()
+    assert result.shape == (1, 3, args.frames, 128, 128) and result.isfinite().all()
     frames = [tensor_to_uint8_frame(frame) for frame in result[0].transpose(0, 1)]
-    np.stack(frames).tofile(args.fixture / "reference.rgb")
+    np.stack(frames).tofile(args.fixture / ("reference-reset-kv.rgb" if args.reset_kv else "reference.rgb"))

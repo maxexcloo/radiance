@@ -38,14 +38,14 @@ private:
     std::vector<std::vector<uint16_t>> storage_;
 };
 
-// Executes a prefix of the 30 Turbo blocks. Each layer owns its stream KV;
+// Executes consecutive layers of the 30-block Turbo stack. Each layer owns its stream KV;
 // only the current layer's checkpoint parameters are converted to BF16.
 class TurboBlockStack {
 public:
-    TurboBlockStack(int height, int width, int layers) {
-        if (layers < 1 || layers > 30) throw std::invalid_argument("invalid FlashVSR+ stack depth");
+    TurboBlockStack(int height, int width, int layers, int first_layer = 0) : first_layer_(first_layer) {
+        if (first_layer < 0 || first_layer >= 30 || layers < 1 || layers > 30 - first_layer) throw std::invalid_argument("invalid FlashVSR+ stack depth");
         blocks_.reserve(layers);
-        for (int i = 0; i < layers; ++i) blocks_.emplace_back(height, width, i);
+        for (int i = 0; i < layers; ++i) blocks_.emplace_back(height, width, first_layer + i);
     }
 
     std::vector<uint16_t> chunk(const TurboHostKernels& ops, const rad::SafeTensorsFile& checkpoint,
@@ -54,7 +54,8 @@ public:
         // A missing later tensor or failed kernel must leave every layer at the same offset.
         auto next = blocks_;
         for (std::size_t i = 0; i < next.size(); ++i) {
-            TurboSafeWeights source(checkpoint, "blocks." + std::to_string(i) + ".");
+            const int layer = first_layer_ + int(i);
+            TurboSafeWeights source(checkpoint, "blocks." + std::to_string(layer) + ".");
             constexpr int d = turbo_width;
             auto attention = [&](const std::string& key) {
                 return TurboAttentionWeights{source.linear(key + ".q", d, d), source.linear(key + ".k", d, d),
@@ -65,13 +66,14 @@ public:
                 source.linear("ffn.0", turbo_ffn_width, d), source.linear("ffn.2", d, turbo_ffn_width),
                 source.tensor("norm3.weight", {d}), source.tensor("norm3.bias", {d}), source.tensor("modulation", {1, 6, d})};
             residual = next[i].chunk(ops, weights, residual, condition.modulation, condition.text);
-            if (observe_block) observe_block(int(i), residual);
+            if (observe_block) observe_block(layer, residual);
         }
         blocks_.swap(next);
         return residual;
     }
 
 private:
+    int first_layer_;
     std::vector<TurboTransformerBlock> blocks_;
 };
 
