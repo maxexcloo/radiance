@@ -40,6 +40,7 @@
 #include "../arch/unlimitedocr_bf16/unlimitedocr_bf16.cpp"
 /* The PLE block alone: no architecture here declares it, and what its step() hands the two
  * windowed ops is its own contract (rad_block_ple.h). */
+#include <arch/rad_block_audio_codec.h>
 #include <arch/rad_block_ple.h>
 /* Qwen3.5 / 3.6 / 3.8 with block-fp8 weights, dense and routed: one source built twice under
  * three macros, as arch/qwen35moe_fp8 builds it. */
@@ -17853,4 +17854,25 @@ TEST(qwenimageeditplus_probe_persist_only_when_dump_buf_named) {
     }
 
     restore_env();
+}
+
+/* An LTX-2 vocoder weight reads its pre-2.3 container entry when the model holds one, and its own
+ * name otherwise or when the layout does not ask. */
+TEST(bigvgan_reads_legacy_ltx2_vocoder_entries) {
+    namespace ac = rad::arch::audio_codec;
+    RadBuilder b;
+    b.encs = { { "bwe.resnets.4.convs1.2.weight", rad_enc_plain(RAD_F32) } };
+    rad::arch::Names nm;
+    const ac::BigVganLegacy lg{ "bwe", "vocoder.bwe_generator" };
+    const char* ck1 = "vocoder.bwe_generator.resnets.4.convs1.2.weight";
+    const char* ck2 = "vocoder.bwe_generator.resnets.4.convs2.2.weight";
+    REQUIRE(ac::bigvgan_w(&b, nm, &lg, "bwe.s1.amp1.d2.conv1.weight", ck1, RAD_F32, { 4, 4, 3 }, 0));
+    REQUIRE(ac::bigvgan_w(&b, nm, &lg, "bwe.s1.amp1.d2.conv2.weight", ck2, RAD_F32, { 4, 4, 3 }, 0));
+    REQUIRE(ac::bigvgan_w(&b, nm, nullptr, "bwe.s1.amp1.d2.conv1.weight", ck1, RAD_F32, { 4, 4, 3 },
+                          0));
+    REQUIRE_EQ(b.weights.size(), 3u);
+    CHECK_EQ(std::string(b.weights[0].d.source ? b.weights[0].d.source : ""),
+             "bwe.resnets.4.convs1.2.weight");
+    CHECK(!b.weights[1].d.source);
+    CHECK(!b.weights[2].d.source);
 }
