@@ -89,6 +89,7 @@ All fleet admin endpoints require loopback access or a valid API key. The per-mo
 | Method & Path | Action |
 |---|---|
 | `GET /admin/fleet` | Inspect fleet state, resident/parked models, card ledger and queue depths |
+| `GET /admin/fleet?stream=true` | Subscribe to model state and front waiters over SSE |
 | `POST /admin/reload` | Hot-reload `radiance.yaml` (same as `SIGHUP`) |
 | `POST /admin/models/:name/load` | Explicitly load a model |
 | `POST /admin/models/:name/park` | Park a resident model |
@@ -96,6 +97,8 @@ All fleet admin endpoints require loopback access or a valid API key. The per-mo
 | `POST /admin/models/:name/pin` | Pin a model so the scheduler never evicts it |
 | `POST /admin/models/:name/unpin` | Remove pin |
 | `POST /admin/models/:name/max-in-flight` | Set live concurrency cap (`{"max_in_flight": N}`) |
+
+Each `fleet.updated` event contains a `models` array with `id`, `state` and `front_waiting` for each physical model. The first event gives the current snapshot. Slow readers receive the latest state and may skip intermediate transitions. `front_waiting` counts requests waiting for the model to open. Requests already admitted to the engine have a separate queue.
 
 ---
 

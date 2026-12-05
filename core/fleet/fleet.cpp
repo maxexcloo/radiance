@@ -351,6 +351,7 @@ public:
     int run();
 
 private:
+    friend struct FleetActivityTestAccess;
     friend struct FleetHostFillTestAccess;
     friend struct FleetMemoryTestAccess;
     friend struct FleetSwapHoldTestAccess;
@@ -3027,6 +3028,8 @@ void Fleet::add_routes() {
     };
     front_.route("GET", "/admin/fleet", [this, guard, ok](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
+        const auto stream = q.query.find("stream");
+        if (stream != q.query.end() && stream->second == "true") return front_.activity_stream();
         return ok(status());
     });
     /* The dashboard's history (server/history.h): with `model` the hour of that model's figures,
