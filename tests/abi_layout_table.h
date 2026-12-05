@@ -1,7 +1,12 @@
-/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 45 and
+/* abi_layout_table.h -- every abi/ struct's size and field offsets at RAD_ABI_VERSION 48 and
  * RAD_FORMAT_VER 2, as { type, field, offset, size } rows ("" is the struct itself). A snapshot
  * of the headers on x86-64 Linux, which abi_layout_test.cpp holds the layout to; regenerate it
  * from the test's printout only together with a version bump. */
+{ "RadArchClaim", "", 0, 24 },
+{ "RadArchClaim", "arch_id", 0, 8 },
+{ "RadArchClaim", "quant", 8, 8 },
+{ "RadArchClaim", "flags", 16, 4 },
+{ "RadArchClaim", "pad", 20, 4 },
 { "RadArchProbe", "", 0, 128 },
 { "RadArchProbe", "draft_depth", 0, 4 },
 { "RadArchProbe", "draft_depth_fixed", 4, 4 },
@@ -377,7 +382,9 @@
 { "RadFileHeader", "prof_count", 160, 8 },
 { "RadFileHeader", "data_off", 168, 8 },
 { "RadFileHeader", "data_bytes", 176, 8 },
-{ "RadFileHeader", "reserved", 184, 64 },
+{ "RadFileHeader", "aux_vocab_off", 184, 8 },
+{ "RadFileHeader", "aux_vocab_bytes", 192, 8 },
+{ "RadFileHeader", "reserved", 200, 48 },
 { "RadFileKV", "", 0, 24 },
 { "RadFileKV", "key", 0, 8 },
 { "RadFileKV", "type", 8, 4 },
@@ -452,7 +459,7 @@
 { "RadGenBatch", "entry_h", 384, 8 },
 { "RadGenBatch", "tokens_h", 392, 8 },
 { "RadGenBatch", "cond_opts", 400, 4 },
-{ "RadGeneratorDecl", "", 0, 384 },
+{ "RadGeneratorDecl", "", 0, 400 },
 { "RadGeneratorDecl", "name", 0, 8 },
 { "RadGeneratorDecl", "layout", 8, 4 },
 { "RadGeneratorDecl", "tmpl_text", 16, 8 },
@@ -510,6 +517,8 @@
 { "RadGeneratorDecl", "chunk_eos", 368, 4 },
 { "RadGeneratorDecl", "cond_opts", 372, 4 },
 { "RadGeneratorDecl", "sigma_lower", 376, 8 },
+{ "RadGeneratorDecl", "vit_ref_area", 384, 8 },
+{ "RadGeneratorDecl", "drop_prefix_edit", 392, 8 },
 { "RadKVGroupBatch", "", 0, 88 },
 { "RadKVGroupBatch", "group", 0, 4 },
 { "RadKVGroupBatch", "slot_mapping", 8, 8 },

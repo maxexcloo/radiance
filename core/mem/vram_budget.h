@@ -127,7 +127,9 @@ struct VramBudget {
      * arena differ): the floor above is against an even share of the host pool, which
      * Engine::plan then re-splits by each rank's overflow, and one rank's ring is not another's
      * need. The common split sizes no ring (`stage` stays 0) and each rank sizes its own against
-     * its own terms once its pools are final (vram_budget_rank_stage). */
+     * its own terms once its pools are final (vram_budget_rank_stage). Not set, and the common
+     * ring kept, when the cache lends and can pay for it while the per-rank path would refuse a
+     * rank: ranks that all sit at the host-pool floor leave the pool no room to pay from. */
     bool    stage_per_rank = false;
     int64_t weights = 0;              /* statics + experts: what vram_weights is set to */
     bool    unified = false;          /* a unified-memory device: one RAM ledger */
@@ -200,5 +202,12 @@ RankStage vram_budget_rank_stage(int64_t weights_mib, int64_t statics, int64_t e
  * VRAM); otherwise `total_host_mib` is divided proportionally with exact sum. */
 bool vram_budget_host_pool_split(const std::vector<int64_t>& overflow_mib, int64_t total_host_mib,
                                  std::vector<int64_t>* out_mib);
+
+/* Distribute unused pinned host-pool budget (`total_host_mib - sum(*host_mib)`) across overflowing
+ * ranks proportional to `overflow_mib`, capped by each rank's `donor_cap_mib` (initial-VRAM units
+ * that lack a host slot until demoted under active KV/arena loans). Returns the MiB added. */
+int64_t vram_budget_host_pool_headroom(const std::vector<int64_t>& overflow_mib,
+                                       const std::vector<int64_t>& donor_cap_mib,
+                                       int64_t total_host_mib, std::vector<int64_t>* host_mib);
 
 }  /* namespace rad */

@@ -6,10 +6,11 @@ the architecture and the kernels. Python appears only in a few offline helpers
 
 Device code belongs to plugins, not to the core. `RAD_WITH_HIP` is `ON | OFF | AUTO`, and a
 host-only build with no device kernels is a supported configuration that exercises everything
-except the device kernels. Five core kernel libraries are in the tree — three HIP (`libr4d` for
-AMD RDNA4, `libhalo` for RDNA 3/3.5 WMMA, and `libr3d` for RDNA3), `libavx` in hand-written x86
-SIMD, and `libref` in plain C++ — alongside specialized kernel plugins under `plugin/` (`exl3i`,
-`glm`, `spechub`, `lora_plain`).
+except the device kernels. Eight core kernel libraries are in the tree — six HIP (`libr4d` for
+AMD RDNA4, `libhalo` for RDNA 3.5 / Strix Halo WMMA, `libr3d` for RDNA3, `libv20` for Vega 20 /
+MI60, `libcdna` for CDNA1 / MI100, and `libgeneric` as the shared hardware-neutral GPU fallback),
+`libavx` in hand-written x86 SIMD, and `libref` in plain C++ — alongside specialized kernel
+plugins under `plugin/` (`glm`, `spechub`).
 
 ## Why
 
@@ -49,18 +50,21 @@ Unlimited-OCR and EmbeddingGemma 2. The encoder is declared by the language mode
 plugin, its output travels in the step batch, and a picture is a prefix-cache hit by content.
 
 **Large MoE models.** Heat-driven expert placement (§5.4) and the low-bit expert formats
-(`docs/MOE-W4.md`, `docs/IQR.md`) serve Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash (`deepseek41`),
-GLM-5.3-Flash (`glm5next`) and ERNIE-5.5-Flash (`ernie55`).
+(`docs/MOE-W4.md`, `docs/IQR.md`) serve Qwen3.8-Flash-Next, Qwen4-35B-A3B, DeepSeek-V4.1-Flash
+(`deepseek41`), GLM-5.3-Flash (`glm5next`), ERNIE-5.5-Flash (`ernie55`), OpenAI GPT-OSS 20B/120B
+(`gptoss`) and KRAFTON Raon-1 mini (`raon1mini`). Disaggregated prefill/decode pools across
+disjoint cards are supported inside one fleet process (`docs/DISAGG.md`).
 
-**Out:** training, pipeline parallelism, CUDA, disaggregated prefill. None is designed out and
-none is designed for.
+**Out:** training, pipeline parallelism, CUDA. None is designed out and none is designed for.
 
 **Hardware.** Everything above the device layer learns the machine at run time (architecture,
 compute units, wave width, LDS, VRAM). Everything that must be written per card is a kernel
 library, a plugin selected per op against declared constraints (§2.1). The shipped device
-libraries cover AMD RDNA4 (`libr4d`: `gfx12xx`), RDNA 3/3.5 (`libhalo` and `libr3d`: `gfx11xx`),
-and RDNA4 EXL3-V3 linears (`plugin/exl3i`). A card no installed library covers is refused at
-startup with the unserved ops named (§17).
+libraries cover AMD RDNA4 (`libr4d`: `gfx12xx`), RDNA 3.5 (`libhalo`: `^gfx115`), RDNA 3
+(`libr3d`: `gfx11xx`), Vega 20 (`libv20`: `gfx906`), CDNA1 (`libcdna`: `gfx908`), and the shared
+hardware-neutral GPU fallback (`libgeneric`: `^gfx`), with out-of-tree plugins covering formats
+such as EXL3-V3. A card no installed library covers is refused at startup with the unserved ops
+named (§17).
 
 ---
 
@@ -336,10 +340,9 @@ wants `rmsnorm`), and one plugin per quantisation keeps the declare function fre
 it, so it reads as a list of what the model does, in order.
 
 Dimensions come from metadata, so one plugin covers a family: `qwen35_fp8.so` serves Qwen3.5, 3.6
-and 3.8 dense models. Header-only composable blocks in `arch/common/` (attention, MoE, GDN and
-other layers) keep plugins from copying each other. Two `.so`s can share a source: `qwen35moe_fp8`
-is `qwen35_fp8` with a routed feed-forward, three macros and an include. They stay two plugins
-because the id is the selection key and a container reports `qwen35moe` or `qwen35`.
+and 3.8 dense and MoE models across both `fp8_e4m3` and `w8a8_fwht128` via multi-claim registration
+(`rad_arch_claims` / `RAD_ARCH_PLUGIN_CLAIMS`). Header-only composable blocks in `arch/common/`
+(attention, MoE, GDN and other layers) keep plugins from copying each other.
 
 The plugin owns the map from checkpoint tensor names to declared weight names, fusions included
 (q/k/v into one qkv, gate and up into gate_up, one expert out of a stacked tensor). Both readers of
@@ -351,12 +354,14 @@ a checkpoint use it: `rad-convert` (§4.4) and the engine loading a checkpoint d
 `gemm_nt_q`, int4 rotated experts behind `had_quant_act_i8g`, bf16 to the bf16 GEMM) and refuses by
 name an encoding it has no path for. No container key exists only to say how a weight was packed.
 
-Each plugin exports these; `rad_arch_quant`, `rad_arch_probe` and `rad_arch_chat_format` are
-optional:
+Each plugin exports these; `rad_arch_quant`, `rad_arch_claims`, `rad_arch_serves_imports`,
+`rad_arch_multi_instance`, `rad_arch_probe`, `rad_arch_chat_format` and `rad_arch_audio_format`
+are optional:
 
 ```c
 const char* rad_arch_id(void);
 const char* rad_arch_quant(void);     /* the other half of the selection key; "" if unquantised */
+int  rad_arch_claims(const RadArchClaim** out); /* multi-claim table (replaces single id/quant) */
 int  rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
 const RadChatFormat* rad_arch_chat_format(const RadModelMeta* meta);       /* §12 */
 int  rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx);
@@ -1039,7 +1044,9 @@ The scheduling model follows vLLM's.
 ### 7.1 Batching
 
 Continuous batching, chunked prefill, priority queue, preemption by recompute. One scheduler
-decision per step, producing one `RadBatch` (§8).
+decision per step, producing one `RadBatch` (§8). `sched-policy` selects admission order within a
+priority band (`latency` FIFO by default, or `throughput` least-remaining-prefill first, bounded by
+`sched-max-wait-ms`).
 
 The scheduler owns chunk boundaries. Chunks split at linear-state checkpoint intervals (§7.3), and
 the chunk quantum is the least common multiple of the attention block size and the linear-state
@@ -1119,7 +1126,9 @@ rule again each time the store fills keeps the same ladder instead of thinning i
 class (`core/mem/prefix.h`), so a new policy is a new class (§19.1).
 
 `checkpoint-slots` bounds the snapshots for the whole server, not per sequence: they come from
-one free list in pinned host memory. The default, `auto`, gives every sequence `max-num-seqs`
+one free list in pinned host memory (or a sparse file under `checkpoint-dir` using `checkpoint-io:
+direct | buffered`, with snapshot precision controlled by `checkpoint-dtype: f32 | bf16 | f16`).
+The default, `auto`, gives every sequence `max-num-seqs`
 admits what the policy keeps for one session at `max-model-len`, plus one for the checkpoint a
 running turn writes (geometric backoff keeps 9 for a 200K-token session at a 2048-token interval,
 so 10 a sequence), within an eighth of host memory and what the host can pin after the rest of
@@ -1160,6 +1169,16 @@ a second; re-prefilling it takes minutes.
 never) leaves whichever tier holds it. A hit or a publish stamps every block of its chain, so a
 conversation expires from its tip inwards and a shared system prompt lives as long as any user of
 it. A snapshot expires with the entry it is keyed by.
+
+**A graceful restart keeps the cache** with `prefix-cache-save FILE` (default off). After the step
+loop stops (SIGTERM, SIGINT, an unload), waiting host copies land and the host tier's entries, the
+valid snapshots on their chains and the session rows go to `FILE.tmp`, fsynced and renamed. The
+next start loads the file before the first step if its identity matches (the container's path,
+size and change time, the build, the KV layout), then deletes it; a mismatch, a short file or a bad
+checksum deletes it and starts cold. Nothing is written while serving and a load writes nothing, so
+the write volume is at most one host tier plus one snapshot store per stop. Rows served under a
+runtime LoRA adapter are not saved, nor their blocks: an adapter's load uid is part of every
+block's key, and the next process loads it under a new uid.
 
 **The pool is layer-major.** A logical block is `n_layers` fragments of a few hundred bytes, so
 moving blocks one at a time would be all dispatch cost. Within a layer blocks are dense rows, so
@@ -1346,10 +1365,10 @@ of a linear-attention kernel pair's schema (`docs/OPS.md`).
 ## 11. Multimodal
 
 **Coverage.** Pictures and video on every Qwen container that carries the vision tower
-(Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Qwen3-VL) and on Gemma 4 (`gemma4_bf16`,
-`gemma4_exl3`); pictures on LFM2-VL, GLM-5.3-Flash, Muse Glimmer, Inkling 2, DeepSeek-V4.1,
-Unlimited-OCR and Nemotron-3.5-Embed; pictures, video and audio as EmbeddingGemma 2 input; audio
-on Qwen3-ASR and Gemma 4 E2B/E4B. Media
+(Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3-VL) and on Gemma 4
+(`gemma4`, `gemma4_bf16`, and out-of-tree `gemma4_exl3`); pictures on LFM2-VL, GLM-5.3-Flash, Muse
+Glimmer, Inkling 2, DeepSeek-V4.1, Unlimited-OCR and Nemotron-3.5-Embed; pictures, video and audio
+as EmbeddingGemma 2 input; audio on Qwen3-ASR and Gemma 4 E2B/E4B. Media
 arrive as `image_url` / `video_url` chat parts (`input_image` / `input_video` in the Responses
 API) and audio as `input_audio` / `audio_url`, as `data:` URLs only: fetching a caller's URL would
 make the server an SSRF proxy.
@@ -1378,8 +1397,8 @@ transformers' own functions. A media part reaches the chat template as a marker 
 leaves unpadded, so an image prompt tokenises to the reference's ids.
 
 **The encoder is the language model's plugin.** The tower is declared last by the language model's
-plugin (for Qwen, `arch/common/rad_block_vit.h` in `qwen35_bf16`, `qwen35_fp8`, `qwen35moe_fp8` and
-`qwen4exp_fp8`; for GLM-5.3, `arch/common/rad_block_glm_vision.h` in `glm5next`) when the container
+plugin (for Qwen, `arch/common/rad_block_vit.h` in `qwen35_bf16`, `qwen35_fp8` and
+`qwen4exp_fp8`; for GLM-5.3, `arch/glm5next/rad_block_glm_vision.h` in `glm5next`) when the container
 carries its weights and the deployment asks for an encoder
 (`mm-max-patches`; `auto` is 16384 patches a pass when the container has a tower, a 2048 x 2048
 picture at 16x16 patches; a larger picture is resized to fit, since a segment is never split). Its
@@ -1549,13 +1568,13 @@ states.
 ## 14. Server
 
 OpenAI's API: `/v1/chat/completions` (streaming and not, plus `/input_tokens`), `/v1/completions`,
-`/v1/models` and `/v1/models/*id`, `/v1/embeddings`, `/v1/rerank`, `/v1/images/generations` and
-`/v1/images/edits`, `/v1/audio/speech` (plus `/v1/audio/speech/stream` WebSocket),
-`/v1/audio/transcriptions`, `/v1/realtime` (WebSocket), and `/v1/videos` (`GET`/`POST`/`DELETE`
-and `/content`), with tool calls in and out and logprobs. `/v1/systemone` (alias `/v1/decisions`)
-serves decision models when the container declares it; `/generate`, `/send` and `/status/:uid`
-serve 3D shape generation (Hunyuan3D-2). A Prometheus `/metrics` endpoint uses vLLM's metric names,
-so existing dashboards work.
+`/v1/models` and `/v1/models/*id`, `/v1/embeddings`, `/v1/rerank`, `/v1/classify` (vLLM's, for
+sequence classifiers), `/v1/images/generations` and `/v1/images/edits`, `/v1/audio/speech` (plus
+`/v1/audio/speech/stream` WebSocket), `/v1/audio/transcriptions`, `/v1/realtime` (WebSocket), and
+`/v1/videos` (`GET`/`POST`/`DELETE` and `/content`), with tool calls in and out and logprobs.
+`/v1/systemone` (alias `/v1/decisions`) serves decision models when the container declares it;
+`/generate`, `/send` and `/status/:uid` serve 3D shape generation (Hunyuan3D-2). A Prometheus
+`/metrics` endpoint uses vLLM's metric names, so existing dashboards work.
 
 Other clients' APIs are translated onto the same chat request rather than served by a second path:
 Anthropic's `/v1/messages` (and `/v1/messages/count_tokens`), OpenAI's `/v1/responses`, and
@@ -1579,8 +1598,9 @@ by name (GUIDE §5.11).
 The operational and admin set: `/health`, `/ping`, `/load`, `/version`, `/server_info`,
 `/diagnostics`, `/tokenize`, `/detokenize`, `/get_tokenizer_info`, `/reset_prefix_cache`,
 `/v1/loras` (plus `/v1/loras/validate`, `/v1/load_lora_adapter`, `/v1/unload_lora_adapter`),
-`/admin/max-in-flight`, `/admin/control-vector[s]`, `DELETE /sessions[/:label]`, and fleet routes
-`/admin/fleet`, `/admin/reload` and `/admin/models/:name/:action`. Methods follow vLLM's:
+`/admin/prefix-cache/save`, `/admin/max-in-flight`, `/admin/control-vector[s]`,
+`DELETE /sessions[/:label]`, and fleet routes `/admin/fleet`, `/admin/reload` and
+`/admin/models/:name/:action`. Methods follow vLLM's:
 `/tokenize` and `/detokenize` are POST (their input is a body), `/reset_prefix_cache` is POST (it
 changes state), and `/ping` takes GET and POST because load balancers differ. `/server_info`
 answers from the one route table.
@@ -1741,16 +1761,18 @@ radiance/
   core/            engine, scheduler, placement, sampler, server, fleet
   abi/             the C ABI -- the only thing plugins compile against
   arch/            architecture plugins, one directory each
+  libgeneric/      hardware-neutral HIP kernels (^gfx) loaded behind every GPU kernel library
   libr4d/          the RDNA4 (gfx12xx) kernel library -- ships with the engine
-  libhalo/         the RDNA 3/3.5 (gfx11xx) WMMA kernel library
+  libhalo/         the RDNA 3.5 / Strix Halo (^gfx115) WMMA kernel library
   libr3d/          the RDNA3 (gfx11xx) kernel library
+  libv20/          the Vega 20 / MI60 (^gfx906) kernel library (opt-in via RAD_GPU_TARGETS)
+  libcdna/         the CDNA1 / MI100 (^gfx908) MFMA kernel library (opt-in via RAD_GPU_TARGETS)
   libref/          the conventional vocabulary in plain C++: the oracle, an opt-in last resort
   libavx/          the same vocabulary in x86 SIMD, dispatched by CPU feature: the production host
                    kernels, built on every x86-64 build
   libquant/        the built-in quantisers (§4.5), host C++ and trellis GPTQ on the card, a plugin
                    like any other
-  plugin/          first-party optional/specialized plugins (exl3i, exl3quant, *_exl3, glm,
-                   spechub, lora_plain)
+  plugin/          first-party optional/specialized plugins (glm, spechub)
   tools/           rad-convert, rad-sidecar, rad-kbench, rad-tune, rad-info, rad-schemas,
                    rad-tokcheck, rad-yaml, rad-export, rad-chatparse, rad-gbnf-check
   dashboard/       React/Vite web UI, embedded into the server binary
