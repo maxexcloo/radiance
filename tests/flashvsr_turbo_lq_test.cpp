@@ -151,4 +151,48 @@ TEST(decoder_stem_matches_first_and_later_condition_groups) {
     }
 }
 
+TEST(first_decoder_memblocks_keep_each_layers_last_input_frame) {
+    KernelPlugin plugin;
+    plugin.open_named_or_throw("libref", false);
+    const auto conv = plugin.row_or_throw("ref_conv2d_nhwc")->launch;
+    // For channel zero each block computes current + previous input.
+    std::vector<uint16_t> pair(512 * 1024 * 9), identity(512 * 512 * 9), bias(512);
+    pair[512 * 9 + 4] = identity[4] = rad_f32_to_bf16(1.f);
+    TurboDecoderFirstGroup::MemWeights block{{{pair, bias}, {identity, bias}, {identity, bias}}};
+    const std::array<TurboDecoderFirstGroup::MemWeights, 3> weights{block, block, block};
+    auto input = [](int start) {
+        std::vector<uint16_t> frames(2 * 512);
+        frames[0] = rad_f32_to_bf16(float(start));
+        frames[512] = rad_f32_to_bf16(float(start + 1));
+        return frames;
+    };
+    TurboDecoderFirstGroup stream(1, 1), fresh(1, 1);
+    auto first = stream.chunk(conv, weights, 2, input(1));
+    CHECK_EQ(rad_bf16_to_f32(first[0]), 1.f);
+    CHECK_EQ(rad_bf16_to_f32(first[512]), 5.f);
+    auto damaged = weights;
+    damaged[2][0].weight = {};
+    bool rejected = false;
+    try { stream.chunk(conv, damaged, 2, input(3)); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    REQUIRE(rejected);
+    auto continued = stream.chunk(conv, weights, 2, input(3));
+    auto reset = fresh.chunk(conv, weights, 2, input(3));
+    CHECK_EQ(rad_bf16_to_f32(continued[0]), 12.f);
+    CHECK_EQ(rad_bf16_to_f32(continued[512]), 20.f);
+    CHECK_EQ(rad_bf16_to_f32(reset[0]), 3.f);
+    CHECK_EQ(rad_bf16_to_f32(reset[512]), 13.f);
+
+    // The centre tap negates the nearest-neighbour output, as decoder.10 preserves signed features.
+    std::vector<uint16_t> grow(512 * 512), project(256 * 512 * 9), features(512 * 2);
+    grow[0] = rad_f32_to_bf16(1.f);
+    project[4] = rad_f32_to_bf16(-1.f);
+    features[0] = rad_f32_to_bf16(2.f);
+    features[512] = rad_f32_to_bf16(7.f);
+    const auto enlarged = turbo_decoder_first_resize(conv, grow, project, 1, 2, 1, features);
+    REQUIRE_EQ(enlarged.size(), 2u * 4 * 256);
+    for (int p = 0; p < 8; ++p)
+        CHECK_EQ(rad_bf16_to_f32(enlarged[p * 256]), p % 4 < 2 ? -2.f : -7.f);
+}
+
 RAD_TEST_MAIN()
