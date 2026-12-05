@@ -396,6 +396,11 @@ HttpResponse Server::handle_tokenizer_info(const HttpRequest& req) {
 }
 
 /* ================================================================== capabilities */
+std::optional<int64_t> Server::engine_queued() const {
+    if (deps_.restoration) return deps_.restoration->queued();
+    return std::nullopt;
+}
+
 std::string Server::capabilities_json() const { return capabilities().dump(); }
 
 json Server::capabilities() const {
