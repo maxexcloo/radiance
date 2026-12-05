@@ -302,7 +302,7 @@ int AudioDriver::admit_locked() {
         j.steps = r.steps > 0 ? r.steps : (int32_t)decl_.default_steps;
         j.cfg = cfg;
         j.req->ticket->in_tokens = j.T;
-        j.admitted = true;
+        mark_admitted(j);
     }
     return RAD_OK;
 }

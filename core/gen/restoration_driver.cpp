@@ -91,7 +91,7 @@ int RestorationDriver::submit(RestorationRequest request, std::string* why) {
         *why = "invalid restoration geometry, factor or RGB source";
         return RAD_E_INVAL;
     }
-    std::lock_guard lock(mutex_);
+    QueueUpdate update(*this, mutex_);
     if (closed_ || request_ || clip_) {
         *why = closed_ ? "the restoration engine stopped" : "the restoration engine is busy";
         return RAD_E_STATE;
@@ -131,7 +131,7 @@ int RestorationDriver::submit(ClipRestorationRequest request, std::string* why) 
         *why = "scaled clip does not fit the encoder geometry";
         return RAD_E_SHAPE;
     }
-    std::lock_guard lock(mutex_);
+    QueueUpdate update(*this, mutex_);
     if (closed_ || request_ || clip_) {
         *why = closed_ ? "the restoration engine stopped" : "the restoration engine is busy";
         return RAD_E_STATE;
@@ -226,10 +226,6 @@ int RestorationDriver::done_clip() {
     return RAD_OK;
 }
 
-void RestorationDriver::set_pending(bool pending) {
-    if (pending_.exchange(pending) != pending && queue_changed_) queue_changed_();
-}
-
 int64_t RestorationDriver::running() const {
     std::lock_guard lock(mutex_);
     return !closed_ && (tiles_ || (clip_ && clip_batch_.gen));
@@ -248,7 +244,7 @@ void RestorationDriver::finish(int status, const char* why) {
 }
 
 void RestorationDriver::shutdown(const char* why, int status) {
-    std::lock_guard lock(mutex_);
+    QueueUpdate update(*this, mutex_);
     closed_ = true;
     set_pending(false);
     const auto* reason = why ? why : "the restoration engine stopped";
@@ -257,7 +253,7 @@ void RestorationDriver::shutdown(const char* why, int status) {
 }
 
 const RadBatch* RestorationDriver::next(int step) {
-    std::lock_guard lock(mutex_);
+    QueueUpdate update(*this, mutex_);
     if (closed_ || (!clip_ && !request_)) return nullptr;
     if (clip_ ? clip_->ticket->cancel.load() : request_->ticket->cancel.load()) {
         finish(RAD_E_CANCELLED, "the restoration was cancelled");
@@ -311,7 +307,7 @@ void RestorationDriver::publish() {
 }
 
 int RestorationDriver::done() {
-    std::lock_guard lock(mutex_);
+    QueueUpdate update(*this, mutex_);
     if (closed_) return RAD_OK;
     if (clip_) return done_clip();
     if (request_->ticket->cancel.load()) {
