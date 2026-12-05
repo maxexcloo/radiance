@@ -801,7 +801,8 @@ bool Front::dashboard_read(const HttpRequest& q) {
     if (q.method != "GET") return false;
     const std::string p = path_canonical(q.path);
     return p == "/stats" || p == "/sessions" || p == "/graph" ||
-           p == "/server_info" || p == "/admin/control-vector" || p == "/admin/control-vectors";
+           p == "/server_info" || p == "/v1/loras" ||
+           p == "/admin/control-vector" || p == "/admin/control-vectors";
 }
 
 /* A re-tune or deletion of a control vector. Uploads die with the model, so a model that is not

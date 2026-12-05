@@ -177,6 +177,36 @@ TEST(guarded_routes_are_the_local_operator_ones) {
     q.path = "/sessions/a/b";                              CHECK(!f.guarded_route(q));
 }
 
+TEST(listing_loras_does_not_wake_a_cold_or_failed_model) {
+    Fixture model(Fixture::Tweak{[](ServerOptions& options, Deps&) {
+        options.gen_lora_names = [] { return std::vector<std::string>{"example"}; };
+    }});
+    Front front(TransportOptions{}, 0);
+    front.add("test-model", {}, 20, false);
+    int demanded = 0;
+    front.set_demand([&](const std::string&) { ++demanded; });
+    const auto list = [&front](const std::string& path) {
+        HttpRequest q;
+        q.method = "GET";
+        q.path = path;
+        q.query["model"] = "test-model";
+        return front.forward(std::move(q));
+    };
+    for (const char* path : {"/v1/loras", "//v1/loras/"}) {
+        const auto response = list(path);
+        CHECK_EQ(response.status, 409);
+        CHECK_EQ(json::parse(response.body)["error"]["type"], "model_not_open");
+    }
+    front.fail("test-model", "failed to open", 60000);
+    CHECK_EQ(list("/v1/loras").status, 409);
+    front.attach("test-model", {}, model.srv.get());
+    const auto open = list("/v1/loras");
+    REQUIRE_EQ(open.status, 200);
+    CHECK_EQ(json::parse(open.body)["data"][0]["id"], "example");
+    CHECK_EQ(demanded, 0);
+    CHECK_EQ(front.activity("test-model").uses, 0);
+}
+
 TEST(slot_changes_do_not_bring_a_model_back_but_an_upload_does) {
     Front f(TransportOptions{}, 0);
     f.add("test-model", {}, 20, false);
