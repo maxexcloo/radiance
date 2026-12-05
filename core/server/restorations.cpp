@@ -2,6 +2,7 @@
 #include "server.h"
 
 #include "front.h"
+#include "media_req.h"
 #include "gen/restoration_driver.h"
 #include "mm/imaging.h"
 #include "mm/mp4.h"
@@ -68,9 +69,23 @@ HttpResponse status_error(const HttpRequest& request, int code, const char* type
     return HttpResponse::json_body(code, error_body(request.path, code, type, message));
 }
 
+/* Each subscriber reads the latest snapshot. The stream owns no ticket or media. */
+struct RestorationUpdates {
+    std::mutex mutex;
+    std::condition_variable changed;
+    uint64_t revision = 1;
+    std::string terminal;
+
+    void notify() {
+        std::lock_guard lock(mutex);
+        ++revision;
+        changed.notify_all();
+    }
+};
+
 } // namespace
 
-struct Server::RestorationJob {
+struct Server::RestorationJob : std::enable_shared_from_this<RestorationJob> {
     std::string id, model, error;
     std::shared_ptr<gen::RestorationTicket> ticket;
     std::thread worker;
@@ -86,6 +101,43 @@ struct Server::RestorationJob {
     int result = RAD_OK;
     bool done = false;
     std::atomic<bool> deleted{false};
+    std::shared_ptr<RestorationUpdates> updates = std::make_shared<RestorationUpdates>();
+
+    void request_cancel() {
+        if (!cancellation().exchange(true)) updates->notify();
+    }
+
+    HttpResponse stream() {
+        HttpResponse response;
+        init_sse_response(&response);
+        if (done) {
+            response.body = updates->terminal;
+            return response;
+        }
+        response.next = [feed = updates, job = weak_from_this(), seen = uint64_t{0}]
+                        (std::string& chunk) mutable {
+            json status;
+            {
+                std::unique_lock lock(feed->mutex);
+                if (!feed->changed.wait_for(lock, std::chrono::seconds(1),
+                                            [&] { return seen != feed->revision; })) {
+                    chunk = ": keep-alive\n\n";
+                    return true;
+                }
+                seen = feed->revision;
+                if (!feed->terminal.empty()) {
+                    chunk = feed->terminal;
+                    return false;
+                }
+                auto active = job.lock();
+                if (!active) return false;
+                status = restoration_json(*active);
+            }
+            chunk = sse_named_event("upscale.updated", status);
+            return true;
+        };
+        return response;
+    }
 };
 
 json Server::restoration_json(const RestorationJob& job) {
@@ -121,7 +173,7 @@ HttpResponse Server::restoration_response(RestorationJob& job, const HttpRequest
     const auto resource = std::string(prefix) + job.id;
     if (request.method == "DELETE" && request.path == resource) {
         if (!job.done) {
-            job.cancellation().store(true);
+            job.request_cancel();
             return HttpResponse::json_body(202, restoration_json(job).dump());
         }
         job.deleted.store(true);
@@ -139,6 +191,8 @@ HttpResponse Server::restoration_response(RestorationJob& job, const HttpRequest
     }
     if (request.method != "GET" || request.path != resource)
         return status_error(request, 404, "not_found_error", "no such upscale route");
+    const auto stream = request.query.find("stream");
+    if (stream != request.query.end() && stream->second == "true") return job.stream();
     return HttpResponse::json_body(200, restoration_json(job).dump());
 }
 
@@ -265,6 +319,7 @@ HttpResponse Server::handle_restoration_create(const HttpRequest& request) {
         job->fps_den = fps_den;
     } else {
         job->ticket = std::make_shared<gen::RestorationTicket>();
+        job->ticket->on_progress = [feed = job->updates] { feed->notify(); };
     }
     auto lease = deps_.front ? deps_.front->hold_active_job(this) : nullptr;
     restorations_.push_back(job);
@@ -339,6 +394,7 @@ void Server::restore_work(const std::shared_ptr<RestorationJob>& job, gen::ClipR
         status = deps_.restoration->submit(std::move(clip), &why);
         if (status == RAD_OK) {
             job->clip_started.store(true);
+            job->updates->notify();
             gen::VideoEvent frames;
             bool timeout;
             while (!job->clip->next(&frames, 200, &timeout) && timeout && !stopping_.load()) {}
@@ -373,11 +429,17 @@ void Server::finish_restoration(const std::shared_ptr<RestorationJob>& job, int 
         status = RAD_E_CANCELLED;
         why = "the upscale was cancelled";
     }
-    job->result = status;
-    if (status < 0) job->error = why.empty() ? rad_strerror(status) : why;
-    else job->content = std::move(content);
-    job->expires = std::time(nullptr) + opt_.video_ttl_s;
-    job->done = true;
+    {
+        std::lock_guard progress_lock(job->updates->mutex);
+        job->result = status;
+        if (status < 0) job->error = why.empty() ? rad_strerror(status) : why;
+        else job->content = std::move(content);
+        job->expires = std::time(nullptr) + opt_.video_ttl_s;
+        job->done = true;
+        job->updates->terminal = sse_named_event("upscale.updated", restoration_json(*job));
+        ++job->updates->revision;
+        job->updates->changed.notify_all();
+    }
     if (deps_.front) {
         deps_.front->keep_job(job->id, job->expires, opt_.max_videos,
                               [job](const HttpRequest& q) { return restoration_response(*job, q); });
@@ -399,7 +461,7 @@ void Server::stop_restorations() {
     {
         std::lock_guard lock(restorations_m_);
         for (const auto& job : restorations_) {
-            if (!job->done) job->cancellation().store(true);
+            if (!job->done) job->request_cancel();
             if (job->worker.joinable()) workers.push_back(std::move(job->worker));
         }
     }
