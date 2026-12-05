@@ -594,7 +594,7 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
         static const char* const flags[] = {
             "audio", "audio_generation", "chat", "embedding", "image", "image_edit",
             "image_edit_mask", "image_generation", "rerank", "shape_generation", "video",
-            "video_generation", "video_guide_audio",
+            "video_generation", "video_guide_audio", "video_image_cond", "video_keyframes",
         };
         static const char* const limits[] = {
             "image_max_output_pixels", "image_max_ref_images", "image_size_multiple",

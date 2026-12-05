@@ -66,11 +66,14 @@ TEST(cold_card_capabilities_are_typed_and_specific_to_the_model) {
     fleet::FleetConfig fc;
     REQUIRE_EQ(yload("models:\n  video:\n    model: /models/video.rad\n"
                      "    capabilities:\n      video_generation: true\n"
+                     "      video_image_cond: false\n      video_keyframes: true\n"
                      "      video_max_frames: 345\n      video_max_ref_videos: 0\n"
                      "  unknown:\n    model: /models/unknown.rad\n", &fc), RAD_OK);
     REQUIRE_EQ(fc.models.size(), 2u);
     const Json caps = Json::parse(fc.models[0].capabilities);
     CHECK(caps["video_generation"].is_boolean() && caps["video_generation"].get<bool>());
+    CHECK_EQ(caps["video_image_cond"], false);
+    CHECK_EQ(caps["video_keyframes"], true);
     CHECK_EQ(caps["video_max_frames"].get<int64_t>(), 345);
     CHECK_EQ(caps["video_max_ref_videos"].get<int64_t>(), 0);
     CHECK(fc.models[1].capabilities.empty());
