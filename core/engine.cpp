@@ -3440,9 +3440,7 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
                         rank_stream_views_[r].data() });
     }
     if (restoration) {
-        auto d = std::make_unique<gen::RestorationDriver>([front = front_] {
-            if (front) front->engine_queue_changed();
-        });
+        auto d = std::make_unique<gen::RestorationDriver>();
         RAD_TRY(d->init(ranks_[0]->program, ranks_[0]->device, ranks_[0]->ctx.stream(),
                         rad_tools_encode_geom(plugins_)));
         restoration_ = d.get();
@@ -3487,6 +3485,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         RAD_TRY(rad_dev_set(ranks_[0]->device));
     } else
     RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    if (gen_ && front_)
+        gen_->on_queue_change([front = front_] { front->engine_queue_changed(); });
     /* The smallest step the prefill stager overlaps. A chunk held back for other work
      * (--busy-prefill-chunk) stays at or above it; below it every routed layer reads its pooled
      * experts synchronously, which costs far more than sharing the step saves. The maximum over
