@@ -157,6 +157,7 @@ public:
     std::vector<std::string> names() const;
     /* Physical model states and requests waiting at the front, for the guarded fleet route. */
     HttpResponse activity_stream();
+    void engine_queue_changed();
 
     /* A job accepted on a leased server outlives the create response. Retain the model until
      * the job finishes and keep_job owns its response. A leased server may be draining. */

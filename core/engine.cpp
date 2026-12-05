@@ -2891,7 +2891,9 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
                         rank_stream_views_[r].data() });
     }
     if (restoration) {
-        auto d = std::make_unique<gen::RestorationDriver>();
+        auto d = std::make_unique<gen::RestorationDriver>([front = front_] {
+            if (front) front->engine_queue_changed();
+        });
         RAD_TRY(d->init(ranks_[0]->program, ranks_[0]->device, ranks_[0]->ctx.stream(),
                         rad_tools_encode_geom(plugins_)));
         restoration_ = d.get();

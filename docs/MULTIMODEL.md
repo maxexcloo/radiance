@@ -98,7 +98,7 @@ All fleet admin endpoints require loopback access or a valid API key. The per-mo
 | `POST /admin/models/:name/unpin` | Remove pin |
 | `POST /admin/models/:name/max-in-flight` | Set live concurrency cap (`{"max_in_flight": N}`) |
 
-Each `fleet.updated` event contains a `models` array with `id`, `state` and `front_waiting` for each physical model. The first event gives the current snapshot. Slow readers receive the latest state and may skip intermediate transitions. `front_waiting` counts requests waiting for the model to open. Requests already admitted to the engine have a separate queue.
+Each `fleet.updated` event contains a `models` array with `id`, `state` and `front_waiting` for each physical model. The first event gives the current snapshot. Slow readers receive the latest state and may skip intermediate transitions. `front_waiting` counts requests waiting for the model to open. For a resident restoration model, `engine_queued` counts accepted still or clip requests waiting for their first pass (0 or 1). Other drivers and nonresident models omit this field.
 
 ---
 
