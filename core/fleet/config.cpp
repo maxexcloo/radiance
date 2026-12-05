@@ -62,9 +62,9 @@ const Replaced kReplaced[] = {
 /* Flags given more than once on a command line; a YAML sequence repeats them. */
 const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy" };
 
-/* The fleet's own keys on a model. `defaults:` may carry every one but aliases, pool and cards
- * (read_model_keys). */
-const char* const kModelFleetKeys[] = { "aliases", "pool", "priority", "pin", "ttl", "flex", "park", "cards" };
+/* The fleet's own keys on a model. */
+const char* const kModelFleetKeys[] = { "aliases", "capabilities", "pool", "priority", "pin",
+                                      "ttl", "flex", "park", "cards" };
 
 const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models", "groups" };
 
@@ -517,6 +517,8 @@ int Reader::read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>
         const std::string& k = it.key;
         if (in(kModelFleetKeys, k)) {
             if (is_defaults && k == "aliases") return fail(it.node, "aliases name one model; they cannot be a default");
+            if (is_defaults && k == "capabilities")
+                return fail(it.node, "capabilities describe one model; they cannot be a default");
             if (is_defaults && k == "pool")
                 return fail(it.node, "pool: names the models one virtual id routes among; it "
                                      "cannot be a default");
@@ -586,6 +588,38 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
             if (!scalar(n) || null_val(n)) return fail(n, it.path + " entries are names");
             e->aliases.push_back(str(n.val()));
         }
+        return RAD_OK;
+    }
+    if (k == "capabilities") {
+        static const char* const flags[] = {
+            "audio", "audio_generation", "chat", "embedding", "image", "image_edit",
+            "image_edit_mask", "image_generation", "rerank", "shape_generation", "video",
+            "video_generation", "video_guide_audio",
+        };
+        static const char* const limits[] = {
+            "image_max_output_pixels", "image_max_ref_images", "image_size_multiple",
+            "video_fps_den", "video_fps_num", "video_frame_step", "video_max_frames",
+            "video_max_ref_audios", "video_max_ref_images", "video_max_ref_videos",
+            "video_max_text", "video_min_frames",
+        };
+        std::vector<Item> fields;
+        if (int s = children(it.node, it.path, &fields); s < 0) return s;
+        Json caps = Json::object();
+        for (const Item& f : fields) {
+            if (in(flags, f.key)) {
+                bool value = false;
+                if (int s = boolean(f, &value); s < 0) return s;
+                caps[f.key] = value;
+            } else if (in(limits, f.key)) {
+                int64_t value = 0;
+                if (int s = integer(f, f.key.find("_max_ref_") == std::string::npos ? 1 : 0,
+                                    INT64_MAX, &value); s < 0) return s;
+                caps[f.key] = value;
+            } else {
+                return fail(f.node, f.path + " is not a static capability");
+            }
+        }
+        e->capabilities = caps.empty() ? std::string() : caps.dump();
         return RAD_OK;
     }
     if (k == "priority") {

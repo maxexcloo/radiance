@@ -346,6 +346,46 @@ TEST(metrics_from_several_models_declare_each_family_once) {
 
 /* Exercise the public routes: both cards and collection reads retain the server while they
  * inspect it, but only a request for work changes its idle clock and use count. */
+TEST(model_cards_report_configured_and_cached_capabilities_without_waking_models) {
+    Fixture model;
+    DemandLog demand;
+    LoopbackFront lf;
+    Front& front = lf.front;
+    demand.wire(front);
+    const json configured = {{"video_generation", true}, {"video_max_frames", 345}};
+    front.add("test-model", {"alias"}, 100, false, {}, false, configured.dump());
+    front.add("pool", {}, 100, false, {"test-model"});
+    front.add("unknown", {}, 100, false);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+    const auto check_cold = [&](const json& expected) {
+        const auto list = client.Get("/v1/models");
+        REQUIRE(list && list->status == 200);
+        const json data = json::parse(list->body)["data"];
+        for (const char* id : {"test-model", "alias", "pool"}) {
+            const json* card = find_card(data, id);
+            REQUIRE(card);
+            CHECK_EQ(card->value("state", ""), "cold");
+            CHECK(card->contains("capabilities") && (*card)["capabilities"] == expected);
+            const auto detail = client.Get(std::string("/v1/models/") + id);
+            REQUIRE(detail && detail->status == 200);
+            const json one = json::parse(detail->body);
+            CHECK(one.contains("capabilities") && one["capabilities"] == expected);
+        }
+        const json* unknown = find_card(data, "unknown");
+        REQUIRE(unknown);
+        CHECK(!unknown->contains("capabilities"));
+        CHECK(demand.empty());
+    };
+    check_cold(configured);
+    front.attach("test-model", {"alias"}, model.srv.get());
+    REQUIRE(front.detach("test-model", 100));
+    check_cold(json::parse(model.srv->capabilities_json()));
+    const json replacement = {{"embedding", true}};
+    front.update("test-model", {"alias"}, 100, false, false, replacement.dump(), true);
+    check_cold(replacement);
+}
+
 TEST(model_discovery_does_not_restart_the_idle_clock) {
     Fixture model;
     std::atomic<bool> held_during_description{ false };
@@ -391,7 +431,7 @@ TEST(model_discovery_does_not_restart_the_idle_clock) {
     CHECK_EQ(after_work.leases, 0);
 }
 
-TEST(discovery_reports_declared_limits_while_parked_without_waking_a_model) {
+TEST(discovery_keeps_declared_limits_after_parking_and_unloading) {
     FakeImageGen image;
     image.inf.max_refs = 0;
     image.inf.max_tokens = 768;
@@ -440,7 +480,7 @@ TEST(discovery_reports_declared_limits_while_parked_without_waking_a_model) {
     front.set_parked("painter", true);
     check("parked", caps);
     front.set_parked("painter", false);
-    check("cold", nullptr);
+    check("cold", caps);
 }
 
 /* A virtual id (§8.5) is not a model: it routes to whichever member answers, refuses reads
