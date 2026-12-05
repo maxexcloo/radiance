@@ -53,6 +53,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/minimaxmusic3` | `/v1/audio/speech` | MiniMax-Music3 (BF16, 44.1 kHz stereo songs from lyrics + prompt) |
 | `arch/hunyuan3d2` | `/generate`, `/send` | Hunyuan3D-2 3D shape generation |
 | `arch/kandinsky_imagesr` | `/v1/upscales` | Kandinsky ImageSR (BF16, 1x, 2x and 4x still restoration in 1024-pixel tiles; built with `-DRAD_BUILD_IMAGESR=ON`, kernels in `plugin/imagesr_ref`) |
+| `arch/seedvr2_3b_still` | `/v1/upscales` | SeedVR2 3B (one-step still and fresh-clip restoration with AAC passthrough; built with `-DRAD_BUILD_SEEDVR2=ON` for gfx1201, kernels in `plugin/seedvr2_gfx1201`) |
 
 ## Embeddings, Rerankers & ASR
 
@@ -92,6 +93,9 @@ Convert with `rad-convert <Wan2.2-TI2V-5B-Diffusers> --recipe data/recipes/wan-2
 
 ### Kandinsky ImageSR (`kandinsky_imagesr`)
 Stage the checkpoint with `python3 tools/imagesr_prep.py <imagesr_dir> <stage_dir>` (Diffusers 0.41), which bakes each scale's timestep and output modulation, then convert with `rad-convert <stage_dir> --recipe data/recipes/kandinsky-imagesr-bf16.recipe -o kandinsky-imagesr-bf16.rad`. Serve with `tp: 1` on a build with `-DRAD_BUILD_IMAGESR=ON`.
+
+### SeedVR2 3B (`seedvr2_3b_still`)
+Convert with `python3 tools/seedvr2_prep.py seedvr2_ema_3b_fp8_e4m3fn.safetensors ema_vae_fp16.safetensors pos_emb.pt <stage_dir> -o seedvr2-3b.rad --tile-side 1024`. It checks the pinned checksums, bakes the one-step t=1000 transformer and both VAE halves, and runs `rad-convert`. `--clip-frames N` (N > 1) keeps both temporal decoder phases and enables fresh clips of up to N frames. Serve with `tp: 1` on a gfx1201 build with `-DRAD_BUILD_SEEDVR2=ON`.
 
 ### EXL3-V3 Plugins (`qwen35_exl3`, `gemma4_exl3`, out-of-tree)
 Target RDNA4 (`exl3i`, `^gfx12`) with the `mad` codebook. The EXL3-V3 kernel, quantiser and architecture plugins (`exl3i`, `exl3quant`, `qwen35_exl3`, `gemma4_exl3`) are maintained out of tree and built against an installed radiance prefix (see [`docs/PLUGIN.md`](PLUGIN.md)).

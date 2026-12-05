@@ -35,6 +35,9 @@ docker/build.sh -r <commit>            # any other commit
 docker/build.sh --target build         # stop at a stage, tagged radiance-<stage>
 ```
 
+The `Dockerfile`'s `BUILD_IMAGESR` and `BUILD_SEEDVR2` build arguments (`ON` or `OFF`, the
+default) add the opt-in restoration models' plugins.
+
 The build context is `git archive` of the commit, so the image holds only what is committed: no
 build directory, no uncommitted edit, no model file. It builds with BuildKit (`docker buildx`), which
 runs independent stages in parallel and caches each one; with `-s` only the remote machine needs
