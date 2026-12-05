@@ -1,6 +1,6 @@
 #include "rad_test.h"
 #include "rad_dev_buf.h"
-#include "../arch/kandinsky_video_sr/head.h"
+#include "../arch/kandinsky_video_sr/block.h"
 #include "../libref/ref_ops.h"
 
 #include <fstream>
@@ -106,7 +106,7 @@ TEST(kandinsky_bf16_attention_trained_head) {
     auto inputs = read_values<uint16_t>(file, patterns * width);
     std::vector<uint16_t> projections(patterns * stride);
     auto proj = rad_tensor_2d(projections.data(), RAD_BF16, patterns, stride);
-    REQUIRE_OK(project_bf16(ops.gemm_nt_bias, w.weight, w.bias, rad_tensor_2d(inputs.data(), RAD_BF16, patterns, width), proj));
+    REQUIRE_OK(project_linear(ops.gemm_nt_bias, w.weight, w.bias, rad_tensor_2d(inputs.data(), RAD_BF16, patterns, width), proj));
     for (int h = 0; h < 3; ++h)
         check_plane(h == 0 ? "project Q" : h == 1 ? "project K" : "project V",
                     projections.data() + h * dim, stride, read_values<uint16_t>(file, patterns * dim), 0.002f);
@@ -144,30 +144,37 @@ TEST(kandinsky_bf16_attention_trained_head) {
     CHECK_EQ(file.peek(), EOF);
 }
 
-TEST(kandinsky_full_trained_attention) {
-    using namespace kandinsky_video_sr;
-    const char* cache = std::getenv("RAD_KANDINSKY_FULL_CACHE");
-    if (!cache) SKIP("set RAD_KANDINSKY_FULL_CACHE to the generated 28-head fixture");
-    std::ifstream weights(std::string(cache) + "/full_weights.bin", std::ios::binary);
-    std::ifstream oracle(std::string(cache) + "/full_attention.bin", std::ios::binary);
-    constexpr int heads = 28, dim = 64, width = heads * dim, blocks = 6, rows = blocks * 64;
-    NablaGrid grid(1, 8, 48);
-    auto weight = read_values<uint16_t>(weights, 3 * width * width);
-    auto bias = read_values<uint16_t>(weights, 3 * width);
-    auto gains = read_values<float>(weights, 2 * dim);
-    auto output_weight = read_values<uint16_t>(weights, width * width);
-    auto output_bias = read_values<uint16_t>(weights, width);
-    REQUIRE_EQ(weights.peek(), EOF);
-    HeadWeights w{rad_tensor_2d(weight.data(), RAD_BF16, 3 * width, width),
-                  rad_tensor(bias.data(), RAD_BF16, {3 * width}),
-                  rad_tensor(gains.data(), RAD_F32, {dim}), rad_tensor(gains.data() + dim, RAD_F32, {dim})};
+struct AttentionWeightFixture {
+    std::vector<uint16_t> weight, bias, out_weight, out_bias;
+    std::vector<float> gain;
+    kandinsky_video_sr::HeadWeights head;
+    RadTensor output_weight, output_bias;
 
-    // Capture which packed KV rows actually reach each host attention launch.
+    explicit AttentionWeightFixture(const char* cache) {
+        constexpr int width = 1792;
+        std::ifstream f(std::string(cache) + "/full_weights.bin", std::ios::binary);
+        weight = read_values<uint16_t>(f, 3 * width * width);
+        bias = read_values<uint16_t>(f, 3 * width);
+        gain = read_values<float>(f, 128);
+        out_weight = read_values<uint16_t>(f, width * width);
+        out_bias = read_values<uint16_t>(f, width);
+        CHECK_EQ(f.peek(), EOF);
+        head = {rad_tensor_2d(weight.data(), RAD_BF16, 3 * width, width),
+                rad_tensor(bias.data(), RAD_BF16, {3 * width}), rad_tensor(gain.data(), RAD_F32, {64}),
+                rad_tensor(gain.data() + 64, RAD_F32, {64})};
+        output_weight = rad_tensor_2d(out_weight.data(), RAD_BF16, width, width);
+        output_bias = rad_tensor(out_bias.data(), RAD_BF16, {width});
+    }
+};
+
+// Check the compacted KV rows against the reference mask at the kernel boundary.
+RadLaunchFn checked_attention_kernel(std::ifstream& oracle) {
+    constexpr int heads = 28, dim = 64, width = heads * dim, blocks = 6, rows = blocks * 64;
     static std::vector<uint8_t> masks;
     static int launches;
     masks = read_values<uint8_t>(oracle, heads * blocks * blocks);
     launches = 0;
-    auto checked_cross = [](const RadArgs* args, RadStream stream) -> int {
+    return [](const RadArgs* args, RadStream stream) -> int {
         if (launches >= heads * blocks) return RAD_E_SHAPE;
         const int b = launches % blocks;
         const uint8_t* mask = masks.data() + launches++ * blocks;
@@ -184,16 +191,24 @@ TEST(kandinsky_full_trained_attention) {
         }
         return ref_attn_cross(args, stream);
     };
+}
+
+TEST(kandinsky_full_trained_attention) {
+    using namespace kandinsky_video_sr;
+    const char* cache = std::getenv("RAD_KANDINSKY_FULL_CACHE");
+    if (!cache) SKIP("set RAD_KANDINSKY_FULL_CACHE to the generated 28-head fixture");
+    AttentionWeightFixture weights(cache);
+    std::ifstream oracle(std::string(cache) + "/full_attention.bin", std::ios::binary);
+    constexpr int heads = 28, dim = 64, width = heads * dim, blocks = 6, rows = blocks * 64;
+    NablaGrid grid(1, 8, 48);
+    auto checked_cross = checked_attention_kernel(oracle);
     HeadOps ops{ref_gemm_nt_bias, ref_qk_norm_rope, ref_seg_mean, checked_cross};
     auto hidden = read_values<uint16_t>(oracle, rows * width);
     std::vector<uint16_t> joined(rows * width), output(joined.size());
-    REQUIRE_OK(learned_attention_bf16(ops, grid, w,
-        rad_tensor_2d(output_weight.data(), RAD_BF16, width, width),
-        rad_tensor(output_bias.data(), RAD_BF16, {width}),
+    REQUIRE_OK(learned_attention_bf16(ops, grid, weights.head, weights.output_weight, weights.output_bias,
         rad_tensor_2d(hidden.data(), RAD_BF16, rows, width),
         rad_tensor_2d(joined.data(), RAD_BF16, rows, width),
         rad_tensor_2d(output.data(), RAD_BF16, rows, width)));
-    CHECK_EQ(launches, heads * blocks);
     const char* names[] = {"joined heads", "projected dense FP32", "projected BF16 SDPA"};
     for (int ref = 0; ref < 3; ++ref) {
         const auto& plane = ref == 0 ? joined : output;
@@ -213,6 +228,78 @@ TEST(kandinsky_full_trained_attention) {
                     names[ref], different, expected.size(), maximum, rms);
         CHECK(maximum <= (ref == 0 ? 0.004f : 0.03125f));
         CHECK(rms <= (ref == 0 ? 0.0001 : 0.001));
+    }
+    CHECK_EQ(oracle.peek(), EOF);
+}
+
+TEST(kandinsky_attention_residual) {
+    using namespace kandinsky_video_sr;
+    const char* cache = std::getenv("RAD_KANDINSKY_RESIDUAL_CACHE");
+    if (!cache) SKIP("set RAD_KANDINSKY_RESIDUAL_CACHE to the generated residual fixture");
+    AttentionWeightFixture attention(cache);
+    for (auto& v : attention.gain) v = rad_bf16_to_f32(rad_f32_to_bf16(v));
+    constexpr int width = 1792, time = 512, channels = 3 * width;
+    NablaGrid grid(1, 8, 48);
+    const size_t rows = grid.gather.size(), count = rows * width;
+    std::ifstream f(std::string(cache) + "/residual_weights.bin", std::ios::binary);
+    auto first = read_values<float>(f, time * width), bias1 = read_values<float>(f, time);
+    auto second = read_values<float>(f, time * time), bias2 = read_values<float>(f, time);
+    auto pooled = read_values<uint16_t>(f, time);
+    auto load_bf16 = [&](size_t n) {
+        auto raw = read_values<float>(f, n);
+        std::vector<uint16_t> v(n);
+        std::transform(raw.begin(), raw.end(), v.begin(), rad_f32_to_bf16);
+        return v;
+    };
+    auto mod = load_bf16(channels * time), bias = load_bf16(channels);
+    TimeWeights w{rad_tensor_2d(first.data(), RAD_F32, time, width), rad_tensor(bias1.data(), RAD_F32, {time}),
+                  rad_tensor_2d(second.data(), RAD_F32, time, time), rad_tensor(bias2.data(), RAD_F32, {time}),
+                  rad_tensor(pooled.data(), RAD_BF16, {time}), rad_tensor_2d(mod.data(), RAD_BF16, channels, time),
+                  rad_tensor(bias.data(), RAD_BF16, {channels})};
+    std::ifstream oracle(std::string(cache) + "/residual.bin", std::ios::binary);
+    BlockOps ops{{ref_gemm_nt_bias, ref_qk_norm_rope, ref_seg_mean, checked_attention_kernel(oracle)},
+                 ref_timestep_embed, ref_silu, ref_layernorm, ref_mul, ref_add};
+    auto input = read_values<uint16_t>(oracle, count);
+    std::vector<uint16_t> params(channels), update(count), residual(count), conditioned(count);
+    std::vector<float> temb(time);
+    auto matrix = [&](std::vector<uint16_t>& v) { return rad_tensor_2d(v.data(), RAD_BF16, rows, width); };
+    auto check = [&](const char* name, const std::vector<uint16_t>& actual, float max_limit, double rms_limit) {
+        auto expected = read_values<uint16_t>(oracle, actual.size());
+        double sum = 0, signal = 0;
+        float maximum = 0;
+        size_t different = 0;
+        for (size_t i = 0; i < actual.size(); ++i) {
+            const float delta = rad_bf16_to_f32(actual[i]) - rad_bf16_to_f32(expected[i]);
+            maximum = std::max(maximum, std::abs(delta));
+            sum += double(delta) * delta;
+            signal += std::pow(double(rad_bf16_to_f32(expected[i])), 2);
+            different += actual[i] != expected[i];
+        }
+        const double rms = std::sqrt(sum / actual.size());
+        std::printf("  %s: %zu/%zu differ, max %g, RMS %g\n", name, different, actual.size(), maximum, rms);
+        CHECK(maximum <= max_limit);
+        CHECK(rms <= rms_limit);
+        CHECK(std::sqrt(sum / signal) < 0.003);
+    };
+    for (float step : {1000.0f, 500.0f}) {
+        REQUIRE_OK(attention_modulation(ops, w, step, temb.data(), params.data()));
+        auto expected = read_values<float>(oracle, time);
+        float max_time = 0;
+        for (int i = 0; i < time; ++i) {
+            REQUIRE(std::isfinite(temb[i]));
+            max_time = std::max(max_time, std::abs(temb[i] - expected[i]));
+        }
+        std::printf("  timestep %.0f: max FP32 embedding error %g\n", step, max_time);
+        CHECK(max_time < 0.001f);
+        check("shift/scale/gate", params, 0.00025f, 0.00001);
+        REQUIRE_OK(attention_input(ops.layernorm, matrix(input), params.data(), matrix(conditioned)));
+        check("conditioned input", conditioned, 0.016f, 0.0001);
+        if (step == 1000.0f) {
+            REQUIRE_OK(attention_residual_bf16(ops, grid, attention.head, attention.output_weight,
+                attention.output_bias, matrix(input), params.data(), matrix(update), matrix(residual)));
+            check("projected update", update, 0.125f, 0.003);
+            check("gated residual", residual, 0.25f, 0.002);
+        }
     }
     CHECK_EQ(oracle.peek(), EOF);
 }

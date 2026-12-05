@@ -300,7 +300,8 @@ foreach(t ${RAD_TESTS})
       RAD_REF2VA_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/data/ref2va")
   elseif(n STREQUAL kandinsky_nabla_test)
     add_executable(${n} ${t} ${CMAKE_SOURCE_DIR}/libref/ref_elementwise.cpp
-                            ${CMAKE_SOURCE_DIR}/libref/ref_attn.cpp ${CMAKE_SOURCE_DIR}/libref/ref_gemm.cpp)
+                            ${CMAKE_SOURCE_DIR}/libref/ref_attn.cpp ${CMAKE_SOURCE_DIR}/libref/ref_gemm.cpp
+                            ${CMAKE_SOURCE_DIR}/libref/ref_gen.cpp)
     target_compile_definitions(${n} PRIVATE
       RAD_KANDINSKY_GOLDEN="${CMAKE_CURRENT_SOURCE_DIR}/data/kandinsky_video_sr")
     target_compile_options(${n} PRIVATE -ffp-contract=off)

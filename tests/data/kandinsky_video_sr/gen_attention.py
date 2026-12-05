@@ -4,7 +4,9 @@ Pass the Diffusers transformer source identified by gen_golden.py. A missing
 head-zero fixture is reconstructed with under 1 MiB of range reads. Pass a cache
 directory as a second argument for the 28-head and output-projection replay
 (25 MiB of pinned ranges, all weights and generated arrays in that directory).
-Set RAD_KANDINSKY_FULL_CACHE to that directory when running kandinsky_nabla_test.
+Append --residual to generate block-zero attention residual inputs in the same cache.
+Set RAD_KANDINSKY_FULL_CACHE and RAD_KANDINSKY_RESIDUAL_CACHE to the fixture directory
+when running the corresponding cases in kandinsky_nabla_test.
 """
 import ast
 import functools
@@ -47,7 +49,8 @@ module.body = [f for f in module.body if getattr(f, "name", "") in {
 exec(compile(module, sys.argv[1], "exec"))
 
 # The cached head contains Q/K/V rows in that order, then their biases and both RMS gains.
-full = len(sys.argv) == 3
+residual = len(sys.argv) == 4 and sys.argv[3] == "--residual"
+full = len(sys.argv) == 3 or residual
 directory = Path(sys.argv[2]) if full else Path(__file__).parent
 directory.mkdir(exist_ok=True, parents=True)
 width = 1792 if full else 64
@@ -120,6 +123,11 @@ def dispatch_attention_fn(query, key, value, *, attn_mask, **kwargs):
     assert (~mask).any() and (mask & ~prior).any()
     intermediate.update(q=q, k=k, mask=mask, sdpa=bf16, joined=expected.transpose(1, 2).reshape(-1, width))
     return expected.transpose(1, 2)
+
+if residual:
+    from gen_residual import generate
+    generate(directory, read_range, source, attn, Kandinsky6SRAttnProcessor(), shape, rope, prior, intermediate)
+    sys.exit(0)
 
 with torch.no_grad():
     expected = Kandinsky6SRAttnProcessor()(attn, hidden[patterns][None], rope,

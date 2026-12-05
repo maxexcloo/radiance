@@ -14,7 +14,7 @@ struct HeadOps {
     RadLaunchFn gemm_nt_bias, qk_norm_rope, seg_mean, attn_cross;
 };
 
-inline int project_bf16(RadLaunchFn gemm_nt_bias, RadTensor weight, RadTensor bias,
+inline int project_linear(RadLaunchFn gemm_nt_bias, RadTensor weight, RadTensor bias,
                         RadTensor hidden, RadTensor output) {
     RadTensor tensors[] = {hidden, weight, bias, {}, output};
     RadParam params[] = {RAD_INT("N", weight.shape[0]), RAD_INT("K", weight.shape[1])};
@@ -75,7 +75,7 @@ inline int learned_heads_bf16(const HeadOps& ops, NablaGrid& grid, const HeadWei
     const int width = heads * 64, stride = 3 * width;
     std::vector<uint16_t> storage(size_t(rows) * stride);
     RadTensor qkv{storage.data(), RAD_BF16, 2, {rows, stride}, {stride, 1}};
-    int rc = project_bf16(ops.gemm_nt_bias, w.weight, w.bias, hidden, qkv);
+    int rc = project_linear(ops.gemm_nt_bias, w.weight, w.bias, hidden, qkv);
     if (rc != RAD_OK) return rc;
     auto pos = head_positions(grid);
     rc = normalise_rotate_head(ops.qk_norm_rope, w, qkv, pos);
@@ -109,7 +109,7 @@ inline int learned_attention_bf16(const HeadOps& ops, NablaGrid& grid, const Hea
         output.shape[0] != rows || output.shape[1] != width) return RAD_E_SHAPE;
     int rc = learned_heads_bf16(ops, grid, w, hidden, static_cast<uint16_t*>(joined_heads.data));
     if (rc != RAD_OK) return rc;
-    return project_bf16(ops.gemm_nt_bias, output_weight, output_bias, joined_heads, output);
+    return project_linear(ops.gemm_nt_bias, output_weight, output_bias, joined_heads, output);
 }
 
 }  // namespace kandinsky_video_sr
