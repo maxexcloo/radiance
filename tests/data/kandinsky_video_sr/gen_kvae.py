@@ -1,0 +1,115 @@
+"""Run the pinned RGB stem and encoder.down.0.block.0; keep weights and goldens in the cache directory."""
+import ast
+import hashlib
+import math
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import urllib.request
+
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from stage_block import rev, repo
+
+directory, vae_path, pipeline_path = map(Path, sys.argv[1:])
+directory.mkdir(parents=True, exist_ok=True)
+torch.set_num_threads(1)
+
+
+def source(path, digest):
+    text = path.read_bytes()
+    assert hashlib.sha256(text).hexdigest() == digest
+    return ast.parse(text)
+
+
+def slice_weights(name, start, size, digest):
+    path = directory / name
+    if not path.exists():
+        end = start + size - 1
+        url = f"https://huggingface.co/{repo}/resolve/{rev}/vae/diffusion_pytorch_model.safetensors"
+        req = urllib.request.Request(f"{url}?range={start}-{end}", headers={"Range": f"bytes={start}-{end}"})
+        with urllib.request.urlopen(req, timeout=30) as response:
+            assert response.status == 206 and response.headers["Content-Range"] == f"bytes {start}-{end}/6955556660"
+            data = response.read(size)
+        assert hashlib.sha256(data).hexdigest() == digest
+        path.write_bytes(data)
+    data = bytearray(path.read_bytes())
+    assert hashlib.sha256(data).hexdigest() == digest
+    return torch.frombuffer(data, dtype=torch.float32)
+
+
+tree = source(vae_path, "981f8dee3d2feb7f12ff95e0de0619849a4cc40caf60cf0bf9f5b02b840f8018")
+names = {"Kandinsky6SRSafeConv3d", "Kandinsky6SRCausalConv3d", "Kandinsky6VAERMSNorm",
+         "Kandinsky6SRSpatialNorm3D", "Kandinsky6SRResnetBlock3D"}
+tree.body = [n for n in tree.body if getattr(n, "name", "") in names or
+             (isinstance(n, ast.Assign) and n.targets[0].id == "CONV_CHUNK_ELEMENTS")]
+upstream = dict(torch=torch, nn=nn, F=F, math=math)
+exec(compile(tree, str(vae_path), "exec"), upstream)
+tree = source(pipeline_path, "8f06a45e74c75850c7b801346d07de40f516d0eb9324ebd6072e98e9618172a9")
+encode = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "encode_video")
+tree.body = [encode]
+exec(compile(tree, str(pipeline_path), "exec"), upstream)
+
+stem = upstream["Kandinsky6SRCausalConv3d"](3, 16, 3)
+block = upstream["Kandinsky6SRResnetBlock3D"](16, 16)
+
+
+def load(module, data):
+    weights = {}
+    for name, tensor in sorted(module.state_dict().items()):
+        weights[name] = data[:tensor.numel()].reshape(tensor.shape)
+        data = data[tensor.numel():]
+    assert data.numel() == 0
+    module.load_state_dict(weights)
+
+
+load(stem, slice_weights("kvae-encoder-stem.f32", 5852327220, 5248,
+                         "ade1557a965952396fda288ca00de20b658a2b00e44ccee53b776d8b01e60eef"))
+load(block, slice_weights("kvae-block0.f32", 5866488756, 55552,
+                          "7e0d63d21ba89ae0b01d0f39a9f4503ccd5c153a0fc50f950e284295116bfe05"))
+video = torch.rand(1, 3, 21, 4, 7, generator=torch.Generator().manual_seed(144)) * 2 - 1
+
+
+def write(out, tensor):
+    x = tensor.permute(0, 2, 3, 4, 1).contiguous()
+    out.write((x.view(torch.uint16) if x.dtype == torch.bfloat16 else x).numpy().tobytes())
+
+
+with torch.no_grad(), (directory / "kvae_input.bin").open("wb") as out:
+    write(out, video)
+    for dtype in (torch.float32, torch.bfloat16):
+        stem.to(dtype)
+        block.to(dtype)
+        # The identity posterior captures exactly the video passed to vae.encode.
+        identity = SimpleNamespace(dtype=dtype, config=SimpleNamespace(scaling_factor=1),
+                                   encode=lambda x, **kwargs: (SimpleNamespace(mode=lambda: x),))
+        x = upstream["encode_video"](SimpleNamespace(vae=identity), video)
+        stem_cache, block_cache = stem.make_cache(), block.make_cache()
+        stems, outputs = [], []
+        for segment in x.split([17, 4], dim=2):
+            stems.append(stem(segment, stem_cache))
+            outputs.append(block(stems[-1], block_cache))
+        joined = torch.cat(stems, dim=2)
+        result = torch.cat(outputs, dim=2)
+        whole = stem(x, stem.make_cache())
+        torch.testing.assert_close(joined, whole)
+        torch.testing.assert_close(result, block(whole, block.make_cache()))
+        reset = stem(x[:, :, 17:], stem.make_cache())
+        reset_error = (reset - stems[-1]).float().square().mean().sqrt().item()
+        assert reset_error > 0.05
+        # Hold time padding fixed and change only spatial edge padding.
+        wrong_edges = F.pad(x[:, :, :1].float(), (1, 1, 1, 1, 0, 0), mode="replicate").to(dtype)
+        wrong_edges = stem.conv(wrong_edges.expand(-1, -1, 3, -1, -1))
+        edge_error = (wrong_edges - joined[:, :, :1]).float().square().mean().sqrt().item()
+        assert edge_error > 0.05
+        print(dtype, "reset/edge control RMS", reset_error, edge_error)
+        if dtype == torch.float32:
+            rounded_fp32 = result.bfloat16()
+        else:
+            different = (result != rounded_fp32).sum().item()
+            assert different > result.numel() // 4
+            print("BF16 versus final-only rounding:", different, "/", result.numel())
+        write(out, joined)
+        write(out, result)

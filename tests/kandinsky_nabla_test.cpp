@@ -2,6 +2,7 @@
 #include "rad_dev_buf.h"
 #include "../arch/kandinsky_video_sr/indexed_block.h"
 #include "../arch/kandinsky_video_sr/output.h"
+#include "../arch/kandinsky_video_sr/kvae.h"
 #include "../libref/ref_ops.h"
 
 #include <fstream>
@@ -402,6 +403,85 @@ TEST(kandinsky_dx_projection) {
         REQUIRE(file.good());
     }
     check_residual(oracle, "DX in latent-grid order", dx, depth ? 0.25f : 0.03125f, depth ? 0.02 : 0.00025);
+    CHECK_EQ(oracle.peek(), EOF);
+}
+
+template<class T>
+void check_kvae_input(const std::vector<float>& raw, const std::vector<float>& video, std::ifstream& oracle) {
+    using namespace kandinsky_video_sr;
+    constexpr bool fp32 = std::is_same_v<T, float>;
+    constexpr int h = 4, w = 7, plane = h * w, rows = 21 * plane;
+    const auto dtype = fp32 ? RAD_F32 : RAD_BF16;
+    std::vector<T> values(raw.size());
+    std::transform(raw.begin(), raw.end(), values.begin(), [](float x) -> T {
+        if constexpr (fp32) return x;
+        return rad_f32_to_bf16(x);
+    });
+    size_t cursor = 0;
+    auto tensor = [&](std::initializer_list<int64_t> shape) {
+        auto result = rad_tensor(values.data() + cursor, dtype, shape);
+        cursor += rad_tensor_numel(&result);
+        return result;
+    };
+    auto conv = [&](int cin) {
+        auto bias = tensor({16});
+        return KvaeConv{tensor({16, cin, 3, 3, 3}), bias};
+    };
+    KvaeInputWeights weights{conv(3), conv(16), conv(16), tensor({16}), tensor({16})};
+    REQUIRE(cursor == raw.size());
+    std::vector<T> stem(rows * 16), output(rows * 16);
+    auto run = [&](std::initializer_list<int> chunks) {
+        KvaeEncoderInput<T> encoder(h, w);
+        int row = 0;
+        for (int frames : chunks) {
+            const int n = frames * plane;
+            REQUIRE_OK(encoder.run(ref_conv3d_ndhwc, ref_l2norm_chan, ref_add, weights, frames,
+                std::span(video).subspan(row * 3, n * 3), std::span(stem).subspan(row * 16, n * 16),
+                std::span(output).subspan(row * 16, n * 16)));
+            row += n;
+        }
+        REQUIRE(row == rows);
+    };
+    run({17, 4});
+    auto check = [&](const char* name, const std::vector<T>& result, float max_limit, double rms_limit) {
+        auto expected = read_values<T>(oracle, result.size());
+        if constexpr (!fp32) CHECK(result == expected);
+        auto widen = [](T x) -> float {
+            if constexpr (fp32) return x;
+            return rad_bf16_to_f32(x);
+        };
+        double sum = 0;
+        float maximum = 0;
+        for (size_t i = 0; i < result.size(); ++i) {
+            const float delta = widen(result[i]) - widen(expected[i]);
+            REQUIRE(std::isfinite(delta));
+            maximum = std::max(maximum, std::abs(delta));
+            sum += double(delta) * delta;
+        }
+        const double rms = std::sqrt(sum / result.size());
+        std::printf("  %s %s: max %g, RMS %g\n", fp32 ? "FP32" : "BF16", name, maximum, rms);
+        CHECK(maximum <= max_limit);
+        CHECK(rms <= rms_limit);
+    };
+    check("stem", stem, 1e-6f, 1e-7);
+    check("residual", output, 3e-6f, 4e-7);
+    const auto segmented_stem = stem, segmented_output = output;
+    run({1, 16, 4});
+    CHECK(stem == segmented_stem);
+    CHECK(output == segmented_output);
+}
+
+TEST(kandinsky_kvae_encoder_input) {
+    const char* cache = std::getenv("RAD_KANDINSKY_KVAE_CACHE");
+    if (!cache) SKIP("set RAD_KANDINSKY_KVAE_CACHE to the gen_kvae.py fixture directory");
+    std::ifstream first(std::string(cache) + "/kvae-encoder-stem.f32", std::ios::binary);
+    std::ifstream next(std::string(cache) + "/kvae-block0.f32", std::ios::binary);
+    auto weights = read_values<float>(first, 5248 / 4), block = read_values<float>(next, 55552 / 4);
+    weights.insert(weights.end(), block.begin(), block.end());
+    std::ifstream oracle(std::string(cache) + "/kvae_input.bin", std::ios::binary);
+    auto video = read_values<float>(oracle, 21 * 4 * 7 * 3);
+    check_kvae_input<float>(weights, video, oracle);
+    check_kvae_input<uint16_t>(weights, video, oracle);
     CHECK_EQ(oracle.peek(), EOF);
 }
 

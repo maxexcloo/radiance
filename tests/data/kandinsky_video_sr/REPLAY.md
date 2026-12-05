@@ -17,3 +17,14 @@ RAD_KANDINSKY_DX_CACHE="$CACHE" RAD_KANDINSKY_STACK_DEPTH=32 "$TEST" kandinsky_d
 ```
 
 Set `RAD_KANDINSKY_DX_OUTPUT` to a file path to retain the native output as contiguous little-endian BF16 in latent-grid order. The native runner executes indices 0 through 31 in order and releases each pack before loading the next. The oracle resumes at the pinned block-zero output in `chain.bin` and loads each subsequent original source slice by tensor name. Both paths then run the final head and compare every BF16 DX value in latent-grid order. For the bounded prefix replay, use depth 2 in both commands and omit the staging loop. The reference attention uses dense masked FP32 math on the fixture.
+
+## KVAE Encoder Input
+
+Set `VAE` to `src/diffusers/models/autoencoders/autoencoder_kandinsky6_sr.py` and `PIPELINE` to `src/diffusers/pipelines/kandinsky6/pipeline_kandinsky6_sr.py` at the same Diffusers commit. The generator checks both source hashes and the two weight ranges (60,800 payload bytes total). It exercises the trained stem and the first 16-channel residual block on a 21-frame RGB clip. The cache holds the weights and oracle outputs.
+
+```sh
+python gen_kvae.py "$CACHE" "$VAE" "$PIPELINE"
+RAD_KANDINSKY_KVAE_CACHE="$CACHE" "$TEST" kandinsky_kvae_encoder_input
+```
+
+The next contiguous range in the same VAE checkpoint, bytes `[5866544308,5866599860)`, contains `encoder.down.0.block.1`. Range `[5866599860,5866622644)` contains the first spatial downsampler, which takes 16 channels to 32 and halves height and width. The encoder then compresses time at levels 1 and 2. Its final `encoder.conv_out` projects 1,024 channels to 128 posterior moments. The pipeline takes the 64-channel mode and multiplies by `0.910344004631042`.
