@@ -2,6 +2,7 @@
 
 #include "rad_plugin.h"
 
+#include <array>
 #include <initializer_list>
 #include <span>
 #include <stdexcept>
@@ -9,6 +10,15 @@
 namespace flashvsr {
 
 using TurboBF16 = std::span<const uint16_t>;
+
+inline const std::array<uint16_t, 256>& turbo_rgb_bf16() {
+    static const auto table = [] {
+        std::array<uint16_t, 256> values{};
+        for (int i = 0; i < 256; ++i) values[i] = rad_f32_to_bf16(i / 127.5f - 1.f);
+        return values;
+    }();
+    return table;
+}
 
 struct TurboProjection {
     TurboBF16 weight, bias; // Contiguous [out, in] and [out].

@@ -46,7 +46,7 @@ public:
 
         const int h = height_ / 16, w = width_ / 16;
         const auto grid = std::size_t(h) * w;
-        const auto& normalised = rgb_bf16();
+        const auto& normalised = turbo_rgb_bf16();
         constexpr int slab = 8;
         std::vector<uint16_t> patch(slab * taps), values(slab * channels), output(2 * grid * channels);
         for (std::size_t start = 0; start < 2 * grid; start += slab) {
@@ -84,15 +84,6 @@ public:
     }
 
 private:
-    static const std::array<uint16_t, 256>& rgb_bf16() {
-        static const auto table = [] {
-            std::array<uint16_t, 256> values{};
-            for (int i = 0; i < 256; ++i) values[i] = rad_f32_to_bf16(i / 127.5f - 1.f);
-            return values;
-        }();
-        return table;
-    }
-
     int height_, width_;
     std::vector<uint8_t> history_;
 };

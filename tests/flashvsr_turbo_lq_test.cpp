@@ -1,6 +1,7 @@
 #include "rad_test.h"
 #include "plugin_loader.h"
 #include "../core/gen/flashvsr_turbo_lq.h"
+#include "../core/gen/flashvsr_turbo_decoder.h"
 
 #include <cstdlib>
 #include <memory>
@@ -115,6 +116,38 @@ TEST(lq_projection_matches_warmup_continuation_and_reset) {
         REQUIRE_EQ(entry.size(), 4u * 6 * 1536);
         for (int i = 0; i < 6; ++i)
             CHECK_EQ(rad_bf16_to_f32(entry[sites[i]]), joined[chunk][i]);
+    }
+}
+
+TEST(decoder_stem_matches_first_and_later_condition_groups) {
+    KernelPlugin plugin;
+    plugin.open_named_or_throw("libref", false);
+    const auto conv = plugin.row_or_throw("ref_conv2d_nhwc")->launch;
+    constexpr int frames = 2, h = 2, w = 3;
+    std::vector<uint16_t> initial(512 * 784 * 9), bias(512), deepen(512 * 512 * 9), latents(16 * frames * h * w);
+    for (int d = 0; d < 512; ++d) {
+        initial[((d * 784 + (d * 37) % 784) * 3 + d % 3) * 3 + (d / 3) % 3] = rad_f32_to_bf16(1.f);
+        bias[d] = rad_f32_to_bf16(d % 9 * .125f);
+        deepen[(d * 512 + (d * 13) % 512) * 9 + 4] = rad_f32_to_bf16(1.f);
+    }
+    for (int i = 0; i < int(latents.size()); ++i) latents[i] = rad_f32_to_bf16((i % 47 - 23) * .375f);
+    const TurboDecoderStemWeights weights{{initial, bias}, deepen};
+    constexpr int sites[] = {0, 549, 1208, 1633, 2288, 3132, 3614, 4466, 5384, 6020};
+    constexpr float expected[][10] = {
+        {0, 1.453125, .96875, 0, 0, .56640625, .375, .01953125, 0, .71484375},
+        {0, 1.453125, 0, .08984375, .71484375, 1.2890625, .375, .75, 0, 1.4140625}
+    };
+    for (int step = 0; step < 2; ++step) {
+        const int count = 4 * frames - (step == 0 ? 3 : 0);
+        std::vector<uint8_t> rgb(count * 8 * h * 8 * w * 3);
+        for (int t = 0; t < count; ++t)
+            for (int y = 0; y < 8 * h; ++y)
+                for (int x = 0; x < 8 * w; ++x)
+                    for (int c = 0; c < 3; ++c)
+                        rgb[((t * 8 * h + y) * 8 * w + x) * 3 + c] = uint8_t(t * 31 + y * 11 + x * 7 + c * 59);
+        const auto stem = turbo_decoder_stem(conv, weights, frames, h, w, step == 0, latents, rgb);
+        REQUIRE_EQ(stem.size(), frames * h * w * 512u);
+        for (int j = 0; j < 10; ++j) CHECK_EQ(rad_bf16_to_f32(stem[sites[j]]), expected[step][j]);
     }
 }
 
