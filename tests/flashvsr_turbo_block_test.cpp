@@ -2,6 +2,7 @@
 #include "plugin_loader.h"
 #include "../core/gen/flashvsr_turbo_block.h"
 #include "../core/gen/flashvsr_turbo_condition.h"
+#include "../core/gen/flashvsr_turbo_output.h"
 
 using namespace flashvsr;
 
@@ -106,6 +107,34 @@ TEST(turbo_prepares_one_step_time_and_text_for_all_blocks) {
     check(prepared.time_embedding, {-.2890625, .25, .0693359375, .5703125, .1748046875, .10546875});
     check(prepared.modulation, {-.0673828125, .404296875, .015625, .796875, .1953125, .2314453125});
     check(prepared.text, {-.232421875, .84375, 0, 1.1796875, -.13671875, .020263671875});
+}
+
+TEST(output_head_unpatches_and_updates_the_noisy_latents) {
+    KernelPlugin plugin;
+    plugin.open_named_or_throw("libref", false);
+    constexpr int h = 3, w = 7, rows = 4 * h * w, dim = 1536;
+    std::vector<uint16_t> x(rows * dim), noise(rows * 64), time(dim), mod(2 * dim), weight(64 * dim), bias(64);
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < dim; ++c)
+            x[r * dim + c] = rad_f32_to_bf16(((r * 13 + c * 3 + r * (c % 11)) % 79 - 39) * .0625f);
+    for (int i = 0; i < rows * 64; ++i) noise[i] = rad_f32_to_bf16((i % 23 - 11) * .125f);
+    for (int i = 0; i < dim; ++i) time[i] = rad_f32_to_bf16((i % 13 - 6) * .125f);
+    for (int i = 0; i < 2 * dim; ++i) mod[i] = rad_f32_to_bf16((i % 17 - 8) * .0625f);
+    for (int i = 0; i < 64; ++i) {
+        weight[i * dim + i * 17 % dim] = rad_f32_to_bf16((i % 7 + 1) * .25f);
+        bias[i] = rad_f32_to_bf16((i % 5 - 2) * .125f);
+    }
+    auto result = turbo_velocity(plugin.row_or_throw("ref_ln_mod")->launch,
+                                 plugin.row_or_throw("ref_gemm_nt_bias")->launch,
+                                 {{weight, bias}, mod}, time, x, h, w);
+    REQUIRE_EQ(result.size(), noise.size());
+    // Pinned OutputHead, FlashVSRDiT.unpatchify and FlowMatchInferenceScheduler.step.
+    constexpr int sites[] = {0, 1, 14, 83, 336, 592, 2893, 4492, 5375};
+    constexpr float velocity[] = {-.6171875, -.625, 1.234375, 2.578125, -.333984375, -.734375, .640625, -2.125, -.0078125};
+    constexpr float denoised[] = {-.7578125, -.625, -.859375, -2.203125, .7109375, 1.484375, .234375, 1.625, .6328125};
+    for (int i = 0; i < 9; ++i) CHECK_EQ(rad_bf16_to_f32(result[sites[i]]), velocity[i]);
+    turbo_latent_step(noise, result);
+    for (int i = 0; i < 9; ++i) CHECK_EQ(rad_bf16_to_f32(result[sites[i]]), denoised[i]);
 }
 
 RAD_TEST_MAIN()
