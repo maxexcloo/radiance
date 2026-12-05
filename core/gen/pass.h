@@ -9,6 +9,8 @@
 #pragma once
 #include "rad_core.h"
 
+#include <atomic>
+#include <functional>
 #include <vector>
 
 namespace rad {
@@ -42,11 +44,22 @@ struct IPassDriver {
     virtual int  fatal_status() const { return fatal_; }
 
     /* For /health, /stats and the dashboard. */
-    virtual int64_t queued() const = 0;
+    virtual int64_t queued() const { return pending_.load(); }
+    /* Installed before submitting work or starting the pass loop. The callback signals a
+     * change; readers can sample queued() without locking a driver from the fleet lock. */
+    void on_queue_change(std::function<void()> notify) { queue_changed_ = std::move(notify); }
     virtual int64_t running() const = 0;
 
 protected:
+    void set_pending(int64_t pending) {
+        if (pending_.exchange(pending) != pending && queue_changed_) queue_changed_();
+    }
+
     int fatal_ = RAD_OK;
+
+private:
+    std::atomic<int64_t> pending_{0};
+    std::function<void()> queue_changed_;
 };
 
 }  /* namespace gen */

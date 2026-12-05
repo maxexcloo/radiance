@@ -238,10 +238,6 @@ int RestorationDriver::done_clip() {
     return RAD_OK;
 }
 
-void RestorationDriver::set_pending(bool pending) {
-    if (pending_.exchange(pending) != pending && queue_changed_) queue_changed_();
-}
-
 int64_t RestorationDriver::running() const {
     std::lock_guard lock(mutex_);
     return !closed_ && (tiles_ || (clip_ && clip_batch_.gen));

@@ -3,11 +3,22 @@
 #include "engine_priv.h"
 #include "server/server.h"
 #include "gen/restoration_driver.h"
+#include "gen/shape_driver.h"
 #include "../core/fleet/fleet.cpp"
 #include "cpp-httplib/httplib.h"
 
 namespace rad::fleet {
 namespace {
+
+struct ShapeQueue final : server::IShapeGen {
+    gen::ShapeDriver driver;
+    const gen::ShapeGenInfo& info() const override { return driver.info(); }
+    int submit(std::unique_ptr<gen::ShapeRequest> r, std::string* why) override {
+        return driver.submit(std::move(r), why);
+    }
+    int64_t queued() const override { return driver.queued(); }
+    int64_t running() const override { return driver.running(); }
+};
 
 struct FleetActivityTestAccess {
     static void run() {
@@ -90,7 +101,8 @@ struct FleetActivityTestAccess {
         CHECK_EQ(front.activity("video").leases, 0);
         for (const auto& row : rows) CHECK(!row.contains("engine_queued"));
 
-        gen::RestorationDriver driver([&] { front.engine_queue_changed(); });
+        gen::RestorationDriver driver;
+        driver.on_queue_change([&] { front.engine_queue_changed(); });
         server::Deps deps;
         deps.restoration = &driver;
         server::Server restoration(deps, {});
@@ -111,6 +123,61 @@ struct FleetActivityTestAccess {
         });
         CHECK(depths == std::vector<int>({0, 1, 0}));
         CHECK_EQ(ticket->status(), RAD_E_CANCELLED);
+        CHECK(front.detach("video", 0));
+
+        server::Server text({}, {});
+        front.attach("video", {}, &text);
+        read_rows([&](const json& row) {
+            CHECK(!row.contains("engine_queued"));
+            return false;
+        });
+        REQUIRE(front.detach("video", 0));
+
+        struct Stream {
+            RadStream value = nullptr;
+            ~Stream() { if (value) rad_stream_destroy(value); }
+        } stream;
+        REQUIRE_EQ(rad_stream_create(&stream.value, 0), RAD_OK);
+        ShapeQueue shape;
+        Program program;
+        auto& decl = program.shape_gen;
+        decl.enc_patch = decl.enc_size = 2;
+        decl.max_lanes = 2;
+        decl.max_steps = decl.default_steps = 2;
+        decl.min_resolution = decl.default_resolution = decl.max_resolution = 8;
+        decl.max_query = 16;
+        REQUIRE_EQ(shape.driver.init(program, {{0, stream.value}}), RAD_OK);
+        shape.driver.on_queue_change([&] { front.engine_queue_changed(); });
+        server::Deps shape_deps;
+        shape_deps.shapes = &shape;
+        server::Server generator(shape_deps, {});
+        front.attach("video", {}, &generator);
+        std::shared_ptr<gen::ShapeTicket> last;
+        depths.clear();
+        read_rows([&](const json& row) {
+            depths.push_back(row.value("engine_queued", -1));
+            CHECK_EQ(row["front_waiting"], 0);
+            if (depths.size() <= 3) {
+                auto request = std::make_unique<gen::ShapeRequest>();
+                request->patches.resize(12);
+                last = request->ticket = std::make_shared<gen::ShapeTicket>();
+                std::string why;
+                CHECK_EQ(shape.submit(std::move(request), &why), RAD_OK);
+            } else if (depths.size() == 4) {
+                CHECK(shape.driver.next(0));
+                CHECK_EQ(rad_stream_sync(stream.value), RAD_OK);
+                CHECK_EQ(shape.running(), 2);
+                CHECK_EQ(shape.driver.done(), RAD_OK);
+            } else if (depths.back() == 1) {
+                last->cancel.store(true);
+                CHECK(shape.driver.next(1));
+                CHECK_EQ(rad_stream_sync(stream.value), RAD_OK);
+            } else if (depths.back() == 0) return false;
+            return true;
+        });
+        CHECK(depths == std::vector<int>({0, 1, 2, 3, 1, 0}));
+        REQUIRE(last);
+        CHECK_EQ(last->status(), RAD_E_CANCELLED);
         CHECK(front.detach("video", 0));
     }
 };

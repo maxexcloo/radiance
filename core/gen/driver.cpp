@@ -412,7 +412,7 @@ int Driver::admit_locked() {
         if (r.has_neg) in_tok += (int64_t)r.neg.tokens.size();
         r.ticket->in_tokens = in_tok;
         r.ticket->out_tokens = j.tokens * r.n;
-        j.admitted = true;
+        mark_admitted(j);
     }
     return RAD_OK;
 }

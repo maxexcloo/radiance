@@ -511,6 +511,8 @@ TEST(the_generator_admits_in_order_and_shutdown_answers_every_ticket) {
     GenFixture f;
     f.build();
     CHECK_OK(f.start());
+    std::vector<int64_t> pending;
+    f.drv.on_queue_change([&] { pending.push_back(f.drv.queued()); });
     std::string why;
     auto a = f.req(64, 64, 3), b = f.req(64, 64, 2), c = f.req(64, 64, 1);
     auto ta = a->ticket, tb = b->ticket, tc = c->ticket;
@@ -535,6 +537,7 @@ TEST(the_generator_admits_in_order_and_shutdown_answers_every_ticket) {
     }
     CHECK_EQ(f.drv.submit(f.req(64, 64), &why), (int)RAD_E_UNSUPPORTED);
     CHECK(f.drv.next(1) == nullptr);
+    CHECK(pending == std::vector<int64_t>({1, 2, 3, 2, 0}));
 }
 
 /* The joint layout (RAD_GEN_LAYOUT_JOINT_STEP): no KV group; the conditioning's prompt padded to
