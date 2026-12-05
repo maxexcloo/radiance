@@ -177,6 +177,36 @@ TEST(guarded_routes_are_the_local_operator_ones) {
     q.path = "/sessions/a/b";                              CHECK(!f.guarded_route(q));
 }
 
+TEST(listing_loras_does_not_wake_a_cold_or_failed_model) {
+    Fixture model(Fixture::Tweak{[](ServerOptions& options, Deps&) {
+        options.gen_lora_names = [] { return std::vector<std::string>{"example"}; };
+    }});
+    Front front(TransportOptions{}, 0);
+    front.add("test-model", {}, 20, false);
+    int demanded = 0;
+    front.set_demand([&](const std::string&) { ++demanded; });
+    const auto list = [&front](const std::string& path) {
+        HttpRequest q;
+        q.method = "GET";
+        q.path = path;
+        q.query["model"] = "test-model";
+        return front.forward(std::move(q));
+    };
+    for (const char* path : {"/v1/loras", "//v1/loras/"}) {
+        const auto response = list(path);
+        CHECK_EQ(response.status, 409);
+        CHECK_EQ(json::parse(response.body)["error"]["type"], "model_not_open");
+    }
+    front.fail("test-model", "failed to open", 60000);
+    CHECK_EQ(list("/v1/loras").status, 409);
+    front.attach("test-model", {}, model.srv.get());
+    const auto open = list("/v1/loras");
+    REQUIRE_EQ(open.status, 200);
+    CHECK_EQ(json::parse(open.body)["data"][0]["id"], "example");
+    CHECK_EQ(demanded, 0);
+    CHECK_EQ(front.activity("test-model").uses, 0);
+}
+
 TEST(slot_changes_do_not_bring_a_model_back_but_an_upload_does) {
     Front f(TransportOptions{}, 0);
     f.add("test-model", {}, 20, false);
@@ -346,6 +376,46 @@ TEST(metrics_from_several_models_declare_each_family_once) {
 
 /* Exercise the public routes: both cards and collection reads retain the server while they
  * inspect it, but only a request for work changes its idle clock and use count. */
+TEST(model_cards_report_configured_and_cached_capabilities_without_waking_models) {
+    Fixture model;
+    DemandLog demand;
+    LoopbackFront lf;
+    Front& front = lf.front;
+    demand.wire(front);
+    const json configured = {{"video_generation", true}, {"video_max_frames", 345}};
+    front.add("test-model", {"alias"}, 100, false, {}, false, configured.dump());
+    front.add("pool", {}, 100, false, {"test-model"});
+    front.add("unknown", {}, 100, false);
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+    const auto check_cold = [&](const json& expected) {
+        const auto list = client.Get("/v1/models");
+        REQUIRE(list && list->status == 200);
+        const json data = json::parse(list->body)["data"];
+        for (const char* id : {"test-model", "alias", "pool"}) {
+            const json* card = find_card(data, id);
+            REQUIRE(card);
+            CHECK_EQ(card->value("state", ""), "cold");
+            CHECK(card->contains("capabilities") && (*card)["capabilities"] == expected);
+            const auto detail = client.Get(std::string("/v1/models/") + id);
+            REQUIRE(detail && detail->status == 200);
+            const json one = json::parse(detail->body);
+            CHECK(one.contains("capabilities") && one["capabilities"] == expected);
+        }
+        const json* unknown = find_card(data, "unknown");
+        REQUIRE(unknown);
+        CHECK(!unknown->contains("capabilities"));
+        CHECK(demand.empty());
+    };
+    check_cold(configured);
+    front.attach("test-model", {"alias"}, model.srv.get());
+    REQUIRE(front.detach("test-model", 100));
+    check_cold(json::parse(model.srv->capabilities_json()));
+    const json replacement = {{"embedding", true}};
+    front.update("test-model", {"alias"}, 100, false, false, replacement.dump(), true);
+    check_cold(replacement);
+}
+
 TEST(model_discovery_does_not_restart_the_idle_clock) {
     Fixture model;
     std::atomic<bool> held_during_description{ false };
@@ -391,7 +461,7 @@ TEST(model_discovery_does_not_restart_the_idle_clock) {
     CHECK_EQ(after_work.leases, 0);
 }
 
-TEST(discovery_reports_declared_limits_while_parked_without_waking_a_model) {
+TEST(discovery_keeps_declared_limits_after_parking_and_unloading) {
     FakeImageGen image;
     image.inf.max_refs = 0;
     image.inf.max_tokens = 768;
@@ -440,7 +510,7 @@ TEST(discovery_reports_declared_limits_while_parked_without_waking_a_model) {
     front.set_parked("painter", true);
     check("parked", caps);
     front.set_parked("painter", false);
-    check("cold", nullptr);
+    check("cold", caps);
 }
 
 /* A virtual id (§8.5) is not a model: it routes to whichever member answers, refuses reads
