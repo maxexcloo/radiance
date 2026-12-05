@@ -1,0 +1,21 @@
+name: Restoration Image Test
+
+on:
+  push:
+    branches: [studio-restoration-hosted-test]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build & Test gfx1201 Runtime
+        shell: bash
+        run: docker/build.sh --restoration -r "$GITHUB_SHA" -j 2 -J 1 -B 2
