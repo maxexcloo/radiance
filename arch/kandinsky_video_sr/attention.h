@@ -5,13 +5,13 @@
 
 namespace kandinsky_video_sr {
 
-// q, k, v and out start at this head in [packed tokens, heads * 64] storage.
+// q, k and v start at their head in packed rows; out has its own row pitch.
 // The synchronous host attn_cross kernel consumes only the visible K/V rows.
 inline int nabla_attention_bf16(RadLaunchFn attn_cross, const NablaGrid& grid, int block,
                                 const std::vector<uint8_t>& selected, int stride,
-                                uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out) {
+                                uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, int out_stride) {
     constexpr int dim = 64, tokens = NablaGrid::tokens_per_block;
-    if (block < 0 || block >= grid.blocks() || selected.size() != size_t(grid.blocks()) || stride < dim)
+    if (block < 0 || block >= grid.blocks() || selected.size() != size_t(grid.blocks()) || stride < dim || out_stride < dim)
         return RAD_E_SHAPE;
     const auto offset = [&](int row) { return static_cast<size_t>(row) * stride; };
     const int key_rows = tokens * std::count_if(selected.begin(), selected.end(), [](uint8_t x) { return x != 0; });
@@ -37,7 +37,7 @@ inline int nabla_attention_bf16(RadLaunchFn attn_cross, const NablaGrid& grid, i
         matrix(key_rows ? keys.data() : q, key_rows, dim),
         matrix(key_rows ? values.data() : q, key_rows, dim),
         {cu, RAD_I32, 1, {2}, {1}}, {cu_k, RAD_I32, 1, {2}, {1}},
-        matrix(out + start, tokens, stride)
+        matrix(out + static_cast<size_t>(grid.cu[block]) * out_stride, tokens, out_stride)
     };
     RadParam head_dim{"head_dim", RAD_P_INT, dim};
     RadArgs args{};

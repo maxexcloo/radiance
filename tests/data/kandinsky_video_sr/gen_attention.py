@@ -1,15 +1,20 @@
-"""Regenerate attention.bin from block 0, head 0 of the pinned MIT model (under 1 MiB transferred).
+"""Regenerate attention.bin offline using head_weights.bin (block 0, head 0, LICENSE.weights).
 
-Pass the Diffusers transformer source identified by gen_golden.py.
+Pass the Diffusers transformer source identified by gen_golden.py. A missing
+weight fixture is reconstructed from the pinned model with under 1 MiB of range reads.
 """
 import ast
+import functools
 import hashlib
 import json
+import logging
 import math
 import struct
 import sys
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import torch
 from torch import Tensor, nn
@@ -34,53 +39,71 @@ source = Path(sys.argv[1]).read_bytes()
 assert hashlib.sha256(source).hexdigest() == "d8fb5449220d2a6a5722aa741290aae6950a6701c6d7db17190aebff934a5143"
 module = ast.parse(source)
 module.body = [f for f in module.body if getattr(f, "name", "") in {
-    "_local_patch", "sliding_tile_mask", "nabla_block_mask", "get_freqs", "apply_rotary", "Kandinsky6SRRoPE3D"}]
+    "_local_patch", "sliding_tile_mask", "nabla_block_mask", "get_freqs", "apply_rotary", "Kandinsky6SRRoPE3D",
+    "Kandinsky6SRAttnProcessor", "_warn_uncompiled_flex_attention"}]
 exec(compile(module, sys.argv[1], "exec"))
 
-header_size, = struct.unpack("<Q", read_range(0, 8))
-assert header_size == 60928
-header = json.loads(read_range(8, header_size))
-def tensor(name, shape, dtype):
-    item = header[f"visual_transformer_blocks.0.self_attention.{name}"]
-    start, end = item["data_offsets"]
-    assert item["shape"] == list(shape)
-    assert item["dtype"] == {torch.float32: "F32", torch.bfloat16: "BF16"}[dtype]
-    size = (end - start) * 64 // shape[0]
-    return torch.frombuffer(bytearray(read_range(8 + header_size + start, size)), dtype=dtype).reshape(64, *shape[1:])
-
-shape = (1, 8, 64)
+# The cached head contains Q/K/V rows in that order, then their biases and both RMS gains.
+weights_path = Path(__file__).with_name("head_weights.bin")
+if not weights_path.exists():
+    header_size, = struct.unpack("<Q", read_range(0, 8))
+    assert header_size == 60928
+    header = json.loads(read_range(8, header_size))
+    def tensor(name, shape, dtype):
+        item = header[f"visual_transformer_blocks.0.self_attention.{name}"]
+        start, end = item["data_offsets"]
+        assert item["shape"] == list(shape) and item["dtype"] == dtype
+        return read_range(8 + header_size + start, (end - start) * 64 // shape[0])
+    layers = ["to_query", "to_key", "to_value"]
+    weights_path.write_bytes(b"".join(
+        [tensor(f"{name}.weight", (1792, 1792), "BF16") for name in layers]
+        + [tensor(f"{name}.bias", (1792,), "BF16") for name in layers]
+        + [tensor(f"{name}_norm.weight", (64,), "F32") for name in ("query", "key")]))
+data = bytearray(weights_path.read_bytes())
+assert hashlib.sha256(data).hexdigest() == "e46084731281ac2c46cafb0b3cdd5cc48eabb10b3e1ed57431ada91444e3091c"
+weights = torch.frombuffer(data, dtype=torch.bfloat16, count=192 * 1792).reshape(3, 64, 1792)
+biases = torch.frombuffer(data, dtype=torch.bfloat16, count=192, offset=192 * 1792 * 2).reshape(3, 64)
+gains = torch.frombuffer(data, dtype=torch.float32, offset=(192 * 1792 + 192) * 2).reshape(2, 64)
+shape = (2, 8, 48)
 ids = torch.arange(math.prod(shape)).reshape(shape)
-generator = torch.Generator().manual_seed(31)
-hidden = torch.randn(32, 1792, generator=generator).bfloat16()
-patterns = (ids * 17 + ids // 8 * 13 + ids // 64) % len(hidden)
+hidden = torch.randn(32, 1792, generator=torch.Generator().manual_seed(31)).bfloat16()
+pack = _local_patch(ids, shape, (1, 8, 8)).flatten()
+patterns = (pack * 17 + pack // 8 * 13 + pack // 64) % len(hidden)
 rope = Kandinsky6SRRoPE3D((16, 24, 24))(tuple(torch.arange(n) for n in shape), (1, 2, 2))
-qkv = []
-for role in ("query", "key", "value"):
-    weight = tensor(f"to_{role}.weight", (1792, 1792), torch.bfloat16)
-    bias = tensor(f"to_{role}.bias", (1792,), torch.bfloat16)
-    projected = nn.functional.linear(hidden, weight, bias)
-    x = projected[patterns].unsqueeze(-2)
-    if role != "value":
-        norm = tensor(f"{role}_norm.weight", (64,), torch.float32)
-        x = nn.functional.rms_norm(x.float(), (64,), norm).bfloat16()
-        x = apply_rotary(x, rope)
-    qkv.append(_local_patch(x, shape, (1, 8, 8)).reshape(1, 1, -1, 64))
-q, k, v = qkv
-prior = sliding_tile_mask(1, 1, 8, (11, 7, 7), torch.device("cpu"))
-mask = nabla_block_mask(q, k, prior, thr=0.8).to_dense().bool()
-visible = mask.repeat_interleave(64, -1).repeat_interleave(64, -2)
-scores = q.float() @ k.float().transpose(-1, -2) / 8
-def attention(scores):
-    return (scores.softmax(-1) @ v.float()).bfloat16()
+rope = _local_patch(rope, shape, (1, 8, 8)).reshape(1, -1, 1, 32, 2, 2)
+prior = sliding_tile_mask(shape[0], shape[1] // 8, shape[2] // 8, (11, 7, 7), torch.device("cpu"))
 
-expected = attention(scores.masked_fill(~visible, -math.inf))
-assert (~mask).any() and (mask & ~prior).any()
-print("mask", mask.flatten(0, 1).int(), "unmasked max delta", (attention(scores) - expected).abs().max().item())
-with sdpa_kernel(SDPBackend.MATH):
-    bf16 = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=visible)
-    empty = nn.functional.scaled_dot_product_attention(q[:, :, :64], k, v, attn_mask=visible[:, :, :64] & False)
-assert torch.count_nonzero(empty) == 0
-print("BF16 SDPA vs rounded FP32 max delta", (bf16 - expected).abs().max().item())
+attn = SimpleNamespace(num_heads=1, out_layer=nn.Identity())
+intermediate = {}
+for i, role in enumerate(("query", "key", "value")):
+    linear = nn.Linear(1792, 64, dtype=torch.bfloat16)
+    linear.load_state_dict({"weight": weights[i], "bias": biases[i]})
+    setattr(attn, "to_" + role, linear)
+    linear.register_forward_hook(lambda _, args, x, name=role: intermediate.__setitem__(name, x))
+    if i < 2:
+        norm = nn.RMSNorm(64, dtype=torch.float32)
+        norm.load_state_dict({"weight": gains[i]})
+        setattr(attn, role + "_norm", norm)
+        norm.register_forward_hook(lambda _, args, x, name=role: intermediate.__setitem__(name + "_norm", x.bfloat16()))
+
+# Use the released processor, replacing only the Flex backend with dense masked math.
+logger = logging.getLogger(__name__)
+AttentionBackendName = SimpleNamespace(FLEX="flex")
+def dispatch_attention_fn(query, key, value, *, attn_mask, **kwargs):
+    q, k, v = (x.transpose(1, 2) for x in (query, key, value))
+    mask = attn_mask.to_dense().bool()
+    visible = mask.repeat_interleave(64, -1).repeat_interleave(64, -2)
+    scores = q.float() @ k.float().transpose(-1, -2) / 8
+    expected = (scores.masked_fill(~visible, -math.inf).softmax(-1) @ v.float()).bfloat16()
+    with sdpa_kernel(SDPBackend.MATH):
+        bf16 = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=visible)
+    assert (~mask).any() and (mask & ~prior).any()
+    intermediate.update(q=q, k=k, mask=mask, sdpa=bf16)
+    return expected.transpose(1, 2)
+
+with torch.no_grad():
+    expected = Kandinsky6SRAttnProcessor()(attn, hidden[patterns][None], rope,
+                                           {"sta_mask": prior, "threshold": 0.8})
 
 # For this ten-way tie the CPU reference sorts in key order. Longer ties can
 # be permuted by Torch's default unstable sort.
@@ -90,6 +113,9 @@ edge = nabla_block_mask(ties, ties, sta, thr=0.8).to_dense()[0, 0, -1]
 assert edge.tolist() == [0] + [1] * 9
 
 with Path(__file__).with_name("attention.bin").open("wb") as out:
-    out.write(mask.byte().numpy().tobytes())
-    for array in (*qkv, expected, bf16):
+    out.write(intermediate["mask"].byte().numpy().tobytes())
+    first = torch.stack([(patterns == i).nonzero()[0, 0] for i in range(len(hidden))])
+    unique = [intermediate[name].reshape(-1, 64)[first] for name in
+              ("query", "key", "value", "query_norm", "key_norm")]
+    for array in (hidden, *unique, intermediate["q"], intermediate["k"], expected, intermediate["sdpa"]):
         out.write(array.contiguous().view(torch.uint16).numpy().astype("<u2").tobytes())
