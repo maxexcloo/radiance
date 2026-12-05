@@ -1082,6 +1082,9 @@ HttpResponse Front::models(const HttpRequest& q) {
                  * member's rewritten answer below does the same); a plain card keeps its id. */
                 json card = {{"id", isv ? id : r->name}, {"object", "model"}, {"owned_by", "radiance"},
                              {"state", rt ? state_name(rt->state) : state_name(State::Cold)}};
+                if (rt && rt->state == State::Parked && !rt->caps.empty() &&
+                    id.find(':') == std::string::npos)
+                    card["capabilities"] = json::parse(rt->caps);
                 if (isv) {
                     card["virtual"] = true;
                     if (rt) card["routes_to"] = rt->name;
@@ -1112,7 +1115,7 @@ HttpResponse Front::models(const HttpRequest& q) {
         return resp;
     }
     struct Row { Entry* e; std::shared_ptr<void> hold; std::string name; std::vector<std::string> aliases;
-                 State st; bool virt = false; std::string routes; };
+                 State st; bool virt = false; std::string routes, caps; };
     std::vector<Row> rows;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1125,10 +1128,13 @@ HttpResponse Front::models(const HttpRequest& q) {
                 if (Entry* t = routed_locked(p.get())) {
                     r.st = t->state;
                     r.routes = t->name;
+                    if (t->state == State::Open || t->state == State::Parked) r.caps = t->caps;
                 } else
                     r.st = State::Cold;
             } else if (p->state == State::Open)
                 r.hold = lease_quiet(p.get());
+            else if (p->state == State::Parked)
+                r.caps = p->caps;
             rows.push_back(std::move(r));
         }
     }
@@ -1161,6 +1167,7 @@ HttpResponse Front::models(const HttpRequest& q) {
             const bool own = card.value("id", "") == row.name;
             if (own) {
                 card["state"] = state_name(row.st);
+                if (!row.caps.empty()) card["capabilities"] = json::parse(row.caps);
                 if (row.virt) {
                     card["virtual"] = true;
                     if (!row.routes.empty()) card["routes_to"] = row.routes;
