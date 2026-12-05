@@ -1,7 +1,10 @@
 """Regenerate attention.bin offline using head_weights.bin (block 0, head 0, LICENSE.weights).
 
 Pass the Diffusers transformer source identified by gen_golden.py. A missing
-weight fixture is reconstructed from the pinned model with under 1 MiB of range reads.
+head-zero fixture is reconstructed with under 1 MiB of range reads. Pass a cache
+directory as a second argument for the 28-head and output-projection replay
+(25 MiB of pinned ranges, all weights and generated arrays in that directory).
+Set RAD_KANDINSKY_FULL_CACHE to that directory when running kandinsky_nabla_test.
 """
 import ast
 import functools
@@ -44,39 +47,56 @@ module.body = [f for f in module.body if getattr(f, "name", "") in {
 exec(compile(module, sys.argv[1], "exec"))
 
 # The cached head contains Q/K/V rows in that order, then their biases and both RMS gains.
-weights_path = Path(__file__).with_name("head_weights.bin")
+full = len(sys.argv) == 3
+directory = Path(sys.argv[2]) if full else Path(__file__).parent
+directory.mkdir(exist_ok=True, parents=True)
+width = 1792 if full else 64
+weights_path = directory / ("full_weights.bin" if full else "head_weights.bin")
 if not weights_path.exists():
     header_size, = struct.unpack("<Q", read_range(0, 8))
     assert header_size == 60928
     header = json.loads(read_range(8, header_size))
-    def tensor(name, shape, dtype):
+    def tensor(name, shape, dtype, rows):
         item = header[f"visual_transformer_blocks.0.self_attention.{name}"]
         start, end = item["data_offsets"]
         assert item["shape"] == list(shape) and item["dtype"] == dtype
-        return read_range(8 + header_size + start, (end - start) * 64 // shape[0])
+        return read_range(8 + header_size + start, (end - start) * rows // shape[0])
     layers = ["to_query", "to_key", "to_value"]
-    weights_path.write_bytes(b"".join(
-        [tensor(f"{name}.weight", (1792, 1792), "BF16") for name in layers]
-        + [tensor(f"{name}.bias", (1792,), "BF16") for name in layers]
-        + [tensor(f"{name}_norm.weight", (64,), "F32") for name in ("query", "key")]))
+    parts = ([tensor(f"{name}.weight", (1792, 1792), "BF16", width) for name in layers]
+             + [tensor(f"{name}.bias", (1792,), "BF16", width) for name in layers]
+             + [tensor(f"{name}_norm.weight", (64,), "F32", 64) for name in ("query", "key")])
+    if full:
+        parts += [tensor("out_layer.weight", (1792, 1792), "BF16", width),
+                  tensor("out_layer.bias", (1792,), "BF16", width)]
+    weights_path.write_bytes(b"".join(parts))
 data = bytearray(weights_path.read_bytes())
-assert hashlib.sha256(data).hexdigest() == "e46084731281ac2c46cafb0b3cdd5cc48eabb10b3e1ed57431ada91444e3091c"
-weights = torch.frombuffer(data, dtype=torch.bfloat16, count=192 * 1792).reshape(3, 64, 1792)
-biases = torch.frombuffer(data, dtype=torch.bfloat16, count=192, offset=192 * 1792 * 2).reshape(3, 64)
-gains = torch.frombuffer(data, dtype=torch.float32, offset=(192 * 1792 + 192) * 2).reshape(2, 64)
-shape = (2, 8, 48)
+expected_hash = ("4686f4430dd8959ff23106470fa5d19dec78e07f9da75dfcec361b8781e958fb" if full else
+                 "e46084731281ac2c46cafb0b3cdd5cc48eabb10b3e1ed57431ada91444e3091c")
+assert hashlib.sha256(data).hexdigest() == expected_hash
+wcount = 3 * width * 1792
+weights = torch.frombuffer(data, dtype=torch.bfloat16, count=wcount).reshape(3, width, 1792)
+biases = torch.frombuffer(data, dtype=torch.bfloat16, count=3 * width, offset=wcount * 2).reshape(3, width)
+gain_offset = (wcount + 3 * width) * 2
+gains = torch.frombuffer(data, dtype=torch.float32, offset=gain_offset, count=128).reshape(2, 64)
+shape = (1, 8, 48) if full else (2, 8, 48)
 ids = torch.arange(math.prod(shape)).reshape(shape)
 hidden = torch.randn(32, 1792, generator=torch.Generator().manual_seed(31)).bfloat16()
 pack = _local_patch(ids, shape, (1, 8, 8)).flatten()
 patterns = (pack * 17 + pack // 8 * 13 + pack // 64) % len(hidden)
+if full:
+    patterns = ((torch.arange(len(pack)) // 64) * 5 + pack % 5) % len(hidden)
 rope = Kandinsky6SRRoPE3D((16, 24, 24))(tuple(torch.arange(n) for n in shape), (1, 2, 2))
 rope = _local_patch(rope, shape, (1, 8, 8)).reshape(1, -1, 1, 32, 2, 2)
 prior = sliding_tile_mask(shape[0], shape[1] // 8, shape[2] // 8, (11, 7, 7), torch.device("cpu"))
 
-attn = SimpleNamespace(num_heads=1, out_layer=nn.Identity())
+attn = SimpleNamespace(num_heads=width // 64, out_layer=nn.Identity())
+if full:
+    output = torch.frombuffer(data, dtype=torch.bfloat16, offset=gain_offset + 128 * 4)
+    attn.out_layer = nn.Linear(width, width, dtype=torch.bfloat16)
+    attn.out_layer.load_state_dict({"weight": output[:-width].reshape(width, width), "bias": output[-width:]})
 intermediate = {}
 for i, role in enumerate(("query", "key", "value")):
-    linear = nn.Linear(1792, 64, dtype=torch.bfloat16)
+    linear = nn.Linear(1792, width, dtype=torch.bfloat16)
     linear.load_state_dict({"weight": weights[i], "bias": biases[i]})
     setattr(attn, "to_" + role, linear)
     linear.register_forward_hook(lambda _, args, x, name=role: intermediate.__setitem__(name, x))
@@ -98,12 +118,25 @@ def dispatch_attention_fn(query, key, value, *, attn_mask, **kwargs):
     with sdpa_kernel(SDPBackend.MATH):
         bf16 = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=visible)
     assert (~mask).any() and (mask & ~prior).any()
-    intermediate.update(q=q, k=k, mask=mask, sdpa=bf16)
+    intermediate.update(q=q, k=k, mask=mask, sdpa=bf16, joined=expected.transpose(1, 2).reshape(-1, width))
     return expected.transpose(1, 2)
 
 with torch.no_grad():
     expected = Kandinsky6SRAttnProcessor()(attn, hidden[patterns][None], rope,
                                            {"sta_mask": prior, "threshold": 0.8})
+
+if full:
+    mask = intermediate["mask"]
+    assert mask.view(28, -1).unique(dim=0).size(0) > 1
+    with torch.no_grad():
+        sdpa_out = attn.out_layer(intermediate["sdpa"].transpose(1, 2).reshape(-1, width))
+    with (directory / "full_attention.bin").open("wb") as out:
+        out.write(mask.byte().numpy().tobytes())
+        for array in (hidden[patterns], intermediate["joined"], expected, sdpa_out):
+            out.write(array.contiguous().view(torch.uint16).numpy().astype("<u2").tobytes())
+    print(f"{mask.sum().item()}/{mask.numel()} directed block pairs, "
+          f"{mask.view(28, -1).unique(dim=0).size(0)} distinct head masks")
+    sys.exit(0)
 
 # For this ten-way tie the CPU reference sorts in key order. Longer ties can
 # be permuted by Torch's default unstable sort.
