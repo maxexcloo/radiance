@@ -52,6 +52,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -148,7 +149,7 @@ public:
      * the model is Cold. */
     bool detach(const std::string& name, int wait_ms);
 
-    Activity activity(const std::string& name) const;
+    Activity activity(const std::string& name, std::optional<int64_t>* engine_queued = nullptr) const;
     /* The leases a model's name now holds under the name `name:adapter` (the tail a request put
      * after the colon). 0 when nothing runs under that suffix and 0 for a model that serves no
      * adapter of that name: the Front counts names, and an unasked name has none. */
@@ -216,6 +217,7 @@ public:
 
 private:
     struct Entry {
+        std::optional<int64_t> engine_queued() const;
         std::string              name;
         std::vector<std::string> aliases;
         Server*                  server = nullptr;

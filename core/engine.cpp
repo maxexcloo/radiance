@@ -2934,8 +2934,10 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
         img_gen_ = d.get();
         gen_ = std::move(d);
         RAD_TRY(rad_dev_set(ranks_[0]->device));
-    } else
-    RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+    } else {
+        RAD_TRY(sched_.init(ranks_[0]->program, cfg_, kv_iface_.get(), pc_iface_.get(), rio, &geo_));
+        if (front_) sched_.on_queue_change([front = front_] { front->engine_queue_changed(); });
+    }
     if (gen_ && front_)
         gen_->on_queue_change([front = front_] { front->engine_queue_changed(); });
     /* The smallest step the prefill stager overlaps. A chunk held back for other work

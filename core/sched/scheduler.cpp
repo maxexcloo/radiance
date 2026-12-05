@@ -477,6 +477,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     max_in_flight_.store(cfg.max_seqs, std::memory_order_relaxed);
     hit_blocks_.resize(prog.kv_groups.size());
     for (auto& v : hit_blocks_) v.reserve(64);
+    queued_.store(0, std::memory_order_relaxed);
     return RAD_OK;
 }
 
@@ -490,13 +491,24 @@ void Scheduler::fini() {
     by_id_.clear();
     running_.clear();
     waiting_.clear();
+    queue_changed_ = {};
+    queued_.store(-1, std::memory_order_relaxed);
+}
+
+Scheduler::QueueUpdate::~QueueUpdate() {
+    const int64_t depth = (int64_t)scheduler.waiting_.size();
+    const int64_t previous = scheduler.queued();
+    if (previous < 0 || previous == depth) return;
+    scheduler.queued_.store(depth, std::memory_order_relaxed);
+    lock.unlock();
+    if (scheduler.queue_changed_) scheduler.queue_changed_();
 }
 
 /* ------------------------------------------------------------------ arrival */
 int Scheduler::add(std::unique_ptr<Request> r) {
     int rc;
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        QueueUpdate update(*this);
         rc = add_locked(std::move(r));
     }
     wake();
@@ -508,7 +520,7 @@ int Scheduler::add(std::unique_ptr<Request> r) {
  * tie-level rounding) would vary between identical runs. */
 void Scheduler::add_all(std::unique_ptr<Request>* rs, size_t n, int* rc) {
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        QueueUpdate update(*this);
         for (size_t i = 0; i < n; ++i) rc[i] = add_locked(std::move(rs[i]));
     }
     wake();
@@ -824,7 +836,7 @@ int64_t Scheduler::evict_prefix_until(const std::function<bool()>& enough) {
 }
 
 int Scheduler::preempt_until(const std::function<bool()>& enough) {
-    std::lock_guard<std::mutex> lk(mu_);
+    QueueUpdate update(*this);
     int n = 0;
     while (!running_.empty() && !enough()) {
         preempt_back();
@@ -1018,7 +1030,7 @@ void Scheduler::reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_
 }
 
 int Scheduler::fail_prefilling(const char* why) {
-    std::lock_guard<std::mutex> lk(mu_);
+    QueueUpdate update(*this);
     /* The sink keeps this pointer past the call (Sink::why_). */
     stream_why_ = why ? why : "kv streaming overflow";
     why = stream_why_.c_str();
@@ -1056,7 +1068,7 @@ int Scheduler::fail_prefilling(const char* why) {
 }
 
 int Scheduler::cancel(uint64_t id) {
-    std::lock_guard<std::mutex> lk(mu_);
+    QueueUpdate update(*this);
     auto it = by_id_.find(id);
     if (it == by_id_.end()) return RAD_E_NOTFOUND;
     SchedReq& s = *reqs_[(size_t)it->second];
@@ -1149,7 +1161,7 @@ void Scheduler::release_deferred() {
 }
 
 void Scheduler::shutdown(const char* reason, int status) {
-    std::lock_guard<std::mutex> lk(mu_);
+    QueueUpdate update(*this);
     closed_ = true;
     closed_reason_ = reason ? reason : "the engine has stopped";
     closed_status_ = status < 0 ? status : RAD_E_STATE;
@@ -2317,7 +2329,7 @@ bool Scheduler::preempt_wait_overdue(const SchedReq& s) const {
 /* ------------------------------------------------------------------ the step */
 const RadBatch* Scheduler::step(int* status) {
     if (status) *status = RAD_OK;
-    std::lock_guard<std::mutex> lk(mu_);
+    QueueUpdate update(*this);
     /* A cycle opens here, so its head depth is chosen here (scheduler.h, draft_cycle). */
     draft_cycle();
 
@@ -3424,7 +3436,7 @@ void Scheduler::promote_next() {
  * StepSlot cards, prefix-cache publications) may still be read by those passes, and is reused only
  * by work the engine issues after waiting for step_end_. */
 int Scheduler::commit(StepResult& res) {
-    std::lock_guard<std::mutex> lk(mu_);
+    QueueUpdate update(*this);
     if (!step_open_) return RAD_E_STATE;
     /* The step's tokens are pushed at one time (Sink::push). */
     const int64_t pushed_ns = server::sink_now_ns();
