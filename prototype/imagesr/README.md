@@ -62,6 +62,9 @@ The default scale is 1. The result is PNG.
 
 Send one `Idempotency-Key` per job to retry a submission. Poll
 `GET /v1/upscales/{id}` and fetch `GET /v1/upscales/{id}/content` once it
-completes. `DELETE /v1/upscales/{id}` requests cancellation or removes a
+completes. For SSE, use `GET /v1/upscales/{id}?stream=true`. Each
+`upscale.updated` event carries the latest status object. The stream ends on
+completion, failure or cancellation. Disconnecting leaves the job running.
+`DELETE /v1/upscales/{id}` requests cancellation or removes a
 finished job. Completed results are retained for up to ten minutes, within
 the job cache limit.
