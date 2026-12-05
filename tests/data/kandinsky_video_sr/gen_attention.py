@@ -18,7 +18,6 @@ import logging
 import math
 import struct
 import sys
-import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -28,18 +27,7 @@ from torch import Tensor, nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import BlockMask
 
-repo = "kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers"
-rev = "97dec7ebe8b617aecbaac1938d265c7b6cdb35a3"
-url = f"https://huggingface.co/{repo}/resolve/{rev}/transformer/diffusion_pytorch_model.safetensors"
-
-def read_range(start, size):
-    end = start + size - 1
-    req = urllib.request.Request(f"{url}?range={start}-{end}", headers={"Range": f"bytes={start}-{end}"})
-    with urllib.request.urlopen(req, timeout=30) as response:
-        assert response.status == 206 and response.headers["Content-Range"] == f"bytes {start}-{end}/3187645192"
-        data = response.read(size)
-        assert len(data) == size
-        return data
+from stage_block import read_range
 
 torch.set_num_threads(1)
 source = Path(sys.argv[1]).read_bytes()
@@ -51,13 +39,38 @@ module.body = [f for f in module.body if getattr(f, "name", "") in {
 exec(compile(module, sys.argv[1], "exec"))
 
 # The cached head contains Q/K/V rows in that order, then their biases and both RMS gains.
+dx = sys.argv[3:] == ["--dx"]
+stack = len(sys.argv) == 5 and sys.argv[3] == "--stack"
 chain = sys.argv[3:] == ["--chain"]
 complete = chain or sys.argv[3:] == ["--block"]
 residual = complete or sys.argv[3:] == ["--residual"]
-full = len(sys.argv) == 3 or residual
+full = len(sys.argv) == 3 or residual or dx or stack
 directory = Path(sys.argv[2]) if full else Path(__file__).parent
 directory.mkdir(exist_ok=True, parents=True)
 width = 1792 if full else 64
+intermediate = {}
+# Use the released processor, replacing only the Flex backend with dense masked math.
+logger = logging.getLogger(__name__)
+AttentionBackendName = SimpleNamespace(FLEX="flex")
+def dispatch_attention_fn(query, key, value, *, attn_mask, **kwargs):
+    q, k, v = (x.transpose(1, 2) for x in (query, key, value))
+    mask = attn_mask.to_dense().bool()
+    visible = mask.repeat_interleave(64, -1).repeat_interleave(64, -2)
+    scores = q.float() @ k.float().transpose(-1, -2) / 8
+    expected = (scores.masked_fill(~visible, -math.inf).softmax(-1) @ v.float()).bfloat16()
+    if stack:
+        return expected.transpose(1, 2)
+    with sdpa_kernel(SDPBackend.MATH):
+        bf16 = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=visible)
+    assert (~mask).any() and (mask & ~prior).any()
+    intermediate.update(q=q, k=k, mask=mask, sdpa=bf16, joined=expected.transpose(1, 2).reshape(-1, width))
+    return expected.transpose(1, 2)
+
+if dx or stack:
+    from gen_dx import generate
+    generate(directory, source, globals(), int(sys.argv[4]) if stack else 0)
+    sys.exit(0)
+
 weights_path = directory / ("full_weights.bin" if full else "head_weights.bin")
 if not weights_path.exists():
     header_size, = struct.unpack("<Q", read_range(0, 8))
@@ -101,7 +114,6 @@ if full:
     output = torch.frombuffer(data, dtype=torch.bfloat16, offset=gain_offset + 128 * 4)
     attn.out_layer = nn.Linear(width, width, dtype=torch.bfloat16)
     attn.out_layer.load_state_dict({"weight": output[:-width].reshape(width, width), "bias": output[-width:]})
-intermediate = {}
 for i, role in enumerate(("query", "key", "value")):
     linear = nn.Linear(1792, width, dtype=torch.bfloat16)
     linear.load_state_dict({"weight": weights[i], "bias": biases[i]})
@@ -112,21 +124,6 @@ for i, role in enumerate(("query", "key", "value")):
         norm.load_state_dict({"weight": gains[i]})
         setattr(attn, role + "_norm", norm)
         norm.register_forward_hook(lambda _, args, x, name=role: intermediate.__setitem__(name + "_norm", x.bfloat16()))
-
-# Use the released processor, replacing only the Flex backend with dense masked math.
-logger = logging.getLogger(__name__)
-AttentionBackendName = SimpleNamespace(FLEX="flex")
-def dispatch_attention_fn(query, key, value, *, attn_mask, **kwargs):
-    q, k, v = (x.transpose(1, 2) for x in (query, key, value))
-    mask = attn_mask.to_dense().bool()
-    visible = mask.repeat_interleave(64, -1).repeat_interleave(64, -2)
-    scores = q.float() @ k.float().transpose(-1, -2) / 8
-    expected = (scores.masked_fill(~visible, -math.inf).softmax(-1) @ v.float()).bfloat16()
-    with sdpa_kernel(SDPBackend.MATH):
-        bf16 = nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=visible)
-    assert (~mask).any() and (mask & ~prior).any()
-    intermediate.update(q=q, k=k, mask=mask, sdpa=bf16, joined=expected.transpose(1, 2).reshape(-1, width))
-    return expected.transpose(1, 2)
 
 if residual:
     from gen_residual import generate

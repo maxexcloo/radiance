@@ -1,0 +1,19 @@
+# Kandinsky DX Replay
+
+Run from this directory with the CPU Torch and Diffusers reference environment active. Set `SRC` to `transformer_kandinsky6_sr.py` from Diffusers commit `95f9b8925c34469ccac829866d7ad4e3fca1bd89`, `CACHE` to a local weight cache, and `TEST` to the built `kandinsky_nabla_test` executable. The generator verifies the transformer source hash.
+
+```sh
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+python gen_attention.py "$SRC" "$CACHE" --dx
+RAD_KANDINSKY_DX_CACHE="$CACHE" "$TEST" kandinsky_dx_projection
+```
+
+The full-stack replay starts from the 384-token patch-embedding fixture. Generate its block-zero and block-one packs with `--chain` once. Stage each additional block explicitly. Each staging call reads two contiguous payload ranges totalling 99,148,288 bytes from the pinned checkpoint and writes an 88,116,480-byte BF16 pack. Keep the source slices for the independent PyTorch replay. Staging indices 2–31 requires approximately 2.97 GB of additional checkpoint transfers and 5.62 GB of cache space.
+
+```sh
+python gen_attention.py "$SRC" "$CACHE" --chain
+(set -e; for i in $(seq 2 31); do python stage_block.py "$CACHE" "$i"; done) && python gen_attention.py "$SRC" "$CACHE" --stack 32
+RAD_KANDINSKY_DX_CACHE="$CACHE" RAD_KANDINSKY_STACK_DEPTH=32 "$TEST" kandinsky_dx_projection
+```
+
+The native runner executes indices 0 through 31 in order and releases each pack before loading the next. The oracle resumes at the pinned block-zero output in `chain.bin` and loads each subsequent original source slice by tensor name. Both paths then run the final head and compare every BF16 DX value in latent-grid order. For the bounded prefix replay, use depth 2 in both commands and omit the staging loop. The reference attention uses dense masked FP32 math on the fixture.

@@ -153,7 +153,7 @@ def generate(directory, read_range, source, attn, processor, shape, rope, prior,
                         out.write(value.contiguous().view(torch.uint16).numpy().tobytes())
                 if chain:
                     import gen_chain
-                    gen_chain.generate(directory, read_range, source, upstream, processor, attn, mod, ff,
+                    gen_chain.generate(directory, source, upstream, processor, attn, mod, ff,
                                        packed, temb, output, rope, prior, intermediate)
             control = captured["conditioned"]
         else:

@@ -46,4 +46,14 @@ inline int run_indexed_block(const BlockOps& ops, NablaGrid& grid, const std::st
     return feed_forward_residual_bf16(ops, residual, params + 3 * width, up, down, output);
 }
 
+inline int run_visual_blocks(const BlockOps& ops, NablaGrid& grid, const std::string& directory, int depth,
+                             const float* time_embedding, RadTensor state) {
+    if (depth < 1 || depth > 32) return RAD_E_INVAL;
+    for (int index = 0; index < depth; ++index) {
+        int rc = run_indexed_block(ops, grid, directory, index, time_embedding, state, state);
+        if (rc != RAD_OK) return rc;
+    }
+    return RAD_OK;
+}
+
 }  // namespace kandinsky_video_sr

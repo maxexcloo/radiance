@@ -1,6 +1,7 @@
 #include "rad_test.h"
 #include "rad_dev_buf.h"
 #include "../arch/kandinsky_video_sr/indexed_block.h"
+#include "../arch/kandinsky_video_sr/output.h"
 #include "../libref/ref_ops.h"
 
 #include <fstream>
@@ -364,6 +365,37 @@ TEST(kandinsky_two_indexed_blocks) {
         check_residual(oracle, index ? "chained block one" : "indexed block zero", hidden,
                        index ? 1.0f : 0.25f, index ? 0.016 : 0.004);
     }
+    CHECK_EQ(oracle.peek(), EOF);
+}
+
+TEST(kandinsky_dx_projection) {
+    using namespace kandinsky_video_sr;
+    const char* cache = std::getenv("RAD_KANDINSKY_DX_CACHE");
+    if (!cache) SKIP("set RAD_KANDINSKY_DX_CACHE to the generated DX fixture");
+    const char* depth_env = std::getenv("RAD_KANDINSKY_STACK_DEPTH");
+    const int depth = depth_env ? std::stoi(depth_env) : 0;
+    REQUIRE(depth == 0 || (depth >= 2 && depth <= 32));
+    std::ifstream oracle(std::string(cache) + "/dx_" + std::to_string(depth) + ".bin", std::ios::binary);
+    auto shape = read_values<int32_t>(oracle, 3);
+    NablaGrid grid(shape[0], shape[1], shape[2]);
+    const int64_t rows = grid.gather.size();
+    auto input = read_values<uint16_t>(oracle, rows * 1792);
+    auto temb = read_values<float>(oracle, 512);
+    BlockOps ops{{ref_gemm_nt_bias, ref_qk_norm_rope, ref_seg_mean, ref_attn_cross},
+                 ref_timestep_embed, ref_silu, ref_layernorm, ref_mul, ref_add, ref_gelu};
+    auto state = rad_tensor_2d(input.data(), RAD_BF16, rows, 1792);
+    if (depth) REQUIRE_OK(run_visual_blocks(ops, grid, cache, depth, temb.data(), state));
+
+    std::ifstream f(std::string(cache) + "/dx_weights.bin", std::ios::binary);
+    auto modulation = read_values<float>(f, 3584 * 512), mod_bias = read_values<float>(f, 3584);
+    auto projection = read_values<uint16_t>(f, 640 * 1792), bias = read_values<uint16_t>(f, 640);
+    REQUIRE(f.peek() == EOF);
+    DxWeights weights{rad_tensor_2d(modulation.data(), RAD_F32, 3584, 512), rad_tensor(mod_bias.data(), RAD_F32, {3584}),
+                      rad_tensor_2d(projection.data(), RAD_BF16, 640, 1792), rad_tensor(bias.data(), RAD_BF16, {640})};
+    std::vector<uint16_t> dx(rows * 640);
+    auto output = rad_tensor(dx.data(), RAD_BF16, {1, shape[0], shape[1], shape[2], 640});
+    REQUIRE_OK(project_dx(ops, ref_scatter_rows, grid, weights, temb.data(), state, output));
+    check_residual(oracle, "DX in latent-grid order", dx, depth ? 0.25f : 0.03125f, depth ? 0.02 : 0.00025);
     CHECK_EQ(oracle.peek(), EOF);
 }
 
