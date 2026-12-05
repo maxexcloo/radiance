@@ -417,6 +417,7 @@ json Server::capabilities() const {
     caps["logprobs"]  = opt_.supports_logprobs;
     caps["image_generation"] = deps_.images != nullptr;
     caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
+    caps["image_edit_mask"]  = deps_.images != nullptr && deps_.images->info().supports_mask();
     caps["audio_generation"] = deps_.audio != nullptr;
     caps["video_generation"] = deps_.videos != nullptr;
     caps["shape_generation"] = deps_.shapes != nullptr;

@@ -636,6 +636,13 @@ struct ImageGenInfo {
      * encoder only (RAD_GEN_LAYOUT_JOINT_STEP). */
     bool    refs_encoder_only = false;
     bool    refs_fit_output = false;
+
+    /* These generator declarations encode the repaint source and apply its mask at each step. */
+    bool supports_mask() const {
+        return max_refs > 0 && (name == "qwen-image-2.1" || name == "qwen-image-2.1-turbo" ||
+                                name == "flux-3-image-klein" || name == "flux-3-image-klein-base");
+    }
+
     /* A reference picture is shrunk to `ref_area` only when larger, then centre-cropped to the
      * size multiple; otherwise resized to `ref_area` at its aspect. */
     bool    ref_shrink_only = false;
