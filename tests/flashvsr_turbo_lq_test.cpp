@@ -2,9 +2,12 @@
 #include "plugin_loader.h"
 #include "../core/gen/flashvsr_turbo_lq.h"
 
+#include <cstdlib>
+#include <memory>
+
 using namespace flashvsr;
 
-TEST(first_lq_stage_matches_warmup_continuation_and_reset) {
+TEST(lq_projection_matches_warmup_continuation_and_reset) {
     KernelPlugin plugin;
     plugin.open_named_or_throw("libref", false);
     const auto gemm = plugin.row_or_throw("ref_gemm_nt_bias")->launch;
@@ -51,6 +54,48 @@ TEST(first_lq_stage_matches_warmup_continuation_and_reset) {
     TurboLQConv1 reset(h, w);
     push(reset, 5, 1);
     check(push(reset, 5, 4), 3);
+
+    // Leave untouched pages of the synthetic 432 MiB conv2 matrix demand-zero.
+    constexpr int n2 = TurboLQProjection::channels, taps2 = TurboLQProjection::taps;
+    std::unique_ptr<uint16_t, decltype(&std::free)> storage(
+        static_cast<uint16_t*>(std::calloc(n2 * taps2, sizeof(uint16_t))), &std::free);
+    REQUIRE(storage != nullptr);
+    std::span<uint16_t> weight2(storage.get(), n2 * taps2);
+    std::vector<uint16_t> bias2(n2), gain2(n2), linear(1536 * n2), linear_bias(1536);
+    for (int d = 0; d < n2; ++d) {
+        for (int j = 0; j < 2; ++j) {
+            const int c = (d * 17 + j * 77) % out;
+            const int tap = (((c * 4 + (d + j * 2) % 4) * 3 + (d / 3 + j) % 3) * 3 + (d + j) % 3);
+            weight2[d * taps2 + tap] = rad_f32_to_bf16((d % 7 - 3 + j) * .125f);
+        }
+        bias2[d] = rad_f32_to_bf16((d % 7 - 3) * .0625f);
+        gain2[d] = rad_f32_to_bf16((d % 13 + 3) * .125f);
+    }
+    for (int d = 0; d < 1536; ++d) {
+        linear[d * n2 + (d * 13 + 3) % n2] = rad_f32_to_bf16((d % 5 + 1) * .25f);
+        linear_bias[d] = rad_f32_to_bf16((d % 9 - 4) * .0625f);
+    }
+    const TurboLQWeights all{{weight, bias}, {weight2, bias2}, {linear, linear_bias}, gain, gain2};
+    auto project = [&](TurboLQProjection& state, int first, int count) {
+        return state.chunk(gemm, norm, all, std::span(rgb).subspan(first * bytes, count * bytes));
+    };
+    constexpr int token_sample[] = {0, 1794, 4275, 9150};
+    constexpr float token_expected[][4] = {
+        {-.25390625, .5546875, -.0634765625, -.08935546875},
+        {-.234375, .6328125, .052734375, -.07666015625},
+        {-.2578125, .796875, -.00390625, -.0849609375}
+    };
+    auto check_tokens = [&](const auto& tokens, int fixture) {
+        REQUIRE_EQ(tokens.size(), (h / 16) * (w / 16) * 1536u);
+        for (int i = 0; i < 4; ++i)
+            CHECK_EQ(rad_bf16_to_f32(tokens[token_sample[i]]), token_expected[fixture][i]);
+    };
+    TurboLQProjection full(h, w), fresh(h, w);
+    REQUIRE(project(full, 0, 1).empty());
+    check_tokens(project(full, 1, 4), 0);
+    check_tokens(project(full, 5, 4), 1);
+    REQUIRE(project(fresh, 5, 1).empty());
+    check_tokens(project(fresh, 5, 4), 2);
 }
 
 RAD_TEST_MAIN()
