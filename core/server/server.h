@@ -33,6 +33,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace rad {
@@ -54,6 +55,7 @@ struct Deps {
     IImageGen*        images  = nullptr;   /* absent -> the images endpoints are 501 */
     IAudioGen*        audio   = nullptr;   /* absent -> /v1/audio/speech is 501 */
     IVideoGen*        videos  = nullptr;   /* absent -> /v1/videos is 501 */
+    IRestorationGen*  restoration = nullptr;   /* absent -> /v1/upscales is 501 */
     IShapeGen*        shapes  = nullptr;   /* absent -> /generate is 501 */
     const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
 
@@ -149,7 +151,8 @@ struct ServerOptions {
      * endpoints answer 501 naming /v1/videos. */
     bool        video_model = false;
     /* How long a finished video's file is kept for /v1/videos/{id}/content, in seconds, and how
-     * many finished videos are kept at most (the oldest go first). */
+     * many finished videos are kept at most (the oldest go first). A restoration from /v1/upscales
+     * is kept as long as a video, as many at most. */
     int64_t     video_ttl_s = 3600;
     int64_t     max_videos = 32;
     /* A shape generator (rad_declare_shape_generator) generates no text either: the text
@@ -446,6 +449,16 @@ private:
     void sweep_videos_locked(int64_t now);
     /* Cancels every job and joins its thread; at stop(). */
     void stop_videos();
+
+    struct RestorationJob;
+    HttpResponse handle_restoration_create(const HttpRequest&);
+    HttpResponse handle_restoration_job(const HttpRequest&);
+    static HttpResponse restoration_response(RestorationJob&, const HttpRequest&);
+    static json restoration_json(const RestorationJob&);
+    void restore_work(const std::shared_ptr<RestorationJob>&, gen::RestorationRequest);
+    void restore_work(const std::shared_ptr<RestorationJob>&, gen::ClipRestorationRequest);
+    void finish_restoration(const std::shared_ptr<RestorationJob>&, int, std::string, std::string);
+    void stop_restorations();
     static json video_json(const VideoJob& j);
     /* A finished or running job's file: *res, or false with *err. */
     static bool video_content(const VideoJob& j, const HttpRequest& req, HttpResponse* res, ApiError* err);
@@ -617,6 +630,8 @@ private:
     /* The video jobs, oldest first, and the threads that make them (videos.cpp); deleted jobs
      * wait in `videos_gone_` until their threads are done. */
     std::mutex                              videos_m_;
+    std::mutex restorations_m_;
+    std::vector<std::shared_ptr<RestorationJob>> restorations_;
     std::vector<std::shared_ptr<VideoJob>>  videos_;
     std::vector<std::shared_ptr<VideoJob>>  videos_gone_;
     /* The background shapes (/send), oldest first, and their threads (shapes.cpp). */
