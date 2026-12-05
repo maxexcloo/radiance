@@ -67,6 +67,47 @@ def load(module, data):
     module.load_state_dict(weights)
 
 
+def write(out, tensor):
+    x = tensor.permute(0, 2, 3, 4, 1).contiguous()
+    out.write((x.view(torch.uint16) if x.dtype == torch.bfloat16 else x).numpy().tobytes())
+
+
+if sys.argv[4:] == ["--level3"]:
+    block3 = upstream["Kandinsky6SRResnetBlock3D"](512, 512)
+    load(block3, slice_weights("kvae-level3-block0.f32", 5913177908, 56631296,
+                               "6b7be363358dc0f90b446762ae70340a1eb6d29b7e84486ce624e5f8c4bfd43c"))
+    trace = Path(os.environ["RAD_KANDINSKY_KVAE_TRACE"])
+    oracle = bytearray((directory / "kvae_quarter.bin").read_bytes())
+    assert hashlib.sha256(oracle).hexdigest() == "ec0c1142125622cbb1a82cc6e4d7c60f39ce74d895bb15611430bf8bc541a249"
+    offset = 21 * 16 * 16 * 3 * 4
+    with torch.no_grad(), (directory / "kvae_level3.bin").open("wb") as out:
+        for dtype, digest in ((torch.float32, "ab9171ad8fab4b462f8ba185a5e4f259b7ca3c5297702ddd7a68cc0269ca0061"),
+                              (torch.bfloat16, "b51012e431fd6b207e941372b987e0d3be95a9f2f8e1554ef16b038b6bd60302")):
+            block3.to(dtype)
+            size = dtype.itemsize
+            offset += 2 * 11 * 4 * 4 * 256 * size
+            count = 6 * 2 * 2 * 512
+            upstream_input = torch.frombuffer(oracle, dtype=dtype, count=count, offset=offset)
+            offset += count * size
+            carried = bytearray((trace / f"{dtype}.down2.native").read_bytes())
+            assert hashlib.sha256(carried).hexdigest() == digest
+            for values in (upstream_input, torch.frombuffer(carried, dtype=dtype)):
+                x = values.reshape(1, 6, 2, 2, 512).permute(0, 4, 1, 2, 3).contiguous()
+                cache = block3.make_cache()
+                y = torch.cat([block3(chunk, cache) for chunk in x.split((5, 1), dim=2)], 2)
+                whole = block3(x, block3.make_cache())
+                if dtype == torch.float32:
+                    torch.testing.assert_close(y, whole, atol=3e-5, rtol=1e-5)
+                else:
+                    torch.testing.assert_close(y, whole)
+                reset = block3(x[:, :, 5:], block3.make_cache())
+                assert (reset.float() - y[:, :, 5:].float()).square().mean().sqrt() > 0.05
+                write(out, x)
+                write(out, y)
+    assert offset == len(oracle)
+    sys.exit(0)
+
+
 load(stem, slice_weights("kvae-encoder-stem.f32", 5852327220, 5248,
                          "ade1557a965952396fda288ca00de20b658a2b00e44ccee53b776d8b01e60eef"))
 load(block, slice_weights("kvae-block0.f32", 5866488756, 55552,
@@ -98,11 +139,6 @@ if quarter:
                               "c90a72cf5e74578c208426e0455147e5cf981db06875e815f9cf624dd43b40a9"))
 h, w = (16, 16) if quarter else (4, 8)
 video = torch.rand(1, 3, 21, h, w, generator=torch.Generator().manual_seed(144)) * 2 - 1
-
-
-def write(out, tensor):
-    x = tensor.permute(0, 2, 3, 4, 1).contiguous()
-    out.write((x.view(torch.uint16) if x.dtype == torch.bfloat16 else x).numpy().tobytes())
 
 
 def ordered_conv(x, conv):

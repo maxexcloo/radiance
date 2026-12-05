@@ -407,49 +407,60 @@ TEST(kandinsky_dx_projection) {
 }
 
 template<class T>
+struct KvaeWeights {
+    static constexpr bool fp32 = std::is_same_v<T, float>;
+    std::vector<T> values;
+    size_t cursor = 0;
+
+    explicit KvaeWeights(const std::vector<float>& raw) : values(raw.size()) {
+        std::transform(raw.begin(), raw.end(), values.begin(), [](float x) -> T {
+            if constexpr (fp32) return x;
+            return rad_f32_to_bf16(x);
+        });
+    }
+
+    RadTensor tensor(std::initializer_list<int64_t> shape) {
+        auto result = rad_tensor(values.data() + cursor, fp32 ? RAD_F32 : RAD_BF16, shape);
+        cursor += rad_tensor_numel(&result);
+        return result;
+    }
+
+    kandinsky_video_sr::KvaeConv conv(int cout, int cin, int kt, int k) {
+        auto bias = tensor({cout});
+        return {tensor({cout, cin, kt, k, k}), bias};
+    }
+
+    kandinsky_video_sr::KvaeResidualWeights block(int cin, int cout) {
+        auto conv1 = conv(cout, cin, 3, 3), conv2 = conv(cout, cout, 3, 3);
+        auto shortcut = cin == cout ? kandinsky_video_sr::KvaeConv{} : conv(cout, cin, 1, 1);
+        return {conv1, conv2, tensor({cin}), tensor({cout}), shortcut};
+    }
+};
+
+template<class T>
 void check_kvae_levels(const std::vector<float>& raw, const std::vector<float>& video, std::ifstream& oracle, bool quarter) {
     using namespace kandinsky_video_sr;
     constexpr bool fp32 = std::is_same_v<T, float>;
     const int h = quarter ? 16 : 4, w = quarter ? 16 : 8, plane = h * w, rows = 21 * plane;
-    const auto dtype = fp32 ? RAD_F32 : RAD_BF16;
-    std::vector<T> values(raw.size());
-    std::transform(raw.begin(), raw.end(), values.begin(), [](float x) -> T {
-        if constexpr (fp32) return x;
-        return rad_f32_to_bf16(x);
-    });
-    size_t cursor = 0;
-    auto tensor = [&](std::initializer_list<int64_t> shape) {
-        auto result = rad_tensor(values.data() + cursor, dtype, shape);
-        cursor += rad_tensor_numel(&result);
-        return result;
-    };
-    auto conv = [&](int cout, int cin, int kt, int k) {
-        auto bias = tensor({cout});
-        return KvaeConv{tensor({cout, cin, kt, k, k}), bias};
-    };
-    auto block_weights = [&](int cin, int cout) {
-        auto conv1 = conv(cout, cin, 3, 3), conv2 = conv(cout, cout, 3, 3);
-        auto shortcut = cin == cout ? KvaeConv{} : conv(cout, cin, 1, 1);
-        return KvaeResidualWeights{conv1, conv2, tensor({cin}), tensor({cout}), shortcut};
-    };
-    auto input_conv = conv(16, 3, 3, 3);
-    auto first = block_weights(16, 16), second = block_weights(16, 16);
-    auto linear = conv(32, 32, 1, 1), spatial = conv(32, 16, 1, 3);
+    KvaeWeights<T> bank(raw);
+    auto input_conv = bank.conv(16, 3, 3, 3);
+    auto first = bank.block(16, 16), second = bank.block(16, 16);
+    auto linear = bank.conv(32, 32, 1, 1), spatial = bank.conv(32, 16, 1, 3);
     KvaeLevelWeights weights{input_conv, {first, second}, {spatial, linear}};
-    std::array level1_weights{block_weights(32, 128), block_weights(128, 128)};
+    std::array level1_weights{bank.block(32, 128), bank.block(128, 128)};
     auto down_weights = [&](int cin) {
         const int cout = 2 * cin;
-        auto linear = conv(cout, cout, 1, 1), spatial = conv(cout, cin, 1, 3);
-        return KvaeDownWeights{spatial, linear, {conv(cout, cout, 2, 1), conv(cout, cout, 2, 1)}};
+        auto linear = bank.conv(cout, cout, 1, 1), spatial = bank.conv(cout, cin, 1, 3);
+        return KvaeDownWeights{spatial, linear, {bank.conv(cout, cout, 2, 1), bank.conv(cout, cout, 2, 1)}};
     };
     auto compression = down_weights(128);
-    std::array<KvaeResidualWeights, 2> level2_weights{block_weights(256, 256), {}};
+    std::array<KvaeResidualWeights, 2> level2_weights{bank.block(256, 256), {}};
     KvaeDownWeights down2{};
     if (quarter) {
-        level2_weights[1] = block_weights(256, 256);
+        level2_weights[1] = bank.block(256, 256);
         down2 = down_weights(256);
     }
-    REQUIRE(cursor == raw.size());
+    REQUIRE(bank.cursor == raw.size());
     std::vector<T> stem(rows * 16), output(rows * 16), level(rows * 16), down(rows / 4 * 32);
     std::vector<T> wide(rows / 4 * 128), follow(wide.size());
     const int compressed_plane = (h / 4) * (w / 4);
@@ -609,6 +620,66 @@ TEST(kandinsky_kvae_encoder_input) {
     check_kvae_levels<float>(weights, video, oracle, quarter);
     check_kvae_levels<uint16_t>(weights, video, oracle, quarter);
     CHECK_EQ(oracle.peek(), EOF);
+}
+
+template<class T>
+void check_kvae_level3(const std::vector<float>& raw, std::ifstream& oracle) {
+    using namespace kandinsky_video_sr;
+    constexpr bool fp32 = std::is_same_v<T, float>;
+    constexpr int plane = 2 * 2 * 512, count = 6 * plane;
+    KvaeWeights<T> bank(raw);
+    auto weights = bank.block(512, 512);
+    REQUIRE(bank.cursor == raw.size());
+    KvaeOps ops{ref_conv3d_ndhwc, ref_l2norm_chan, ref_add, ref_conv2d_nhwc, ref_s2d_avg_add};
+    std::vector<T> upstream;
+    auto compare = [&](const char* label, const auto& actual, const auto& expected, bool matched) {
+        auto widen = [](T x) -> float {
+            if constexpr (fp32) return x;
+            return rad_bf16_to_f32(x);
+        };
+        double squared = 0, signal = 0;
+        float maximum = 0;
+        for (int i = 0; i < count; ++i) {
+            float error = widen(actual[i]) - widen(expected[i]);
+            REQUIRE(std::isfinite(error));
+            maximum = std::max(maximum, std::abs(error));
+            squared += double(error) * error;
+            signal += double(widen(expected[i])) * widen(expected[i]);
+        }
+        double rms = std::sqrt(squared / count), relative = std::sqrt(squared / signal);
+        std::printf("  %s %s: max %g RMS %g relative %g\n", fp32 ? "FP32" : "BF16", label, maximum, rms, relative);
+        if (matched) {
+            CHECK(relative < 0.004);
+            CHECK(maximum <= (fp32 ? 5e-5f : 0.03125f));
+            CHECK(rms <= (fp32 ? 8e-6 : 0.001));
+        }
+    };
+    for (bool carried : {false, true}) {
+        auto input = read_values<T>(oracle, count), expected = read_values<T>(oracle, count);
+        std::vector<T> output(count), whole(count);
+        KvaeEncoderLevel<T> level(2, 2), single(2, 2);
+        REQUIRE_OK(level.run_first_block(ops, weights, 5, std::span(input).first(5 * plane),
+                                         std::span(output).first(5 * plane)));
+        REQUIRE_OK(level.run_first_block(ops, weights, 1, std::span(input).last(plane),
+                                         std::span(output).last(plane)));
+        REQUIRE_OK(single.run_first_block(ops, weights, 6, input, whole));
+        CHECK(whole == output);
+        compare(carried ? "matched native input" : "matched upstream input", output, expected, true);
+        if (carried) compare("chained from RGB", output, upstream, false);
+        else upstream = std::move(expected);
+    }
+}
+
+TEST(kandinsky_kvae_level3_block0) {
+    const char* cache = std::getenv("RAD_KANDINSKY_KVAE_CACHE");
+    if (!cache) SKIP("set RAD_KANDINSKY_KVAE_CACHE to the level-three fixture directory");
+    std::ifstream f(std::string(cache) + "/kvae-level3-block0.f32", std::ios::binary);
+    auto raw = read_values<float>(f, 56631296 / 4);
+    REQUIRE(f.peek() == EOF);
+    std::ifstream oracle(std::string(cache) + "/kvae_level3.bin", std::ios::binary);
+    check_kvae_level3<float>(raw, oracle);
+    check_kvae_level3<uint16_t>(raw, oracle);
+    CHECK(oracle.peek() == EOF);
 }
 
 TEST(kandinsky_bf16_cutoff_and_empty_mask) {

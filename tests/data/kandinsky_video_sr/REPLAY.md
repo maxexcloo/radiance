@@ -47,3 +47,24 @@ To locate where errors enter the larger fixture, create a cache directory and se
 On the 21×16×16 clip, the FP32 stem first differed at 68,052 of 86,016 values (maximum 5.96e-7). The BF16 stem agreed exactly. Its first residual, `encoder.down.0.block.0`, differed at 24 of 86,016 values (maximum 0.0078125). Evaluating the stem and both BF16 residual convolutions in native tap order reproduced every native value while retaining the pinned residual normalisations, SiLU, padding and addition. This isolates arithmetic at the first divergence in each dtype.
 
 The chained BF16 relative RMS rose from 0.003685 at `encoder.down.1.downsample` to 0.004739 at `encoder.down.2.block.0`, the first crossing of 0.004. On the same native input, block zero measured 0.000184. At the quarter-rate downsampler the corresponding values were 0.005526 and 0.000113. FP32 first exceeded the quarter-rate residual maximum of 5e-5 at `encoder.down.2.block.1` (5.34e-5 chained, 7.06e-5 on matched native input). Whole and segmented native outputs still agreed bit for bit. The regenerated oracle matched SHA-256 `ec0c1142125622cbb1a82cc6e4d7c60f39ce74d895bb15611430bf8bc541a249`. Qualification before `encoder.down.3.block.0` still requires the original chained gates to pass.
+
+## First Level-Three Residual
+
+The focused fixture reuses the six-frame, 2×2×512 upstream output and the saved native quarter-rate output. The generator verifies the three input hashes. It loads the six `encoder.down.3.block.0` tensors from byte range [5913177908, 5969809204) of the pinned VAE checkpoint. The 56,631,296-byte FP32 slice has SHA-256 `6b7be363358dc0f90b446762ae70340a1eb6d29b7e84486ce624e5f8c4bfd43c`.
+
+```sh
+RAD_KANDINSKY_KVAE_TRACE="$CACHE/quarter-trace" python gen_kvae.py "$CACHE" "$VAE" "$PIPELINE" --level3
+RAD_KANDINSKY_KVAE_CACHE="$CACHE" "$TEST" kandinsky_kvae_level3_block0
+```
+
+The pinned block and the native block each consume both inputs. The chained comparison measures native output from the carried input against upstream output from the upstream input. All comparisons cover 12,288 output values.
+
+| Input comparison | FP32 maximum / RMS / relative RMS | BF16 maximum / RMS / relative RMS |
+| --- | --- | --- |
+| Matched upstream | 5.53131e-5 / 4.73529e-6 / 6.29313e-7 | 0.03125 / 0.000315184 / 0.0000419311 |
+| Matched native | 5.72205e-5 / 4.72906e-6 / 6.28485e-7 | 0.125 / 0.00126516 / 0.000168341 |
+| Chained from RGB | 6.67572e-5 / 9.29939e-6 / 1.23588e-6 | 0.25 / 0.0448668 / 0.00596893 |
+
+The upstream-input BF16 comparison passes all matched-input limits. FP32 exceeds the inherited 5e-5 maximum on both inputs. BF16 on the native input exceeds its 0.03125 maximum and 0.001 RMS limits. Both native chunkings (6 and 5+1) agreed bitwise on both inputs and in both dtypes. Resetting upstream history at the final frame produced RMS error above 0.05 in each case. The focused test retains its four failed numerical checks.
+
+The pinned header places the next residual at [5969809204, 6026440500). After that, the spatial downsampler projects 512 to 1,024 channels on a 6×1×1 grid. Two level-four residuals and two middle residuals preserve that grid. The final RMSNorm, SiLU and causal convolution produce 128 posterior moments, of which the mode uses 64 channels. These downstream shapes are traced from source and weights.
