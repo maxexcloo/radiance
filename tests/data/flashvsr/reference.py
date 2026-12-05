@@ -18,7 +18,10 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("action", choices=("prepare", "reference"))
 for arg in ("upstream", "weights", "fixture"):
     parser.add_argument(arg, type=Path)
+parser.add_argument("--trace", type=Path, help="save first-chunk BF16 boundaries and stop before decoding")
 args = parser.parse_args()
+if args.trace and args.action != "reference":
+    parser.error("--trace requires reference")
 pin = "b515ffc6dba57fdc9ad84c66cadd87d05f27590a"
 if subprocess.check_output(["git", "-C", args.upstream, "rev-parse", "HEAD"], text=True).strip() != pin:
     raise ValueError("FlashVSR_Plus source must be at " + pin)
@@ -74,12 +77,23 @@ def bind(module, checkpoint, prefix):
     module.load_state_dict({k: checkpoint.get_tensor(prefix + k).bfloat16() for k in module.state_dict()},
                            strict=True, assign=True)
 
+class TraceComplete(Exception):
+    pass
+
+def capture(name, value):
+    value.detach().contiguous().view(torch.uint16).numpy().tofile(args.trace / (name + ".bf16"))
+
 def streamed(block, weights, prefix):
     forward = block.forward_stream
     def evaluate(*inputs, **kwargs):
+        if args.trace and prefix == "blocks.0.":
+            capture("conditioned", inputs[0])
         bind(block, weights, prefix)
         try:
-            return forward(*inputs, **kwargs)
+            result = forward(*inputs, **kwargs)
+            if args.trace:
+                capture(prefix.rstrip("."), result[0])
+            return result
         finally:
             block.to("meta")
     return evaluate
@@ -94,15 +108,31 @@ with torch.inference_mode(), safe_open(args.weights / "dit.safetensors", framewo
                 bind(module, q, "")
         else:
             bind(module, weights, name + ".")
-    sd = torch.load(args.weights / "TCDecoder.ckpt", map_location="cpu", weights_only=True, mmap=True)
-    tiny.load_state_dict({k: v.bfloat16() for k, v in sd.items()}, strict=True, assign=True)
-    del sd
+    scheduler = FlowMatchInferenceScheduler(5)
+    if args.trace:
+        args.trace.mkdir()
+        grids = iter(range(4))
+        def save_grid(module, inputs, output):
+            capture("lq." + str(next(grids)), output)
+        dit.LQ_proj_in.linear_layers[0].register_forward_hook(save_grid)
+        step = scheduler.step
+        def save_latent(*args):
+            capture("latent", step(*args))
+            raise TraceComplete
+        scheduler.step = save_latent
+    else:
+        sd = torch.load(args.weights / "TCDecoder.ckpt", map_location="cpu", weights_only=True, mmap=True)
+        tiny.load_state_dict({k: v.bfloat16() for k, v in sd.items()}, strict=True, assign=True)
+        del sd
     bundle = ModelBundle(dit, TinyDecoder(tiny, parallel_mode="parallel", channels_last=False),
-                         FlowMatchInferenceScheduler(5), prompt).eval()
+                         scheduler, prompt).eval()
     rgb = np.fromfile(args.fixture / "input.rgb", dtype=np.uint8).reshape(9, 128, 128, 3)
     video = torch.from_numpy(rgb).float().div(127.5).sub(1).permute(3, 0, 1, 2).unsqueeze(0)
     with sdpa_kernel(SDPBackend.MATH):
-        result = StreamRunner(cfg, bundle).run(video, None).video
+        try:
+            result = StreamRunner(cfg, bundle).run(video, None).video
+        except TraceComplete:
+            sys.exit(0)
     assert result.shape == (1, 3, 9, 128, 128) and result.isfinite().all()
     frames = [tensor_to_uint8_frame(frame) for frame in result[0].transpose(0, 1)]
     np.stack(frames).tofile(args.fixture / "reference.rgb")

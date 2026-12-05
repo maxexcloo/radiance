@@ -112,7 +112,13 @@ TEST(lq_projection_matches_warmup_continuation_and_reset) {
         for (int i = 0; i < int(noise.size()); ++i)
             noise[i] = rad_f32_to_bf16(((i * 13 + chunk * 5) % 61 - 30) * .0625f);
         const auto clip = chunk == 0 ? std::span(rgb).first(17 * bytes) : std::span(rgb).subspan(17 * bytes);
-        const auto entry = conditioned.block0_input(gemm, norm, all, {patch, linear_bias}, noise, clip);
+        int observed = 0;
+        const auto entry = conditioned.block0_input(gemm, norm, all, {patch, linear_bias}, noise, clip,
+            [&](int t, TurboBF16 grid) {
+                CHECK_EQ(t, observed++);
+                if (chunk == 0 && t < 2) check_tokens(grid, t);
+            });
+        CHECK_EQ(observed, 4);
         REQUIRE_EQ(entry.size(), 4u * 6 * 1536);
         for (int i = 0; i < 6; ++i)
             CHECK_EQ(rad_bf16_to_f32(entry[sites[i]]), joined[chunk][i]);

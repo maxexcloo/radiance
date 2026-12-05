@@ -1,6 +1,7 @@
 // Host replay of the pinned Turbo model on resized RGB24 with saved BF16 scheduler noise.
 // The prompt is the released [512,4096] tensor, dumped contiguous in BF16.
 #include "plugin_loader.h"
+#include "flashvsr_turbo_trace.h"
 #include "../core/format/torch_zip.h"
 #include "../core/gen/flashvsr_turbo_decoder.h"
 #include "../core/gen/flashvsr_turbo_lq.h"
@@ -50,7 +51,14 @@ TurboDecoderWeights bind_decoder(const rad::TorchZipFile& file, std::vector<std:
     return w;
 }
 
-int replay(char** argv) {
+int replay(char** argv, bool compare) {
+    double limit = 0;
+    if (compare) {
+        std::size_t used;
+        limit = std::stod(argv[9], &used);
+        if (used != std::strlen(argv[9]) || !std::isfinite(limit) || limit < 0)
+            throw std::invalid_argument("expected a finite nonnegative relative L2 limit");
+    }
     const std::filesystem::path dir = argv[1];
     const int width = std::stoi(argv[5]), height = std::stoi(argv[6]);
     int64_t rows;
@@ -71,7 +79,7 @@ int replay(char** argv) {
         throw std::runtime_error("opening Turbo DiT or LQ checkpoint");
     std::string why;
     rad::TorchZipFile tiny;
-    if (tiny.open((dir/"TCDecoder.ckpt").string(), &why) != RAD_OK) throw std::runtime_error(why);
+    if (!compare && tiny.open((dir/"TCDecoder.ckpt").string(), &why) != RAD_OK) throw std::runtime_error(why);
     KernelPlugin plugin;
     plugin.open_named_or_throw("libref", false);
     auto op = [&](const char* key) { return plugin.row_or_throw(key)->launch; };
@@ -96,7 +104,8 @@ int replay(char** argv) {
         {q.tensor("conv2.weight",{3072,2048,4,3,3}),q.tensor("conv2.bias",{3072})},
         q.linear("linear_layers.0",1536,3072), q.tensor("norm1.weight",{2048,1,1,1}),q.tensor("norm2.weight",{3072,1,1,1})};
     std::vector<std::vector<uint16_t>> decoder_storage;
-    const auto decoder_weights = bind_decoder(tiny, decoder_storage);
+    TurboDecoderWeights decoder_weights;
+    if (!compare) decoder_weights = bind_decoder(tiny, decoder_storage);
     TurboLQProjection projection(height,width);
     TurboBlockStack stack(height/16,width/16,30);
     TurboTinyDecoder decoder(height/8,width/8);
@@ -109,6 +118,25 @@ int replay(char** argv) {
         }
         return result;
     };
+    std::vector<uint16_t> noise(noise_elements);
+    auto denoise = [&](uint64_t i) {
+        if (!rng.read(reinterpret_cast<char*>(noise.data()), noise.size() * 2)) throw std::runtime_error("reading noise");
+        auto tokens = projection.block0_input(ops.gemm_nt_bias, op("ref_l2norm_chan"), lq_weights, patch, noise,
+            window(i ? 16*i+1 : 0, i ? 16 : 17), [&](int t, TurboBF16 x) {
+                if (compare) compare_turbo_boundary(argv[8], "lq." + std::to_string(t), x, limit);
+            });
+        if (compare) compare_turbo_boundary(argv[8], "conditioned", tokens, limit);
+        tokens = stack.chunk(ops, dit, std::move(tokens), condition, [&](int layer, TurboBF16 x) {
+            if (compare) compare_turbo_boundary(argv[8], "blocks." + std::to_string(layer), x, limit);
+        });
+        auto z = turbo_velocity(ops.ln_mod, ops.gemm_nt_bias, head, condition.time_embedding, tokens, height/16, width/16);
+        turbo_latent_step(noise, z);
+        return z;
+    };
+    if (compare) {
+        compare_turbo_boundary(argv[8], "latent", denoise(0), limit);
+        return 0;
+    }
     // Publish only complete frames from a successful clip; a retry cannot overwrite an input.
     const std::filesystem::path destination(argv[7]);
     if (std::filesystem::exists(destination)) throw std::runtime_error("RGB output already exists");
@@ -123,15 +151,9 @@ int replay(char** argv) {
     std::FILE* file = ::fdopen(fd, "wb");
     if (!file) { ::close(fd); throw std::runtime_error("opening temporary RGB output"); }
     std::unique_ptr<std::FILE, decltype(&std::fclose)> out(file, std::fclose);
-    std::vector<uint16_t> noise(noise_elements);
     std::vector<uint8_t> frame(bytes);
     for (uint64_t i = 0; i < chunks; ++i) {
-        if (!rng.read(reinterpret_cast<char*>(noise.data()),noise.size()*2)) throw std::runtime_error("reading noise");
-        auto tokens = projection.block0_input(ops.gemm_nt_bias,op("ref_l2norm_chan"),lq_weights,patch,noise,
-                                              window(i ? 16*i+1 : 0, i ? 16 : 17));
-        tokens = stack.chunk(ops,dit,std::move(tokens),condition);
-        auto z = turbo_velocity(ops.ln_mod,ops.gemm_nt_bias,head,condition.time_embedding,tokens,height/16,width/16);
-        turbo_latent_step(noise,z);
+        auto z = denoise(i);
         const int count = i ? 16 : 13;
         const uint64_t start = i ? 16*i-3 : 0;
         auto video = decoder.chunk(op("ref_conv2d_nhwc"),decoder_weights,4,z,window(start,count));
@@ -152,10 +174,11 @@ int replay(char** argv) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 8) {
-        std::cerr << "usage: flashvsr_turbo_replay MODEL_DIR PROMPT.bf16 INPUT.rgb NOISE.bf16 WIDTH HEIGHT OUTPUT.rgb\n";
+    const bool compare = argc == 10 && std::string_view(argv[7]) == "--compare";
+    if (argc != 8 && !compare) {
+        std::cerr << "usage: flashvsr_turbo_replay MODEL_DIR PROMPT.bf16 INPUT.rgb NOISE.bf16 WIDTH HEIGHT (OUTPUT.rgb | --compare REFERENCE_DIR RELATIVE_L2_LIMIT)\n";
         return 2;
     }
-    try { return replay(argv); }
+    try { return replay(argv, compare); }
     catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

@@ -1,5 +1,6 @@
 #include "rad_test.h"
 #include "plugin_loader.h"
+#include "flashvsr_turbo_trace.h"
 #include "../core/gen/flashvsr_turbo_stack.h"
 
 #include <fstream>
@@ -70,10 +71,27 @@ TEST(checkpoint_blocks_accumulate_both_text_residuals) {
     condition.modulation.resize(6 * turbo_width);
     condition.text.resize(turbo_width);
     std::vector<uint16_t> input(4 * 8 * 8 * turbo_width, rad_f32_to_bf16(1.f));
-    auto output = stack.chunk(ops, checkpoint, std::move(input), condition);
+    int observed = 0;
+    auto output = stack.chunk(ops, checkpoint, std::move(input), condition, [&](int layer, TurboBF16 values) {
+        CHECK_EQ(layer, observed++);
+        CHECK_EQ(rad_bf16_to_f32(values.front()), layer == 0 ? 3.f : 11.f);
+    });
+    CHECK_EQ(observed, 2);
     REQUIRE_EQ(output.size(), 4u * 8 * 8 * turbo_width);
     for (std::size_t i = 0; i < output.size(); ++i)
         REQUIRE_EQ(rad_bf16_to_f32(output[i]), i % turbo_width == 0 ? 11.f : 1.f);
+}
+
+TEST(prefix_comparison_stops_on_permuted_values) {
+    const std::filesystem::path path(radtest::tmp_path("conditioned.bf16"));
+    std::array<uint16_t, 2> values{rad_f32_to_bf16(1.f), rad_f32_to_bf16(2.f)};
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(values.data()), sizeof(values));
+    compare_turbo_boundary(path.parent_path(), "conditioned", values, 0);
+    std::swap(values[0], values[1]);
+    bool stopped = false;
+    try { compare_turbo_boundary(path.parent_path(), "conditioned", values, .01); }
+    catch (const std::runtime_error& error) { stopped = std::string(error.what()) == "relative L2 limit exceeded at conditioned"; }
+    CHECK(stopped);
 }
 
 RAD_TEST_MAIN()

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <limits>
 #include <vector>
 
@@ -153,7 +154,8 @@ public:
     // First chunk uses frame 0 for warm-up then frames 1..16. Later chunks
     // start immediately after the preceding chunk and use sixteen frames.
     std::vector<uint16_t> block0_input(RadLaunchFn gemm, RadLaunchFn l2norm, const TurboLQWeights& weights,
-            const TurboProjection& patch, TurboBF16 noise, std::span<const uint8_t> rgb) {
+            const TurboProjection& patch, TurboBF16 noise, std::span<const uint8_t> rgb,
+            const std::function<void(int, TurboBF16)>& observe_grid = {}) {
         const bool warmup = previous_.empty();
         const auto bytes = std::size_t(h_) * w_ * 16 * 16 * 3;
         if (rgb.size() / bytes != (warmup ? 17u : 16u) || rgb.size() % bytes)
@@ -168,6 +170,7 @@ public:
         for (int t = 0; t < 4; ++t) {
             grids[t] = next.chunk(gemm, l2norm, weights, rgb.first(4 * bytes));
             conditions[t] = grids[t];
+            if (observe_grid) observe_grid(t, conditions[t]);
             rgb = rgb.subspan(4 * bytes);
         }
         auto tokens = turbo_block0_input(gemm, patch, 2 * h_, 2 * w_, noise, conditions);

@@ -5,6 +5,7 @@
 #include "flashvsr_turbo_condition.h"
 
 #include <cstring>
+#include <functional>
 
 namespace flashvsr {
 
@@ -48,7 +49,8 @@ public:
     }
 
     std::vector<uint16_t> chunk(const TurboHostKernels& ops, const rad::SafeTensorsFile& checkpoint,
-                                std::vector<uint16_t> residual, const TurboCondition& condition) {
+                                std::vector<uint16_t> residual, const TurboCondition& condition,
+                                const std::function<void(int, TurboBF16)>& observe_block = {}) {
         // A missing later tensor or failed kernel must leave every layer at the same offset.
         auto next = blocks_;
         for (std::size_t i = 0; i < next.size(); ++i) {
@@ -63,6 +65,7 @@ public:
                 source.linear("ffn.0", turbo_ffn_width, d), source.linear("ffn.2", d, turbo_ffn_width),
                 source.tensor("norm3.weight", {d}), source.tensor("norm3.bias", {d}), source.tensor("modulation", {1, 6, d})};
             residual = next[i].chunk(ops, weights, residual, condition.modulation, condition.text);
+            if (observe_block) observe_block(int(i), residual);
         }
         blocks_.swap(next);
         return residual;
