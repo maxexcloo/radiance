@@ -349,6 +349,8 @@ public:
     int64_t  in_flight() const { return in_flight_.load(std::memory_order_relaxed); }
     /* What this model does, as /server_info reports it, in JSON. */
     std::string capabilities_json() const;
+    /* Lock-free snapshot for drivers that notify the fleet on pending queue transitions. */
+    std::optional<int64_t> engine_queued() const;
     /* The admission ceiling as resolved: ServerOptions::queue_depth, or 8 x max_seqs for 0. */
     int64_t  queue_cap() const { return queue_depth_; }
 

@@ -24,6 +24,7 @@ TEST(upscale_status_stream_follows_the_driver_and_survives_owner_detach) {
         const RadRestorationDecl& info() const override { return drv.info(); }
         int submit(gen::RestorationRequest r, std::string* why) override { return drv.submit(std::move(r), why); }
         int submit(gen::ClipRestorationRequest r, std::string* why) override { return drv.submit(std::move(r), why); }
+        int64_t queued() const override { return drv.queued(); }
     } bridge(driver);
     TransportOptions options;
     options.host = "127.0.0.1";

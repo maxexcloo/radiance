@@ -413,11 +413,16 @@ bool Front::detach(const std::string& name, int wait_ms) {
     return idle;
 }
 
+void Front::engine_queue_changed() {
+    std::lock_guard<std::mutex> lk(mu_);
+    activity_changed_locked();
+}
+
 HttpResponse Front::activity_stream() {
     HttpResponse res;
     init_sse_response(&res);
     res.next = [this, seen = uint64_t{0}](std::string& chunk) mutable {
-        struct Row { std::string id; State state; int64_t waiting; };
+        struct Row { std::string id; State state; int64_t waiting; std::optional<int64_t> queued; };
         std::vector<Row> rows;
         {
             std::unique_lock<std::mutex> lk(mu_);
@@ -431,12 +436,16 @@ HttpResponse Front::activity_stream() {
             seen = activity_revision_;
             for (const auto& p : entries_)
                 if (!p->removed && p->members.empty())
-                    rows.push_back({p->name, p->state, p->waiting});
+                    rows.push_back({p->name, p->state, p->waiting,
+                                    p->state == State::Open && p->server
+                                        ? p->server->engine_queued() : std::nullopt});
         }
         json models = json::array();
-        for (const auto& row : rows)
-            models.push_back({{"id", row.id}, {"state", state_name(row.state)},
-                              {"front_waiting", row.waiting}});
+        for (const auto& row : rows) {
+            json model = {{"id", row.id}, {"state", state_name(row.state)}, {"front_waiting", row.waiting}};
+            if (row.queued) model["engine_queued"] = *row.queued;
+            models.push_back(std::move(model));
+        }
         chunk = sse_named_event("fleet.updated", json{{"models", std::move(models)}});
         return true;
     };

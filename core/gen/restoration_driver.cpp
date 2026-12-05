@@ -97,6 +97,7 @@ int RestorationDriver::submit(RestorationRequest request, std::string* why) {
         return RAD_E_STATE;
     }
     request_.emplace(std::move(request));
+    set_pending(true);
     return RAD_OK;
 }
 
@@ -157,6 +158,7 @@ int RestorationDriver::submit(ClipRestorationRequest request, std::string* why) 
     clip_batch_.phase = RAD_PHASE_PREFILL;
     clip_batch_.vgen_b = &video_;
     clip_.emplace(std::move(request));
+    set_pending(true);
     pass_ = RAD_GEN_PASS_VENCODE;
     return RAD_OK;
 }
@@ -196,6 +198,7 @@ const RadBatch* RestorationDriver::next_clip(int step) {
     if (pass_ == RAD_GEN_PASS_VDECODE)
         readbacks_.push_back({decl_.clip_output, plane * video_.n_frames_out, input_});
     clip_batch_.step = step;
+    if (!clip_batch_.gen) set_pending(false);
     clip_batch_.gen = pass_;
     return &clip_batch_;
 }
@@ -223,9 +226,8 @@ int RestorationDriver::done_clip() {
     return RAD_OK;
 }
 
-int64_t RestorationDriver::queued() const {
-    std::lock_guard lock(mutex_);
-    return !closed_ && ((request_ && !tiles_) || (clip_ && !clip_batch_.gen));
+void RestorationDriver::set_pending(bool pending) {
+    if (pending_.exchange(pending) != pending && queue_changed_) queue_changed_();
 }
 
 int64_t RestorationDriver::running() const {
@@ -236,6 +238,7 @@ int64_t RestorationDriver::running() const {
 void RestorationDriver::finish(int status, const char* why) {
     if (clip_) clip_->ticket->finish(status, why);
     else request_->ticket->finish(status, why);
+    set_pending(false);
     clip_.reset();
     tiles_.reset();
     request_.reset();
@@ -247,6 +250,7 @@ void RestorationDriver::finish(int status, const char* why) {
 void RestorationDriver::shutdown(const char* why, int status) {
     std::lock_guard lock(mutex_);
     closed_ = true;
+    set_pending(false);
     const auto* reason = why ? why : "the restoration engine stopped";
     if (request_) request_->ticket->finish(status, reason);
     if (clip_) clip_->ticket->finish(status, reason);
@@ -264,6 +268,7 @@ const RadBatch* RestorationDriver::next(int step) {
         if (!tiles_) {
             tiles_ = std::make_unique<RestorationTiles>(
                 request_->width, request_->height, request_->factor, decl_.tile_side);
+            set_pending(false);
             request_->ticket->started.store(true);
             if (request_->ticket->on_progress) request_->ticket->on_progress();
         }
