@@ -122,6 +122,12 @@ public:
                              const IdleTiers* tiers = nullptr)
         : s_(s), sampler_(sampler), tiers_(tiers) {}
 
+    std::optional<int64_t> queued() const override {
+        const int64_t depth = s_->queued();
+        if (depth < 0) return std::nullopt;
+        return depth;
+    }
+
     int admit(const SamplingParams& sp, std::string* why) const override {
         if (!sampler_) return RAD_OK;
         return sampler_->check_request(sp, why);
