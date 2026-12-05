@@ -1,6 +1,6 @@
 #pragma once
 
-#include "flashvsr_turbo_sliding_kv.h"
+#include "flashvsr_turbo_window_kv.h"
 #include "rad_plugin.h"
 
 #include <cmath>
@@ -69,9 +69,9 @@ inline void attend(const TurboWindow& query, const std::vector<std::size_t>& sel
 }
 } // namespace detail
 
-// Partitioned post-RoPE Q/K and V for one Turbo sliding head. Both temporal
+// Partitioned post-RoPE Q/K and V for one Turbo head. Both temporal
 // windows in the current chunk compete in one draft group.
-inline TurboAttention turbo_sliding_attention(TurboSlidingKV& stream,
+inline TurboAttention turbo_window_attention(TurboWindowKV& stream,
         std::span<const TurboWindow> queries, std::span<const TurboWindow> keys,
         std::span<const TurboWindow> values) {
     if (queries.size() != keys.size())

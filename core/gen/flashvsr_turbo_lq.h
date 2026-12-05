@@ -1,6 +1,6 @@
 #pragma once
 
-#include "flashvsr_turbo_host.h"
+#include "flashvsr_turbo_input.h"
 
 #include <algorithm>
 #include <array>
@@ -156,6 +156,31 @@ public:
         }
         conv1_ = std::move(next);
         previous_ = std::move(features);
+        return tokens;
+    }
+
+    // First chunk uses frame 0 for warm-up then frames 1..16. Later chunks
+    // start immediately after the preceding chunk and use sixteen frames.
+    std::vector<uint16_t> block0_input(RadLaunchFn gemm, RadLaunchFn l2norm, const TurboLQWeights& weights,
+            const TurboProjection& patch, TurboBF16 noise, std::span<const uint8_t> rgb) {
+        const bool warmup = previous_.empty();
+        const auto bytes = std::size_t(h_) * w_ * 16 * 16 * 3;
+        if (rgb.size() / bytes != (warmup ? 17u : 16u) || rgb.size() % bytes)
+            throw std::invalid_argument("invalid FlashVSR+ RGB denoiser chunk");
+        auto next = *this;
+        if (warmup) {
+            next.chunk(gemm, l2norm, weights, rgb.first(bytes));
+            rgb = rgb.subspan(bytes);
+        }
+        std::array<std::vector<uint16_t>, 4> grids;
+        std::array<TurboBF16, 4> conditions;
+        for (int t = 0; t < 4; ++t) {
+            grids[t] = next.chunk(gemm, l2norm, weights, rgb.first(4 * bytes));
+            conditions[t] = grids[t];
+            rgb = rgb.subspan(4 * bytes);
+        }
+        auto tokens = turbo_block0_input(gemm, patch, 2 * h_, 2 * w_, noise, conditions);
+        *this = std::move(next);
         return tokens;
     }
 

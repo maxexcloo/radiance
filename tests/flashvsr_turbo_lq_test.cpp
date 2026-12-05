@@ -24,8 +24,8 @@ TEST(lq_projection_matches_warmup_continuation_and_reset) {
         gain[d] = rad_f32_to_bf16((d % 11 + 3) * .125f);
     }
     constexpr int h = 32, w = 48, bytes = h * w * 3;
-    std::vector<uint8_t> rgb(9 * bytes);
-    for (int t = 0; t < 9; ++t)
+    std::vector<uint8_t> rgb(33 * bytes);
+    for (int t = 0; t < 33; ++t)
         for (int y = 0; y < h; ++y)
             for (int x = 0; x < w; ++x)
                 for (int c = 0; c < 3; ++c)
@@ -96,6 +96,26 @@ TEST(lq_projection_matches_warmup_continuation_and_reset) {
     check_tokens(project(full, 5, 4), 1);
     REQUIRE(project(fresh, 5, 1).empty());
     check_tokens(project(fresh, 5, 4), 2);
+
+    // The runner consumes frame 0 once and four condition grids per denoiser chunk.
+    std::vector<uint16_t> patch(1536 * 64), noise(16 * 4 * 4 * 6);
+    for (int d = 0; d < 1536; ++d)
+        patch[d * 64 + (d * 7 + 3) % 64] = rad_f32_to_bf16((d % 5 + 1) * .25f);
+    constexpr int sites[] = {0, 1553, 13397, 18556, 29948, 36863};
+    constexpr float joined[][6] = {
+        {-.50390625, -.62890625, .02783203125, 2.65625, .296875, .201171875},
+        {-.41796875, -.388671875, .462890625, 3.40625, .62890625, .28515625}
+    };
+    TurboLQProjection conditioned(h, w);
+    for (int chunk = 0; chunk < 2; ++chunk) {
+        for (int i = 0; i < int(noise.size()); ++i)
+            noise[i] = rad_f32_to_bf16(((i * 13 + chunk * 5) % 61 - 30) * .0625f);
+        const auto clip = chunk == 0 ? std::span(rgb).first(17 * bytes) : std::span(rgb).subspan(17 * bytes);
+        const auto entry = conditioned.block0_input(gemm, norm, all, {patch, linear_bias}, noise, clip);
+        REQUIRE_EQ(entry.size(), 4u * 6 * 1536);
+        for (int i = 0; i < 6; ++i)
+            CHECK_EQ(rad_bf16_to_f32(entry[sites[i]]), joined[chunk][i]);
+    }
 }
 
 RAD_TEST_MAIN()

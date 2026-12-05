@@ -48,7 +48,7 @@ TEST(first_sliding_block_matches_two_upstream_chunks) {
     const TurboAttentionWeights att{p[0], p[1], p[2], p[3], nq, nk};
     const TurboAttentionWeights cross{p[2], p[0], p[3], p[1], nk, nq};
     const TurboBlockWeights weights{att, cross, ffn[0], ffn[1], nq, norm_bias, mod};
-    TurboSlidingBlock block(8, width);
+    TurboTransformerBlock block(8, width, TurboLayer::sliding);
     std::vector<uint16_t> x(rows * dim);
     // Synthetic checkpoint-layout weights, pinned forward_stream and CPU math SDPA.
     constexpr int sample_rows[] = {0, 1, 9, 117, 193, 255};

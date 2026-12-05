@@ -15,7 +15,7 @@ struct TurboAttentionWeights {
 
 inline constexpr int turbo_ffn_width = 8960;
 
-// BF16 execution views of blocks.1, with modulation rows in checkpoint order.
+// BF16 execution views of one Turbo block, with modulation rows in checkpoint order.
 struct TurboBlockWeights {
     TurboAttentionWeights self, cross;
     TurboProjection ffn_up, ffn_down;
@@ -27,13 +27,13 @@ struct TurboHostKernels {
 };
 
 // One stream. Context contains valid, already text-embedded tokens in row order.
-class TurboSlidingBlock {
+class TurboTransformerBlock {
 public:
-    TurboSlidingBlock(int height, int width) : height_(height), width_(width) {
+    TurboTransformerBlock(int height, int width, TurboLayer layer) : height_(height), width_(width) {
         if (height <= 0 || width <= 0 || height % 8 || width % 8 ||
             int64_t(height) * width > INT32_MAX / 4)
             throw std::invalid_argument("invalid FlashVSR+ token grid");
-        for (int h = 0; h < turbo_heads; ++h) streams_.emplace_back(height / 8, width / 8);
+        for (int h = 0; h < turbo_heads; ++h) streams_.emplace_back(height / 8, width / 8, layer);
     }
 
     std::vector<uint16_t> chunk(const TurboHostKernels& ops, const TurboBlockWeights& w,
@@ -85,7 +85,7 @@ public:
                 std::copy_n(k.data() + i, turbo_head_dim, kw[win].data() + slot);
                 std::copy_n(v.data() + i, turbo_head_dim, vw[win].data() + slot);
             }
-            const auto attention = turbo_sliding_attention(next[head], qw, kw, vw);
+            const auto attention = turbo_window_attention(next[head], qw, kw, vw);
             for (int row = 0; row < rows; ++row) {
                 const auto [win, slot] = window_slot(row);
                 const auto i = std::size_t(row) * turbo_width + head * turbo_head_dim;
@@ -177,7 +177,7 @@ private:
 
     int height_, width_;
     int64_t offset_ = 0;
-    std::vector<TurboSlidingKV> streams_;
+    std::vector<TurboWindowKV> streams_;
 };
 
 } // namespace flashvsr
