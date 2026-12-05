@@ -72,15 +72,24 @@ def write(out, tensor):
     out.write((x.view(torch.uint16) if x.dtype == torch.bfloat16 else x).numpy().tobytes())
 
 
-if sys.argv[4:] == ["--level3"]:
+level3_spatial = sys.argv[4:] == ["--level3-spatial"]
+if sys.argv[4:] == ["--level3"] or level3_spatial:
     block3 = upstream["Kandinsky6SRResnetBlock3D"](512, 512)
     load(block3, slice_weights("kvae-level3-block0.f32", 5913177908, 56631296,
                                "6b7be363358dc0f90b446762ae70340a1eb6d29b7e84486ce624e5f8c4bfd43c"))
+    if level3_spatial:
+        second3 = upstream["Kandinsky6SRResnetBlock3D"](512, 512)
+        load(second3, slice_weights("kvae-level3-block1.f32", 5969809204, 56631296,
+                                    "8bd58a814dcd430d8344c447f83caa45c5ac4cc732e28076b6b1faf920bf2f24"))
+        down3 = upstream["Kandinsky6SRDownsample"](512, compress_time=False)
+        load(down3, slice_weights("kvae-level3-down.f32", 6026440500, 23076864,
+                                  "2d2f63f74e2e76f5d86cd5a0d2bb7db9dba911850d3c93aeb8632f2d0847f9b9"))
     trace = Path(os.environ["RAD_KANDINSKY_KVAE_TRACE"])
     oracle = bytearray((directory / "kvae_quarter.bin").read_bytes())
     assert hashlib.sha256(oracle).hexdigest() == "ec0c1142125622cbb1a82cc6e4d7c60f39ce74d895bb15611430bf8bc541a249"
     offset = 21 * 16 * 16 * 3 * 4
-    with torch.no_grad(), (directory / "kvae_level3.bin").open("wb") as out:
+    filename = "kvae_level3_spatial.bin" if level3_spatial else "kvae_level3.bin"
+    with torch.no_grad(), (directory / filename).open("wb") as out:
         for dtype, digest in ((torch.float32, "ab9171ad8fab4b462f8ba185a5e4f259b7ca3c5297702ddd7a68cc0269ca0061"),
                               (torch.bfloat16, "b51012e431fd6b207e941372b987e0d3be95a9f2f8e1554ef16b038b6bd60302")):
             block3.to(dtype)
@@ -104,6 +113,18 @@ if sys.argv[4:] == ["--level3"]:
                 assert (reset.float() - y[:, :, 5:].float()).square().mean().sqrt() > 0.05
                 write(out, x)
                 write(out, y)
+                if level3_spatial:
+                    second3.to(dtype)
+                    down3.to(dtype)
+                    cache = second3.make_cache()
+                    chunks = [second3(chunk, cache) for chunk in y.split((5, 1), dim=2)]
+                    z = torch.cat(chunks, 2)
+                    reduced = torch.cat([down3(chunk, {}) for chunk in chunks], 2)
+                    assert reduced.shape == (1, 1024, 6, 1, 1)
+                    wrong = down3(z.flip((-1,)), {})
+                    assert (reduced.float() - wrong.float()).square().mean().sqrt() > 0.05
+                    write(out, z)
+                    write(out, reduced)
     assert offset == len(oracle)
     sys.exit(0)
 

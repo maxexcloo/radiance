@@ -479,13 +479,13 @@ void check_kvae_levels(const std::vector<float>& raw, const std::vector<float>& 
                 std::span(down).subspan(row / 4 * 32, n / 4 * 32)));
             const int count = level1.compressed_frames(frames);
             auto sample = std::span(compressed).subspan(emitted * compressed_plane * 256, count * compressed_plane * 256);
-            REQUIRE_OK(level1.run_compressing_level(ops, level1_weights, compression, frames,
+            REQUIRE_OK(level1.run_down_level(ops, level1_weights, compression, frames,
                 std::span(down).subspan(row / 4 * 32, n / 4 * 32), std::span(wide).subspan(row / 4 * 128, n / 4 * 128),
                 std::span(follow).subspan(row / 4 * 128, n / 4 * 128), sample));
             auto first2 = std::span(encoded).subspan(emitted * compressed_plane * 256, sample.size());
             if (quarter) {
                 const int count2 = level2.compressed_frames(count);
-                REQUIRE_OK(level2.run_compressing_level(ops, level2_weights, down2, count, sample, first2,
+                REQUIRE_OK(level2.run_down_level(ops, level2_weights, down2, count, sample, first2,
                     std::span(last).subspan(emitted * compressed_plane * 256, sample.size()),
                     std::span(output2).subspan(emitted2 * quarter_frame, count2 * quarter_frame)));
                 emitted2 += count2;
@@ -623,15 +623,21 @@ TEST(kandinsky_kvae_encoder_input) {
 }
 
 template<class T>
-void check_kvae_level3(const std::vector<float>& raw, std::ifstream& oracle) {
+void check_kvae_level3(const std::vector<float>& raw, std::ifstream& oracle, bool spatial) {
     using namespace kandinsky_video_sr;
     constexpr bool fp32 = std::is_same_v<T, float>;
     constexpr int plane = 2 * 2 * 512, count = 6 * plane;
     KvaeWeights<T> bank(raw);
-    auto weights = bank.block(512, 512);
+    std::array<KvaeResidualWeights, 2> weights{bank.block(512, 512), {}};
+    KvaeDownWeights down{};
+    if (spatial) {
+        weights[1] = bank.block(512, 512);
+        auto linear = bank.conv(1024, 1024, 1, 1);
+        down = {bank.conv(1024, 512, 1, 3), linear};
+    }
     REQUIRE(bank.cursor == raw.size());
     KvaeOps ops{ref_conv3d_ndhwc, ref_l2norm_chan, ref_add, ref_conv2d_nhwc, ref_s2d_avg_add};
-    std::vector<T> upstream;
+    std::vector<T> upstream, upstream_second, upstream_down;
     auto compare = [&](const char* label, const auto& actual, const auto& expected, bool matched) {
         auto widen = [](T x) -> float {
             if constexpr (fp32) return x;
@@ -639,14 +645,15 @@ void check_kvae_level3(const std::vector<float>& raw, std::ifstream& oracle) {
         };
         double squared = 0, signal = 0;
         float maximum = 0;
-        for (int i = 0; i < count; ++i) {
+        REQUIRE(actual.size() == expected.size());
+        for (size_t i = 0; i < actual.size(); ++i) {
             float error = widen(actual[i]) - widen(expected[i]);
             REQUIRE(std::isfinite(error));
             maximum = std::max(maximum, std::abs(error));
             squared += double(error) * error;
             signal += double(widen(expected[i])) * widen(expected[i]);
         }
-        double rms = std::sqrt(squared / count), relative = std::sqrt(squared / signal);
+        double rms = std::sqrt(squared / actual.size()), relative = std::sqrt(squared / signal);
         std::printf("  %s %s: max %g RMS %g relative %g\n", fp32 ? "FP32" : "BF16", label, maximum, rms, relative);
         if (matched) {
             CHECK(relative < 0.004);
@@ -658,11 +665,46 @@ void check_kvae_level3(const std::vector<float>& raw, std::ifstream& oracle) {
         auto input = read_values<T>(oracle, count), expected = read_values<T>(oracle, count);
         std::vector<T> output(count), whole(count);
         KvaeEncoderLevel<T> level(2, 2), single(2, 2);
-        REQUIRE_OK(level.run_first_block(ops, weights, 5, std::span(input).first(5 * plane),
-                                         std::span(output).first(5 * plane)));
-        REQUIRE_OK(level.run_first_block(ops, weights, 1, std::span(input).last(plane),
-                                         std::span(output).last(plane)));
-        REQUIRE_OK(single.run_first_block(ops, weights, 6, input, whole));
+        std::vector<T> second, reduced;
+        if (spatial) {
+            second.resize(count);
+            reduced.resize(6 * 1024);
+            auto expected_second = read_values<T>(oracle, count);
+            auto expected_down = read_values<T>(oracle, reduced.size());
+            auto chunks = [&](int first, int frames) {
+                auto part = [&](auto& tensor, int stride) {
+                    return std::span(tensor).subspan(first * stride, frames * stride);
+                };
+                REQUIRE_OK(level.run_down_level(ops, weights, down, frames, part(input, plane),
+                    part(output, plane), part(second, plane), part(reduced, 1024)));
+            };
+            chunks(0, 5);
+            chunks(5, 1);
+            std::vector<T> whole_second(count), whole_down(reduced.size());
+            REQUIRE_OK(single.run_down_level(ops, weights, down, 6, input, whole, whole_second, whole_down));
+            CHECK(second == whole_second);
+            CHECK(reduced == whole_down);
+            KvaeEncoderLevel<T> isolated(2, 2);
+            REQUIRE_OK(isolated.run_first_block(ops, weights[1], 6, expected, whole_second));
+            REQUIRE_OK(isolated.run_downsample(ops, down, 6, expected_second, whole_down));
+            compare("isolated second residual", whole_second, expected_second, true);
+            compare("isolated spatial downsample", whole_down, expected_down, true);
+            compare("two residuals from level input", second, expected_second, false);
+            compare("full spatial level from level input", reduced, expected_down, false);
+            if (carried) {
+                compare("second residual chained from RGB", second, upstream_second, false);
+                compare("spatial downsample chained from RGB", reduced, upstream_down, false);
+            } else {
+                upstream_second = std::move(expected_second);
+                upstream_down = std::move(expected_down);
+            }
+        } else {
+            REQUIRE_OK(level.run_first_block(ops, weights[0], 5, std::span(input).first(5 * plane),
+                                             std::span(output).first(5 * plane)));
+            REQUIRE_OK(level.run_first_block(ops, weights[0], 1, std::span(input).last(plane),
+                                             std::span(output).last(plane)));
+            REQUIRE_OK(single.run_first_block(ops, weights[0], 6, input, whole));
+        }
         CHECK(whole == output);
         compare(carried ? "matched native input" : "matched upstream input", output, expected, true);
         if (carried) compare("chained from RGB", output, upstream, false);
@@ -676,9 +718,18 @@ TEST(kandinsky_kvae_level3_block0) {
     std::ifstream f(std::string(cache) + "/kvae-level3-block0.f32", std::ios::binary);
     auto raw = read_values<float>(f, 56631296 / 4);
     REQUIRE(f.peek() == EOF);
-    std::ifstream oracle(std::string(cache) + "/kvae_level3.bin", std::ios::binary);
-    check_kvae_level3<float>(raw, oracle);
-    check_kvae_level3<uint16_t>(raw, oracle);
+    const bool spatial = std::getenv("RAD_KANDINSKY_KVAE_LEVEL3_SPATIAL") != nullptr;
+    if (spatial) {
+        for (const auto& [name, bytes] : {std::pair{"kvae-level3-block1.f32", 56631296}, {"kvae-level3-down.f32", 23076864}}) {
+            std::ifstream range(std::string(cache) + "/" + name, std::ios::binary);
+            auto values = read_values<float>(range, bytes / 4);
+            REQUIRE(range.peek() == EOF);
+            raw.insert(raw.end(), values.begin(), values.end());
+        }
+    }
+    std::ifstream oracle(std::string(cache) + (spatial ? "/kvae_level3_spatial.bin" : "/kvae_level3.bin"), std::ios::binary);
+    check_kvae_level3<float>(raw, oracle, spatial);
+    check_kvae_level3<uint16_t>(raw, oracle, spatial);
     CHECK(oracle.peek() == EOF);
 }
 

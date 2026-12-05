@@ -212,10 +212,10 @@ public:
         return (frames + int(previous_spatial.empty())) / 2;
     }
 
-    int run_compressing_level(const KvaeOps& ops, const std::array<KvaeResidualWeights, 2>& blocks,
+    int run_down_level(const KvaeOps& ops, const std::array<KvaeResidualWeights, 2>& blocks,
                               const KvaeDownWeights& down, int frames, std::span<T> input,
                               std::span<T> first, std::span<T> second, std::span<T> output) {
-        if (frames < 1 || height < 2 || width < 2 || !down.temporal[0].weight.data) return RAD_E_SHAPE;
+        if (frames < 1 || height < 2 || width < 2) return RAD_E_SHAPE;
         auto next = history.blocks;
         int rc = residual(ops, blocks[0], next[0], frames, input, first);
         if (rc != RAD_OK) return rc;

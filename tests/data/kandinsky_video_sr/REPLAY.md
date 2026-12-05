@@ -68,3 +68,26 @@ The pinned block and the native block each consume both inputs. The chained comp
 The upstream-input BF16 comparison passes all matched-input limits. FP32 exceeds the inherited 5e-5 maximum on both inputs. BF16 on the native input exceeds its 0.03125 maximum and 0.001 RMS limits. Both native chunkings (6 and 5+1) agreed bitwise on both inputs and in both dtypes. Resetting upstream history at the final frame produced RMS error above 0.05 in each case. The focused test retains its four failed numerical checks.
 
 The pinned header places the next residual at [5969809204, 6026440500). After that, the spatial downsampler projects 512 to 1,024 channels on a 6×1×1 grid. Two level-four residuals and two middle residuals preserve that grid. The final RMSNorm, SiLU and causal convolution produce 128 posterior moments, of which the mode uses 64 channels. These downstream shapes are traced from source and weights.
+
+## Level-Three Spatial Output
+
+The next replay runs both 512-channel residuals and the spatial downsampler on the six-frame 2×2 grid. Its two additional pinned FP32 ranges are [5969809204, 6026440500) and [6026440500, 6049517364). The generator checks their SHA-256 hashes. The resulting oracle SHA-256 is `b75a8642e1d742d5f0322dd04b0dcb9850af8c4bc25600cd131bad8723347796`.
+
+```sh
+RAD_KANDINSKY_KVAE_TRACE="$CACHE/quarter-trace" python gen_kvae.py "$CACHE" "$VAE" "$PIPELINE" --level3-spatial
+RAD_KANDINSKY_KVAE_CACHE="$CACHE" RAD_KANDINSKY_KVAE_LEVEL3_SPATIAL=1 "$TEST" kandinsky_kvae_level3_block0
+```
+
+Both input paths produced 6×1×1×1024 (6,144 values). Whole and 5+1 native runs agreed bitwise at both residuals and at the spatial output in FP32 and BF16. Reversing the horizontal input positions changed the upstream spatial output by more than 0.05 RMS in each case. In the table, each isolated operation takes the pinned module's input for the specified path. The RGB comparison includes all earlier native errors.
+
+| Boundary and input | FP32 maximum / RMS / relative RMS | BF16 maximum / RMS / relative RMS |
+| --- | --- | --- |
+| Isolated block 1, upstream path | 6.86646e-5 / 4.45291e-6 / 5.48841e-7 | 0.0625 / 0.000568275 / 7.01025e-5 |
+| Isolated spatial, upstream path | 0.000915527 / 6.96202e-5 / 2.78211e-7 | 0.00390625 / 9.09681e-5 / 3.63627e-7 |
+| Isolated block 1, carried path | 6.29425e-5 / 4.34569e-6 / 5.35626e-7 | 0.03125 / 0.000281909 / 3.47835e-5 |
+| Isolated spatial, carried path | 0.0010376 / 6.81596e-5 / 2.72374e-7 | 0 / 0 / 0 |
+| Spatial output chained from RGB | 0.0010376 / 8.63470e-5 / 3.45053e-7 | 4 / 0.409728 / 0.00163781 |
+
+The first new failing boundary is block 1 on upstream input. Its FP32 maximum exceeds 5e-5 and its BF16 maximum exceeds 0.03125. The spatial operation passes every isolated BF16 limit on both input paths and exceeds the FP32 maximum and absolute RMS limits on both. The replay retains all eleven failed checks, including the four earlier block-zero failures.
+
+The next unexecuted operation is `encoder.down.4.block.0` at [6049517364, 6276026164). The two level-four and two middle blocks each retain 6×1×1×1024. The final normalisation, SiLU and convolution yield 6×1×1×128 moments. The pipeline uses the first 64 channels as the posterior mean and scales by 0.910344004631042, yielding 384 latent values for this fixture. These final shapes follow from the pinned encoder and checkpoint header.
