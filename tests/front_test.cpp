@@ -461,7 +461,7 @@ TEST(model_discovery_does_not_restart_the_idle_clock) {
     CHECK_EQ(after_work.leases, 0);
 }
 
-TEST(discovery_reports_declared_limits_while_parked_without_waking_a_model) {
+TEST(discovery_keeps_declared_limits_after_parking_and_unloading) {
     FakeImageGen image;
     image.inf.max_refs = 0;
     image.inf.max_tokens = 768;
@@ -510,7 +510,7 @@ TEST(discovery_reports_declared_limits_while_parked_without_waking_a_model) {
     front.set_parked("painter", true);
     check("parked", caps);
     front.set_parked("painter", false);
-    check("cold", nullptr);
+    check("cold", caps);
 }
 
 /* A virtual id (§8.5) is not a model: it routes to whichever member answers, refuses reads
