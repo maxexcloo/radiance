@@ -9,6 +9,7 @@
 #include "host_kargs_main.h"
 
 #include "rad_internal.h"
+#include "rad_plugin.h"
 #include "device/aql.h"
 #include "device/device.h"
 #include "device/directio.h"
@@ -16,11 +17,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <functional>
 #include <random>
 #include <vector>
@@ -201,49 +204,36 @@ TEST(a_chained_kernel_sees_a_shared_value_the_launch_in_front_wrote) {
  * counts on the pass beside it to have turned the L2 over). */
 /* The prefetch stream (rad_xp_stream_create, agent-scope acquires) also reads its own arguments
  * from a host-written ring: across three laps every launch must see its own slot. */
-TEST(a_prefetch_stream_launch_reads_its_own_arguments_after_the_ring_has_lapped) {
-    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("the prefetch stream is an AQL stream");
-    const unsigned n = 3 * 4096 + 517;
-    RadStream xs = nullptr;
-    if (rad_xp_stream_create(&xs) != RAD_OK || !xs) SKIP("no prefetch stream on this device");
+static void check_chain_marks(RadStream s, unsigned n, int infer_mode) {
     DevBuf<unsigned> seen((int64_t)n * sizeof(unsigned), RAD_MEM_DEVICE);
     REQUIRE(!!seen);
     std::vector<unsigned> got(n);
-    {
-        rad_dev_chain_infer(1);
-        CHECK_OK(rad_memset_async(seen, 0, (int64_t)n * sizeof(unsigned), xs));
-        CHECK_OK(rad_stream_sync(xs));
-        CHECK_OK(rad::aql::chain_marks(xs, seen, n));
-        CHECK_OK(rad_stream_sync(xs));
-        CHECK_OK(rad_memcpy_async(got.data(), seen, (int64_t)n * sizeof(unsigned), xs));
-        CHECK_OK(rad_stream_sync(xs));
-        unsigned wrong = 0;
-        for (unsigned i = 0; i < n; ++i) wrong += got[i] != i + 1u;
-        CHECK_EQ(wrong, 0u);
-    }
+    rad_dev_chain_infer(infer_mode);
+    CHECK_OK(rad_memset_async(seen, 0, (int64_t)n * sizeof(unsigned), s));
+    CHECK_OK(rad_stream_sync(s));
+    CHECK_OK(rad::aql::chain_marks(s, seen, n));
+    CHECK_OK(rad_stream_sync(s));
+    CHECK_OK(rad_memcpy_async(got.data(), seen, (int64_t)n * sizeof(unsigned), s));
+    CHECK_OK(rad_stream_sync(s));
+    unsigned wrong = 0;
+    for (unsigned i = 0; i < n; ++i) wrong += got[i] != i + 1u;
+    CHECK_EQ(wrong, 0u);
+}
+
+TEST(a_prefetch_stream_launch_reads_its_own_arguments_after_the_ring_has_lapped) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("the prefetch stream is an AQL stream");
+    RadStream xs = nullptr;
+    if (rad_xp_stream_create(&xs) != RAD_OK || !xs) SKIP("no prefetch stream on this device");
+    check_chain_marks(xs, 3 * 4096 + 517, 1);
     rad_dev_chain_infer(0);
     rad_stream_destroy(xs);
 }
 
 TEST(a_chained_launch_reads_its_own_arguments_after_the_ring_has_lapped) {
     if (std::strcmp(rad::device_backend_name(), "aql") != 0) SKIP("launches chain on the AQL backend only");
-    const unsigned n = 3 * 4096 + 517;
     Stream st;
-    DevBuf<unsigned> seen((int64_t)n * sizeof(unsigned), RAD_MEM_DEVICE);
-    REQUIRE(!!seen);
-    std::vector<unsigned> got(n);
-    for (int fenced = 0; fenced < 2; ++fenced) {
-        rad_dev_chain_infer(fenced ? 1 : 2);
-        CHECK_OK(rad_memset_async(seen, 0, (int64_t)n * sizeof(unsigned), st.s));
-        CHECK_OK(rad_stream_sync(st.s));
-        CHECK_OK(rad::aql::chain_marks(st.s, seen, n));
-        CHECK_OK(rad_stream_sync(st.s));
-        CHECK_OK(rad_memcpy_async(got.data(), seen, (int64_t)n * sizeof(unsigned), st.s));
-        CHECK_OK(rad_stream_sync(st.s));
-        unsigned wrong = 0;
-        for (unsigned i = 0; i < n; ++i) wrong += got[i] != i + 1u;
-        CHECK_EQ(wrong, 0u);
-    }
+    for (int fenced = 0; fenced < 2; ++fenced)
+        check_chain_marks(st.s, 3 * 4096 + 517, fenced ? 1 : 2);
     rad_dev_chain_infer(0);
 }
 
@@ -276,6 +266,10 @@ TEST(a_copy_issued_after_a_pause_finds_the_record_written_for_it) {
             CHECK_OK(rad_memset_async(seen, 0, (int64_t)words * sizeof(unsigned), st.s));
             CHECK_OK(rad_stream_sync(st.s));
             rad_dev_chain_infer(fenced ? 1 : 2);
+            /* A card that keeps its argument ring in pinned host memory does not chain, and this
+             * asks what a chained launch finds: there is none to ask. */
+            if (!rad::aql::chains(st.s))
+                SKIP("the card keeps kernel arguments in host memory, where launches do not chain");
             for (unsigned i = 0; i < n; ++i) {
                 /* In runs of eight with a host wait between them, as a recall ends in one. */
                 if (i % 8 == 0) CHECK_OK(rad_stream_sync(st.s));
@@ -764,6 +758,128 @@ TEST(memcpy_2d_respects_the_pitch) {
 
     /* A pitch shorter than the row is a caller bug and is refused, not clamped. */
     CHECK(rad_memcpy_2d_async(d, W - 1, s, SP, W, H, st.s) < 0);
+}
+
+/* ------------------------------------------------------------------ the converting copy */
+
+/* f32 values that exercise every branch of the conversions: signed zeros, infinities, a NaN,
+ * values either side of f16's largest finite value and of its least normal, ties that round to
+ * even in bf16 and f16, subnormals of both, and then random bit patterns across the whole range. */
+static std::vector<float> cvt_values(int64_t n) {
+    const uint32_t edges[] = {
+        0x00000000u, 0x80000000u, 0x7f800000u, 0xff800000u, 0x7fc00001u, 0xffa00000u,
+        0x477fe000u, 0x477fefffu, 0x477ff000u, 0x477ff001u, 0x47800000u, 0xc77ff000u,
+        0x7f7fffffu, 0x38800000u, 0x387fffffu, 0x33800000u, 0x33000000u, 0x33000001u,
+        0x32ffffffu, 0x00000001u, 0x3f808000u, 0x3f818000u, 0x3f800fffu, 0x3f801000u,
+        0x3f803000u, 0x7f7f8000u, 0x3dcccccdu, 0xbdcccccdu, 0x3a83126fu, 0xb8d1b717u };
+    std::vector<float> v;
+    for (uint32_t u : edges) v.push_back(__builtin_bit_cast(float, u));
+    uint32_t x = 0x1234567u;
+    while ((int64_t)v.size() < n) {
+        x = x * 1664525u + 1013904223u;
+        /* Half arbitrary bit patterns, half O(0.01..10) values like a recurrent state's. */
+        const float f = (v.size() & 1) ? __builtin_bit_cast(float, x)
+                                       : ((float)(int32_t)x / 2147483648.0f) * 10.0f;
+        v.push_back(f);
+    }
+    return v;
+}
+
+static uint16_t want_narrow(float f, int dt) {
+    if (dt == RAD_BF16) return rad_f32_to_bf16(f);
+    /* rad_f32_to_f16 rounds past 65504 to an infinity; the converting copy saturates instead. */
+    const uint16_t h = rad_f32_to_f16(f);
+    return std::isfinite(f) && (h & 0x7fffu) == 0x7c00u ? (uint16_t)((h & 0x8000u) | 0x7bffu) : h;
+}
+
+static float want_widen(uint16_t h, int dt) {
+    return dt == RAD_BF16 ? rad_bf16_to_f32(h) : rad_f16_to_f32(h);
+}
+
+/* f32 rows out to a narrow form and back, through device memory, each row at its own pitch, against
+ * abi/rad_plugin.h's conversions bit for bit: what the card's kernel stores must be what the host
+ * backend stores, since a snapshot is written on one and read back by the same arithmetic. A row of
+ * a multiple of 8 elements on 16-byte pitches takes the card's vector form; 13 elements on odd
+ * pitches its element form. The bytes between rows are someone else's and survive. */
+TEST(a_converting_copy_rounds_as_the_abi_conversions_do) {
+    Stream st;
+    for (const int dt : { (int)RAD_BF16, (int)RAD_F16 }) {
+        /* n, rows, the f32 pitch and the narrow pitch */
+        using Shape = std::tuple<int64_t, int64_t, int64_t, int64_t>;
+        for (const auto& [n, h, sp, np] :
+             std::vector<Shape>{ { 256, 9, 256 * 4 + 32, 256 * 2 + 16 },
+                                 { 13, 7, 13 * 4 + 12, 13 * 2 + 6 } }) {
+            const std::vector<float> v = cvt_values(n * h);
+            DevBuf<uint8_t> src(sp * h, RAD_MEM_HOST_PINNED);
+            DevBuf<uint8_t> mid(np * h, RAD_MEM_DEVICE);
+            DevBuf<uint8_t> narrow(np * h, RAD_MEM_HOST_PINNED);
+            DevBuf<uint8_t> back(sp * h, RAD_MEM_HOST_PINNED);
+            CHECK(src && mid && narrow && back);
+            if (!src || !mid || !narrow || !back) return;
+            std::memset(src, 0x5A, (size_t)(sp * h));
+            for (int64_t r = 0; r < h; ++r)
+                std::memcpy(src + r * sp, v.data() + r * n, (size_t)(n * 4));
+            CHECK_OK(rad_memset_async(mid, 0xCC, np * h, st.s));
+            CHECK_OK(rad_memset_async(back, 0xCC, sp * h, st.s));
+            CHECK_OK(rad_memcpy_2d_cvt_async(mid, np, dt, src, sp, RAD_F32, n, h, st.s));
+            CHECK_OK(rad_memcpy_async(narrow, mid, np * h, st.s));
+            CHECK_OK(rad_memcpy_2d_cvt_async(back, sp, RAD_F32, mid, np, dt, n, h, st.s));
+            CHECK_OK(rad_stream_sync(st.s));
+            int64_t bad_n = 0, bad_w = 0, pad = 0;
+            for (int64_t r = 0; r < h; ++r) {
+                const uint16_t* q = (const uint16_t*)(narrow + r * np);
+                const uint32_t* w = (const uint32_t*)(back + r * sp);
+                for (int64_t i = 0; i < n; ++i) {
+                    const uint16_t e = want_narrow(v[(size_t)(r * n + i)], dt);
+                    if (q[i] != e) {
+                        if (bad_n++ < 4)
+                            fprintf(stderr, "    %s: %08x stored as %04x, want %04x\n",
+                                    rad_dtype_name((uint32_t)dt),
+                                    __builtin_bit_cast(uint32_t, v[(size_t)(r * n + i)]),
+                                    q[i], e);
+                    }
+                    if (w[i] != __builtin_bit_cast(uint32_t, want_widen(e, dt))) ++bad_w;
+                }
+                for (int64_t b = n * 2; b < np; ++b) pad += narrow[r * np + b] != 0xCC;
+                for (int64_t b = n * 4; b < sp; ++b) pad += back[r * sp + b] != 0xCC;
+            }
+            CHECK_EQ(bad_n, 0ll);
+            CHECK_EQ(bad_w, 0ll);
+            CHECK_EQ(pad, 0ll);
+        }
+    }
+}
+
+/* What the converting copy refuses, and the one pair it hands to the plain copy. */
+TEST(a_converting_copy_refuses_what_it_does_not_convert) {
+    Stream st;
+    DevBuf<uint8_t> a(4096, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> b(4096, RAD_MEM_HOST_PINNED);
+    CHECK(a && b);
+    if (!a || !b) return;
+    fill(a, 4096, 0xF00D);
+    std::memset(b, 0, 4096);
+    /* Equal dtypes: a pitched copy of the bytes, 64 elements of each 512-byte row. */
+    CHECK_OK(rad_memcpy_2d_cvt_async(b, 512, RAD_F32, a, 512, RAD_F32, 64, 4, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    int64_t rows_wrong = 0, pad_wrong = 0;
+    for (int64_t r = 0; r < 4; ++r) {
+        rows_wrong += std::memcmp(a + r * 512, b + r * 512, 256) != 0;
+        for (int64_t c = 256; c < 512; ++c) pad_wrong += b[r * 512 + c] != 0;
+    }
+    CHECK_EQ(rows_wrong, 0ll);
+    CHECK_EQ(pad_wrong, 0ll);
+    /* No conversion between the two 16-bit forms, nor from an integer. */
+    CHECK_EQ(rad_memcpy_2d_cvt_async(b, 512, RAD_F16, a, 512, RAD_BF16, 64, 4, st.s),
+             RAD_E_UNSUPPORTED);
+    CHECK_EQ(rad_memcpy_2d_cvt_async(b, 512, RAD_BF16, a, 512, RAD_I32, 64, 4, st.s),
+             RAD_E_UNSUPPORTED);
+    /* A pitch shorter than its side's row. */
+    CHECK_EQ(rad_memcpy_2d_cvt_async(b, 127, RAD_BF16, a, 512, RAD_F32, 64, 4, st.s),
+             RAD_E_INVAL);
+    CHECK_EQ(rad_memcpy_2d_cvt_async(b, 512, RAD_BF16, a, 255, RAD_F32, 64, 4, st.s),
+             RAD_E_INVAL);
+    CHECK_OK(rad_stream_sync(st.s));
 }
 
 /* Three laps of the kernel argument ring with no host wait. A backend that keeps kernel arguments
@@ -1915,6 +2031,24 @@ std::string park_dir() {
     return ::mkdir(d.c_str(), 0700) == 0 ? d : "";
 }
 
+rad::PageOut disk_req(const std::string& dir, int64_t host_budget = 0) {
+    rad::PageOut r;
+    r.host_budget = host_budget;
+    r.dir = dir;
+    return r;
+}
+
+rad::PageResult page_out_ok(const Paged& a, const rad::PageOut& req = rad::PageOut{}) {
+    rad::PageResult res;
+    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    return res;
+}
+
+void page_in_exact(Paged& a) {
+    CHECK_OK(rad::dev_page_in(a.owner));
+    CHECK_EQ(a.first_bad(), -1);
+}
+
 }  // namespace
 
 /* Three and a bit chunks, so the last one is short. */
@@ -1932,11 +2066,10 @@ TEST(a_chunk_remapped_right_after_its_release_keeps_what_is_written) {
     const auto* be = rad::active_backend();
     char* res = (char*)be->vmem_reserve(K * c, rad::VMem::granularity());
     CHECK(res != nullptr);
-    RadStream s = nullptr;
-    CHECK_OK(rad_stream_create(&s, 0));
+    Stream st;
     std::vector<uint8_t> want((size_t)(K * c));
     fill(want.data(), K * c, 99u);
-    uint8_t* h = (uint8_t*)rad_dev_alloc(K * c, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> h(K * c, RAD_MEM_HOST_PINNED);
     CHECK(h != nullptr);
     for (int round = 0; round < 3; ++round) {
         for (int k = 0; k < K; ++k) CHECK_OK(be->vmem_commit(res + k * c, c));
@@ -1944,18 +2077,16 @@ TEST(a_chunk_remapped_right_after_its_release_keeps_what_is_written) {
         std::memcpy(h, want.data(), (size_t)(K * c));
         for (int k = 0; k < K; ++k) CHECK_OK(be->vmem_commit(res + k * c, c));
         CHECK_OK(rad::dev_settle_maps());
-        for (int k = 0; k < K; ++k) CHECK_OK(rad_memcpy_async(res + k * c, h + k * c, c, s));
-        CHECK_OK(rad_stream_sync(s));
+        for (int k = 0; k < K; ++k) CHECK_OK(rad_memcpy_async(res + k * c, h + k * c, c, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
         std::memset(h, 0, (size_t)(K * c));
-        CHECK_OK(rad_memcpy_async(h, res, K * c, s));
-        CHECK_OK(rad_stream_sync(s));
+        CHECK_OK(rad_memcpy_async(h, res, K * c, st.s));
+        CHECK_OK(rad_stream_sync(st.s));
         for (int k = 0; k < K; ++k)
             CHECK_EQ(std::memcmp(h + k * c, want.data() + k * c, (size_t)c), 0);
         for (int k = 0; k < K; ++k) CHECK_OK(be->vmem_decommit(res + k * c, c));
     }
-    rad_dev_free(h, RAD_MEM_HOST_PINNED);
     be->vmem_release(res, K * c);
-    rad_stream_destroy(s);
 }
 
 TEST(a_parked_allocation_comes_back_exact_from_host_copies) {
@@ -1964,13 +2095,10 @@ TEST(a_parked_allocation_comes_back_exact_from_host_copies) {
     CHECK(a.d != nullptr);
     CHECK_OK(a.upload());
     CHECK_EQ(a.first_bad(), -1);   /* the round trip itself, before any park */
-    rad::PageOut req;
-    rad::PageResult res;
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    const rad::PageResult res = page_out_ok(a);
     CHECK_EQ(res.disk, 0);
     CHECK(res.host >= kParkBytes);
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
+    page_in_exact(a);
 }
 
 TEST(a_parked_allocation_comes_back_exact_from_the_disk_tier) {
@@ -1979,24 +2107,19 @@ TEST(a_parked_allocation_comes_back_exact_from_the_disk_tier) {
     CHECK(!dir.empty());
     Paged a(9102, kParkBytes, 12u);
     CHECK_OK(a.upload());
-    rad::PageOut req;
-    req.host_budget = 0;
-    req.dir = dir;
-    rad::PageResult res;
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    const rad::PageOut req = disk_req(dir);
+    rad::PageResult res = page_out_ok(a, req);
     CHECK_EQ(res.host, 0);
     CHECK(res.disk >= kParkBytes);
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
+    page_in_exact(a);
     /* Sealed, the disk copy stays good for the next park, which writes nothing. */
     rad::dev_page_seal(a.d);
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    (void)page_out_ok(a, req);
     CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    res = page_out_ok(a, req);
     CHECK_EQ(res.disk, 0);
     CHECK(res.reused >= kParkBytes);
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
+    page_in_exact(a);
 }
 
 /* More chunks than a page-out batch (16) and than the read-back's staging ring (16), so buffers
@@ -2008,14 +2131,8 @@ TEST(a_large_parked_allocation_comes_back_exact_from_the_disk_tier) {
     Paged a(9105, n, 15u);
     CHECK(a.d != nullptr);
     CHECK_OK(a.upload());
-    rad::PageOut req;
-    req.host_budget = 0;
-    req.dir = dir;
-    rad::PageResult res;
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
-    CHECK(res.disk >= n);
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
+    CHECK(page_out_ok(a, disk_req(dir)).disk >= n);
+    page_in_exact(a);
 }
 
 /* An engine owns several pageable allocations, each with its own page file. */
@@ -2024,34 +2141,20 @@ TEST(two_allocations_of_one_owner_come_back_exact_from_the_disk_tier) {
     const std::string dir = park_dir();
     const int64_t n = 6 * kParkChunk + (3 << 20);
     Paged a(9106, n, 21u);
-    void* d2 = rad_dev_alloc(n / 2, RAD_MEM_DEVICE);   /* same owner: a's scope is current */
-    CHECK(a.d != nullptr && d2 != nullptr);
+    DevBuf<uint8_t> d2(n / 2, RAD_MEM_DEVICE);   /* same owner: a's scope is current */
+    DevBuf<uint8_t> h(n / 2, RAD_MEM_HOST_PINNED);
+    CHECK(a.d != nullptr && d2 != nullptr && h != nullptr);
     std::vector<uint8_t> want2((size_t)(n / 2));
     fill(want2.data(), n / 2, 22u);   /* not 20: the filler sets the seed's low bit, so 20 is 21 */
-    {
-        void* h = rad_dev_alloc(n / 2, RAD_MEM_HOST_PINNED);
-        std::memcpy(h, want2.data(), (size_t)(n / 2));
-        CHECK_OK(rad_memcpy_async(d2, h, n / 2, a.s));
-        CHECK_OK(rad_stream_sync(a.s));
-        rad_dev_free(h, RAD_MEM_HOST_PINNED);
-    }
+    std::memcpy(h, want2.data(), (size_t)(n / 2));
+    CHECK_OK(rad_memcpy_async(d2, h, n / 2, a.s));
+    CHECK_OK(rad_stream_sync(a.s));
     CHECK_OK(a.upload());
-    rad::PageOut req;
-    req.host_budget = 0;
-    req.dir = dir;
-    rad::PageResult res;
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
-    CHECK(res.disk >= n + n / 2);
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
-    {
-        void* h = rad_dev_alloc(n / 2, RAD_MEM_HOST_PINNED);
-        CHECK_OK(rad_memcpy_async(h, d2, n / 2, a.s));
-        CHECK_OK(rad_stream_sync(a.s));
-        CHECK_EQ(std::memcmp(h, want2.data(), (size_t)(n / 2)), 0);
-        rad_dev_free(h, RAD_MEM_HOST_PINNED);
-    }
-    rad_dev_free(d2, RAD_MEM_DEVICE);
+    CHECK(page_out_ok(a, disk_req(dir)).disk >= n + n / 2);
+    page_in_exact(a);
+    CHECK_OK(rad_memcpy_async(h, d2, n / 2, a.s));
+    CHECK_OK(rad_stream_sync(a.s));
+    CHECK_EQ(std::memcmp(h, want2.data(), (size_t)(n / 2)), 0);
 }
 
 TEST(a_partial_park_takes_only_what_is_asked_and_comes_back_exact) {
@@ -2060,20 +2163,16 @@ TEST(a_partial_park_takes_only_what_is_asked_and_comes_back_exact) {
     Paged a(9103, kParkBytes, 13u);
     CHECK_OK(a.upload());
     const int dev = 0;   /* Paged allocates on card 0 */
-    rad::PageOut req;
+    rad::PageOut req = disk_req(dir, kParkChunk);  /* what does not fit goes to disk */
     req.want[dev] = (int64_t)100 << 20;
-    req.host_budget = kParkChunk;  /* what does not fit goes to disk */
-    req.dir = dir;
-    rad::PageResult res;
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    rad::PageResult res = page_out_ok(a, req);
     /* Whole chunks, from the top: the short last one and two more, not all four. */
     CHECK(res.freed[dev] >= ((int64_t)100 << 20));
     CHECK(res.freed[dev] < kParkBytes);
     CHECK_EQ(res.host + res.disk, res.freed[dev]);
     CHECK(res.host <= kParkChunk);
     CHECK(res.disk > 0);
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
+    page_in_exact(a);
 }
 
 TEST(a_chunk_loaded_from_a_container_parks_against_it) {
@@ -2100,22 +2199,15 @@ TEST(a_chunk_loaded_from_a_container_parks_against_it) {
     rad::dev_page_source(a.d, fid, at, (int64_t)100 << 20, 1, 0);
     const int64_t rows = (from - ((int64_t)100 << 20)) / 4096;
     rad::dev_page_source((char*)a.d + ((int64_t)100 << 20), fid, at + ((int64_t)100 << 20), 4096, rows, 4096);
-    rad::PageOut req;
-    req.host_budget = 0;
-    req.dir = dir;
-    rad::PageResult res;
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
-    CHECK(res.file >= 3 * kParkChunk);
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
+    const rad::PageOut req = disk_req(dir);
+    CHECK(page_out_ok(a, req).file >= 3 * kParkChunk);
+    page_in_exact(a);
     /* A write since the load: that chunk no longer matches, and goes to disk instead. */
     a.want[70 << 20] ^= 0xff;
     CHECK_OK(a.upload());
     rad::dev_page_invalidate((char*)a.d + (70 << 20), 1);
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
-    CHECK(res.disk >= kParkChunk);
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
+    CHECK(page_out_ok(a, req).disk >= kParkChunk);
+    page_in_exact(a);
 }
 
 /* A write into a sealed chunk after a park leaves its copy exact but for the blocks written: the
@@ -2139,19 +2231,15 @@ TEST(a_write_after_a_park_moves_only_its_blocks_back_out) {
         Paged a(9107 + host, kParkBytes, 31u + 2 * host);
         CHECK_OK(a.upload());
         rad::dev_page_seal(a.d);
-        rad::PageOut req;
-        req.host_budget = host ? ((int64_t)1 << 30) : 0;
-        req.dir = dir;
-        rad::PageResult res;
-        CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+        const rad::PageOut req = disk_req(dir, host ? ((int64_t)1 << 30) : 0);
+        (void)page_out_ok(a, req);
         CHECK_OK(rad::dev_page_in(a.owner));
         scribble(a, 0x5a);
-        CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+        rad::PageResult res = page_out_ok(a, req);
         CHECK_EQ(host ? res.host : res.disk, 3 * blk);
         CHECK_EQ(host ? res.disk : res.host, 0);
         CHECK_EQ(res.reused, res.freed[0] - 3 * blk);   /* the span: kParkBytes rounded up */
-        CHECK_OK(rad::dev_page_in(a.owner));
-        CHECK_EQ(a.first_bad(), -1);
+        page_in_exact(a);
     }
 }
 
@@ -2168,11 +2256,7 @@ TEST(an_allocation_its_owner_refills_parks_with_no_copy_and_comes_back_to_be_fil
     rad::dev_page_refilled(a.d);
     CHECK_EQ(rad::dev_page_uncopied(a.owner), 0);
     for (int round = 0; round < 2; ++round) {
-        rad::PageOut req;
-        req.host_budget = (int64_t)1 << 30;
-        req.dir = dir;
-        rad::PageResult res;
-        CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+        rad::PageResult res = page_out_ok(a, disk_req(dir, (int64_t)1 << 30));
         CHECK_EQ(res.host, 0);
         CHECK_EQ(res.disk, 0);
         CHECK_EQ(res.file, res.freed[0]);
@@ -2191,8 +2275,7 @@ TEST(an_allocation_its_owner_refills_parks_with_no_copy_and_comes_back_to_be_fil
      * back only those. */
     rad::PageOut part;
     part.want[0] = kParkChunk;
-    rad::PageResult res;
-    CHECK_OK(rad::dev_page_out(a.owner, part, &res));
+    rad::PageResult res = page_out_ok(a, part);
     CHECK(res.file >= kParkChunk);
     CHECK(res.file < res.freed[0] + 1 && res.file < kParkBytes);
     std::vector<rad::PageSpan> spans;
@@ -2217,10 +2300,7 @@ TEST(container_weights_and_mutable_adapters_survive_park_and_refill) {
     for (int round = 0; round < 2; ++round) {
         fill(adapter.want.data(), adapter.n, (uint32_t)(79 + 2 * round));
         CHECK_OK(adapter.upload());
-        rad::PageOut request;
-        request.host_budget = (int64_t)1 << 30;
-        rad::PageResult result;
-        CHECK_OK(rad::dev_page_out(weights.owner, request, &result));
+        const rad::PageResult result = page_out_ok(weights, disk_req("", (int64_t)1 << 30));
         CHECK(result.file >= weights.n);
         CHECK(result.host >= adapter.n);
         CHECK(result.host < weights.n + adapter.n);
@@ -2247,9 +2327,7 @@ TEST(a_refilled_allocation_fills_into_host_memory_and_keeps_that_copy) {
     CHECK_OK(a.upload());
     rad::dev_page_seal(a.d);
     rad::dev_page_refilled(a.d);
-    rad::PageOut req;
-    rad::PageResult res;
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    (void)page_out_ok(a);
     const std::vector<rad::PageSpan> pend = rad::dev_page_refill_chunks(a.owner);
     CHECK_EQ(pend.size(), (size_t)4);
     CHECK(rad::dev_page_fillable(a.owner) >= kParkBytes);
@@ -2263,7 +2341,7 @@ TEST(a_refilled_allocation_fills_into_host_memory_and_keeps_that_copy) {
     CHECK(spans.empty());
     CHECK_EQ(a.first_bad(), -1);
     /* The kept copy is exact: the park swaps, copies nothing, and the restore copies it back. */
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    rad::PageResult res = page_out_ok(a);
     CHECK_EQ(res.reused, res.freed[0]);
     CHECK_EQ(res.file, 0);
     CHECK_EQ(res.host, 0);
@@ -2271,7 +2349,7 @@ TEST(a_refilled_allocation_fills_into_host_memory_and_keeps_that_copy) {
     CHECK(spans.empty());
     CHECK_EQ(a.first_bad(), -1);
     /* Dropped while parked, the copies leave the chunks to the owner again. */
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    (void)page_out_ok(a);
     CHECK(rad::dev_page_drop_host(a.owner) >= kParkBytes);
     CHECK_EQ(rad::dev_page_refill_chunks(a.owner).size(), (size_t)4);
     CHECK_OK(rad::dev_page_in(a.owner, &spans));
@@ -2279,7 +2357,7 @@ TEST(a_refilled_allocation_fills_into_host_memory_and_keeps_that_copy) {
     CHECK_OK(a.upload());
     CHECK_EQ(a.first_bad(), -1);
     /* A fill that fails gives its host memory back and leaves the chunks to be refilled. */
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    (void)page_out_ok(a);
     const int64_t host0 = rad::dev_page_host_bytes();
     const std::vector<rad::PageSpan> again = rad::dev_page_refill_chunks(a.owner);
     CHECK_OK(rad::dev_page_fill_begin(a.owner, again));
@@ -2302,23 +2380,19 @@ TEST(a_parked_chunk_is_read_and_written_in_place_from_host_memory) {
     Paged a(9109, kParkBytes, 41u);
     CHECK_OK(a.upload());
     rad::dev_page_seal(a.d);
-    rad::PageOut req;
-    req.host_budget = (int64_t)1 << 30;
-    rad::PageResult res;
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    const rad::PageOut req = disk_req("", (int64_t)1 << 30);
+    rad::PageResult res = page_out_ok(a, req);
     CHECK(res.host >= kParkBytes);
     CHECK(rad::dev_page_host_bytes() >= kParkBytes);
     CHECK_EQ(a.first_bad(), -1);            /* read in place, out of host memory */
     a.want[(size_t)(100 << 20)] ^= 0x3c;    /* written in place */
     CHECK_OK(a.upload());
     rad::dev_page_invalidate((char*)a.d + (100 << 20), 1);
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    page_in_exact(a);
+    res = page_out_ok(a, req);
     CHECK_EQ(res.host, 0);
     CHECK_EQ(res.reused, res.freed[0]);
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
+    page_in_exact(a);
     /* The kept copies go; the host memory with them. */
     const int64_t before = rad::dev_page_host_bytes();
     CHECK(rad::dev_page_drop_copies(a.owner) >= kParkBytes);
@@ -2333,10 +2407,8 @@ TEST(a_live_restore_serves_from_host_memory_until_promoted) {
     Paged a(9110, kParkBytes, 51u);
     CHECK_OK(a.upload());
     rad::dev_page_seal(a.d);
-    rad::PageOut req;
-    req.host_budget = (int64_t)1 << 30;
-    rad::PageResult res;
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    const rad::PageOut req = disk_req("", (int64_t)1 << 30);
+    rad::PageResult res = page_out_ok(a, req);
     int64_t left = 0;
     CHECK_OK(rad::dev_page_in_live(a.owner, &left));
     CHECK_EQ(left, res.freed[0]);
@@ -2364,10 +2436,8 @@ TEST(a_live_restore_serves_from_host_memory_until_promoted) {
     CHECK_EQ(rad::dev_page_live_bytes(a.owner), 0);
     CHECK_EQ(a.first_bad(), -1);
     /* Promoted with its host copy kept: the next park is a swap. */
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
-    CHECK_EQ(res.host, 0);
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
+    CHECK_EQ(page_out_ok(a, req).host, 0);
+    page_in_exact(a);
 }
 
 /* Parked to the disk tier alone, then read into host memory while it waits: the chunks are
@@ -2378,11 +2448,7 @@ TEST(a_chunk_parked_on_the_drive_fills_into_host_memory_and_comes_back_exact) {
     CHECK(!dir.empty());
     Paged a(9111, kParkBytes, 61u);
     CHECK_OK(a.upload());
-    rad::PageOut req;
-    req.host_budget = 0;
-    req.dir = dir;
-    rad::PageResult res;
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
+    rad::PageResult res = page_out_ok(a, disk_req(dir));
     CHECK_EQ(res.host, 0);
     const int64_t out = res.freed[0];
     CHECK_EQ(rad::dev_page_fillable(a.owner), out);
@@ -2395,8 +2461,7 @@ TEST(a_chunk_parked_on_the_drive_fills_into_host_memory_and_comes_back_exact) {
     CHECK_EQ(rad::dev_page_fill_host(a.owner, INT64_MAX), 0);
     CHECK_EQ(rad::dev_page_host_bytes() - held, out);
     CHECK_EQ(a.first_bad(), -1);   /* read in place from host memory */
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
+    page_in_exact(a);
     CHECK_EQ(rad::dev_page_host_bytes(), held);
 }
 
@@ -2411,12 +2476,8 @@ TEST(a_chunk_written_in_place_does_not_go_out_against_its_stale_drive_copy) {
     Paged a(9112, kParkBytes, 71u);
     CHECK_OK(a.upload());
     rad::dev_page_seal(a.d);
-    rad::PageOut req;
-    req.host_budget = 0;
-    req.dir = dir;
-    rad::PageResult res;
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
-    const int64_t out = res.freed[0];
+    const rad::PageOut req = disk_req(dir);
+    const int64_t out = page_out_ok(a, req).freed[0];
     CHECK_EQ(rad::dev_page_fill_host(a.owner, INT64_MAX), out);
     int64_t left = 0;
     CHECK_OK(rad::dev_page_in_live(a.owner, &left));
@@ -2435,10 +2496,8 @@ TEST(a_chunk_written_in_place_does_not_go_out_against_its_stale_drive_copy) {
     CHECK_EQ(moved, left);
     CHECK_EQ(a.first_bad(), -1);
     (void)rad::dev_page_drop_copies(a.owner);
-    CHECK_OK(rad::dev_page_out(a.owner, req, &res));
-    CHECK(res.disk >= kParkChunk);          /* the written chunk, at least, went to the drive again */
-    CHECK_OK(rad::dev_page_in(a.owner));
-    CHECK_EQ(a.first_bad(), -1);
+    CHECK(page_out_ok(a, req).disk >= kParkChunk);   /* the written chunk, at least, went to the drive again */
+    page_in_exact(a);
 }
 
 /* Granules mapped and unmapped at random, so the physical pages a freed granule held come back
@@ -2515,6 +2574,66 @@ TEST(granules_remapped_at_random_never_share_a_page) {
     rad_dev_free(stage, RAD_MEM_HOST_PINNED);
     rad_dev_free(back, RAD_MEM_HOST_PINNED);
     rad_stream_destroy(s);
+}
+
+/* dev_page_trim_scratch drops idle pinned staging and pageable scratch buffers (#718). */
+TEST(dev_page_trim_scratch_releases_idle_buffers) {
+    (void)rad::dev_page_trim_scratch();
+    CHECK_EQ(rad::dev_page_trim_scratch(), 0);
+}
+
+/* Played stretches interspersed with live dispatches (publish()) across ring laps, as a recorded
+ * decode pass interleaves tape_play with live table refreshes. Ordering must hold across every
+ * PlayRun::ring() <-> publish() handoff without stalling or staling arguments. */
+TEST(interleaved_tape_play_and_live_copies_stay_ordered_past_ring_laps) {
+    if (std::strcmp(rad::device_backend_name(), "aql") != 0) {
+        radtest::skip("tapes run on the AQL backend only");
+        return;
+    }
+    constexpr int64_t kWords = 64, kBytes = kWords * (int64_t)sizeof(uint32_t);
+    constexpr int kRounds = 1200;
+    Stream st;
+    REQUIRE(st.s);
+
+    DevBuf<uint32_t> src(kWords, RAD_MEM_DEVICE);
+    DevBuf<uint32_t> tmp(kWords, RAD_MEM_DEVICE);
+    DevBuf<uint32_t> dst(kWords, RAD_MEM_DEVICE);
+    DevBuf<uint32_t> stage(kWords, RAD_MEM_HOST_PINNED);
+    DevBuf<uint32_t> back(kWords, RAD_MEM_HOST_PINNED);
+    REQUIRE(src && tmp && dst && stage && back);
+
+    for (int64_t i = 0; i < kWords; ++i) stage[i] = (uint32_t)(0x4000u + i);
+    CHECK_OK(rad_memcpy_async(src, stage, kBytes, st.s));
+    CHECK_OK(rad_memset_async(tmp, 0, kBytes, st.s));
+    CHECK_OK(rad_memset_async(dst, 0, kBytes, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+
+    rad_dev_chain_infer(2);
+    CHECK_OK(rad::tape_begin());
+    for (int k = 0; k < 4; ++k) CHECK_OK(rad_memcpy_async(tmp, src, kBytes, st.s));
+    rad::RadTape t = rad::tape_end(true);
+    CHECK_OK(rad_stream_sync(st.s));
+    REQUIRE(t != nullptr);
+    const int nrec = rad::tape_len(t);
+    CHECK(nrec >= 4);
+    for (int i = 1; i < nrec; ++i)
+        if ((i & 1) == 0) rad::tape_set_overlap(t, i, true);
+
+    /* Alternate short played stretches with live dispatches (>5k packets, past one 4096-entry lap). */
+    for (int r = 0; r < kRounds; ++r) {
+        CHECK_OK(rad::tape_play(t, 0, nrec / 2));
+        CHECK_OK(rad_memcpy_async(dst, tmp, kBytes, st.s));
+        CHECK_OK(rad::tape_play(t, nrec / 2, nrec));
+        CHECK_OK(rad_memcpy_async(dst, tmp, kBytes, st.s));
+    }
+    CHECK_OK(rad_memcpy_async(back, dst, kBytes, st.s));
+    CHECK_OK(rad_stream_sync(st.s));
+    rad::tape_destroy(t);
+    rad_dev_chain_infer(0);
+
+    int bad = 0;
+    for (int64_t i = 0; i < kWords; ++i) bad += (back[i] != stage[i]);
+    CHECK_EQ(bad, 0);
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

@@ -94,9 +94,17 @@ bool ip_in_cidr(const std::string& addr, const std::string& cidr);
 
 /* The identity the keyless "loopback only" guards accept -- the three legs the engine's admin
  * routes read (see the definition in http.cpp for why the socket alone forges). Every guard that
- * answers loopback callers keyless reads this, the fleet's front included. */
+ * answers loopback callers keyless reads this, the fleet's front included.
+ * `keyless_remote_access` (the DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey
+ * switch, never together with an API key) drops the loopback socket and loopback Host legs: any
+ * client that can reach the port is the operator. The foreign-Origin leg stays, so a hostile page
+ * in a LAN user's browser still cannot drive these routes. */
 bool local_operator(const HttpRequest& req, const std::string& bind_host,
-                    const std::vector<std::string>& local_hosts);
+                    const std::vector<std::string>& local_hosts, bool keyless_remote_access);
+
+/* The warning block logged whenever the keyless remote switch is on: what is open, to whom, and
+ * the concrete risks. `host` is the bind address, `port` the one actually bound. */
+void warn_keyless_remote_access(const std::string& host, int port);
 
 /* The caller a proxy chain vouches for. `raw_addr` is the socket peer (no port), `xff` the
  * request's X-Forwarded-For value ("" when there is none), `trusted` the vouched CIDRs.
@@ -216,7 +224,6 @@ private:
 /* Anthropic's clients read Anthropic's error envelope, `{"type":"error","error":{"type",
  * "message"}}`, so every refusal on one of its paths (/v1/messages and below) is written in it,
  * the transport's own included; every other path gets OpenAI's. */
-bool        anthropic_path(const std::string& path);
 /* A refusal's JSON body in the envelope `path` calls for (OpenAI's, or Anthropic's on its paths),
  * written without the JSON library so the error path cannot itself fail. */
 std::string error_body(const std::string& path, int status, const char* type,
@@ -260,6 +267,8 @@ struct TransportOptions {
     size_t      max_inflight_body_bytes = 0;
     std::string api_key;                  /* "" disables the check */
     bool        cors = true;
+    /* Config::keyless_remote_access: serve() logs the warning block while it is on. */
+    bool        keyless_remote_access = false;
     /* --trusted-proxy, repeatable: CIDRs whose sockets may vouch for their caller through
      * X-Forwarded-For. Empty: no socket vouches for anything and peer always equals raw_peer.
      * Attribution rewrites the logged caller, never an authority -- see HttpRequest::peer. */
