@@ -110,6 +110,13 @@ set(RAD_GOLDEN_FIXTURES ${CMAKE_CURRENT_SOURCE_DIR}/data/golden)
 # silently replace the weak fakes sched_test, ref_test and runtime_test rely on.
 set(RAD_TEST_CORE stdc++ rad_core)
 
+# Opt-in real-checkpoint CPU replay. Inputs and weights stay outside the test tree.
+add_executable(flashvsr_turbo_replay EXCLUDE_FROM_ALL flashvsr_turbo_replay.cpp)
+target_link_libraries(flashvsr_turbo_replay PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
+if(TARGET libref)
+  add_dependencies(flashvsr_turbo_replay libref)
+endif()
+
 # harness_test runs harness_fixture's cases through the harness's command line (rad_test.h).
 set(RAD_TESTS_HARNESS harness_test)
 add_executable(harness_fixture ${CMAKE_CURRENT_SOURCE_DIR}/harness_fixture.cpp)

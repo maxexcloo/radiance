@@ -8,6 +8,35 @@
 
 namespace flashvsr {
 
+// Own the BF16 execution views for a single checkpoint component or block.
+class TurboSafeWeights {
+public:
+    explicit TurboSafeWeights(const rad::SafeTensorsFile& file, std::string prefix = {})
+        : file_(file), prefix_(std::move(prefix)) {}
+
+    TurboBF16 tensor(const std::string& key, std::initializer_list<int64_t> shape) {
+        const auto* t = file_.find(prefix_ + key);
+        if (!t || t->dtype != RAD_F32 || !std::ranges::equal(t->shape, shape))
+            throw std::invalid_argument("invalid FlashVSR+ checkpoint tensor " + prefix_ + key);
+        auto& values = storage_.emplace_back(t->numel());
+        for (std::size_t j = 0; j < values.size(); ++j) {
+            float v;
+            std::memcpy(&v, t->data + j * sizeof(v), sizeof(v));
+            values[j] = rad_f32_to_bf16(v);
+        }
+        return values;
+    }
+
+    TurboProjection linear(const std::string& key, int out, int in) {
+        return {tensor(key + ".weight", {out, in}), tensor(key + ".bias", {out})};
+    }
+
+private:
+    const rad::SafeTensorsFile& file_;
+    std::string prefix_;
+    std::vector<std::vector<uint16_t>> storage_;
+};
+
 // Executes a prefix of the 30 Turbo blocks. Each layer owns its stream KV;
 // only the current layer's checkpoint parameters are converted to BF16.
 class TurboBlockStack {
@@ -23,32 +52,16 @@ public:
         // A missing later tensor or failed kernel must leave every layer at the same offset.
         auto next = blocks_;
         for (std::size_t i = 0; i < next.size(); ++i) {
-            const auto prefix = "blocks." + std::to_string(i) + ".";
-            std::vector<std::vector<uint16_t>> storage;
-            auto tensor = [&](const std::string& key, std::initializer_list<int64_t> shape) -> TurboBF16 {
-                const auto* t = checkpoint.find(prefix + key);
-                if (!t || t->dtype != RAD_F32 || !std::ranges::equal(t->shape, shape))
-                    throw std::invalid_argument("invalid FlashVSR+ checkpoint tensor " + prefix + key);
-                auto& values = storage.emplace_back(t->numel());
-                for (std::size_t j = 0; j < values.size(); ++j) {
-                    float v;
-                    std::memcpy(&v, t->data + j * sizeof(v), sizeof(v));
-                    values[j] = rad_f32_to_bf16(v);
-                }
-                return values;
-            };
-            auto linear = [&](const std::string& key, int out, int in) {
-                return TurboProjection{tensor(key + ".weight", {out, in}), tensor(key + ".bias", {out})};
-            };
+            TurboSafeWeights source(checkpoint, "blocks." + std::to_string(i) + ".");
             constexpr int d = turbo_width;
             auto attention = [&](const std::string& key) {
-                return TurboAttentionWeights{linear(key + ".q", d, d), linear(key + ".k", d, d),
-                    linear(key + ".v", d, d), linear(key + ".o", d, d),
-                    tensor(key + ".norm_q.weight", {d}), tensor(key + ".norm_k.weight", {d})};
+                return TurboAttentionWeights{source.linear(key + ".q", d, d), source.linear(key + ".k", d, d),
+                    source.linear(key + ".v", d, d), source.linear(key + ".o", d, d),
+                    source.tensor(key + ".norm_q.weight", {d}), source.tensor(key + ".norm_k.weight", {d})};
             };
             const TurboBlockWeights weights{attention("self_attn"), attention("cross_attn"),
-                linear("ffn.0", turbo_ffn_width, d), linear("ffn.2", d, turbo_ffn_width),
-                tensor("norm3.weight", {d}), tensor("norm3.bias", {d}), tensor("modulation", {1, 6, d})};
+                source.linear("ffn.0", turbo_ffn_width, d), source.linear("ffn.2", d, turbo_ffn_width),
+                source.tensor("norm3.weight", {d}), source.tensor("norm3.bias", {d}), source.tensor("modulation", {1, 6, d})};
             residual = next[i].chunk(ops, weights, residual, condition.modulation, condition.text);
         }
         blocks_.swap(next);
