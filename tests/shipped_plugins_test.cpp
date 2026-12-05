@@ -114,6 +114,9 @@ TEST(the_shipped_architectures_load_with_distinct_selection_keys) {
         { "qwen3asr", "" }, { "krea2", "" }, { "ltx2", "" }, { "minimaxh3", "" },
         { "minimaxmusic3", "" }, { "mossimage", "" }, { "qwen3vl", "" }, { "qwen4exp", "" },
         { "qwenimage21", "" },
+#ifdef RAD_TEST_HAS_SEEDVR2
+        { "seedvr2_3b_still", "" },
+#endif
         { "spark25", "" }, { "spark25", "w8a8_fwht128" }, { "sdxl", "" },
         { "unlimitedocr", "" }, { "wan", "" } };
     std::set<std::pair<std::string, std::string>> got;
