@@ -1,0 +1,5 @@
+# huggingface.co/ruchangyao/FlashVSR_plus at 46b79520946ac67dec94d1566490690953c7debc
+# Stage turbo/{dit,lq_proj_in}.safetensors and TCDecoder.ckpt in MODEL_DIR.
+e224bdcf2f52745cbf4d393ff5374c2ba09e90285d5d19062d2bf63b915b6161  TCDecoder.ckpt
+7862b92178176fa3aebc34c6c071daca6b56ab1dddb8e7ff9a01c47f5226ec8b  dit.safetensors
+e77b378ae12342eefbb58f924256f362a151b93ce73dd32808fcdaca9c051496  lq_proj_in.safetensors
