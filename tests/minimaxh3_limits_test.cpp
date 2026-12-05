@@ -111,6 +111,33 @@ extern "C" int rad_declare_video_generator(RadBuilder*, const RadVideoGenDecl* d
     return RAD_OK;
 }
 
+TEST(h3_declares_the_final_audio_activation_from_both_container_layouts) {
+    auto meta = h3_fixture();
+    auto ctx = build_ctx();
+    ctx.max_tok = 1000000;
+    for (const bool old_only : {false, true}) {
+        RadBuilder builder;
+        h3_encodings(builder);
+        builder.encs.push_back({"aud.act_post.alpha", rad_enc_plain(RAD_F32)});
+        if (!old_only)
+            builder.encs.push_back({"aud.activation_post.alpha", rad_enc_plain(RAD_F32)});
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const std::string name = old_only ? "aud.act_post." : "aud.activation_post.";
+        const std::string source = "audio_vae.decoder.activation_post.";
+        for (const auto& [part, checkpoint] : {std::pair{"alpha", "act.alpha"},
+                {"beta", "act.beta"}, {"up", "upsample.filter"}, {"down", "downsample.lowpass.filter"}}) {
+            const auto weight = std::find_if(builder.weights.begin(), builder.weights.end(),
+                [&](const RecWeight& w) { return w.name == name + part; });
+            REQUIRE(weight != builder.weights.end());
+            const auto mapping = std::find_if(builder.maps.begin(), builder.maps.end(),
+                [&](const RecMap& m) { return m.declared == name + part; });
+            REQUIRE(mapping != builder.maps.end());
+            REQUIRE_EQ(mapping->src.size(), 1u);
+            CHECK_EQ(mapping->src[0], source + checkpoint);
+        }
+    }
+}
+
 TEST(h3_declaration_preserves_defaults_and_caps_output_without_capping_reference_encoder) {
     auto meta = h3_fixture();
     RadBuilder baseline;

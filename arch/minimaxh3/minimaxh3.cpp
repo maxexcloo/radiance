@@ -1408,6 +1408,10 @@ static int declare_audio(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     lay.in_name          = "conv_pre";
     lay.out_name         = "conv_post";
     lay.act_out          = "activation_post";
+    RadEncoding activation{};
+    if (!weight_enc(b, nm.f("aud.activation_post.alpha"), &activation) &&
+        weight_enc(b, nm.f("aud.act_post.alpha"), &activation))
+        lay.act_out_name = "act_post";
     lay.out_act          = "clamp";
     lay.out_buf          = "mono";
     lay.down_filter      = "downsample.lowpass.filter";

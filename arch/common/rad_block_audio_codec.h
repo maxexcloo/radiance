@@ -467,6 +467,7 @@ struct BigVganLayout {
     const char* in_name     = "conv_in";
     const char* out_name    = "conv_out";
     const char* act_out     = "act_out";
+    const char* act_out_name = nullptr;   /* container name when it differs from the checkpoint */
     const char* out_act     = "none";  /* "none" or "clamp" */
     const char* out_buf     = "wav";
     const char* down_filter = "downsample.filter";
@@ -676,7 +677,8 @@ struct BigVgan {
         }
         const int64_t Rn = rows[ns], cn = hidden >> ns;
         wav = decl_b(b, nm.f("%s.%s", dn, lay.out_buf), RAD_F32, { Rn, out });
-        RAD_ARCH_TRY(declare_bigvgan_act(b, nm, act, nm.f("%s.%s", dn, lay.act_out),
+        const char* act_out_name = lay.act_out_name ? lay.act_out_name : lay.act_out;
+        RAD_ARCH_TRY(declare_bigvgan_act(b, nm, act, nm.f("%s.%s", dn, act_out_name),
                                          nm.ckpt("%s.%s", src, lay.act_out), lay.down_filter,
                                          cn, Rn, avg[ns], cu[ns], t1[ns], grp, lg));
         return declare_bigvgan_conv(b, nm, cout, nm.f("%s.%s", dn, lay.out_name),
