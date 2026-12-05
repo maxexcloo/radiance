@@ -2,7 +2,7 @@ name: Restoration Image Test
 
 on:
   push:
-    branches: [studio-restoration-hosted-test]
+    branches: [release-2.5]
 
 permissions:
   contents: read
@@ -10,7 +10,7 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 210
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v6
         with:
