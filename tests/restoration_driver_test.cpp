@@ -20,7 +20,8 @@ TEST(restoration_executes_each_pass_and_rounds_after_stitching) {
     Stream stream;
     REQUIRE_EQ(rad_stream_create(&stream.value, 0), RAD_OK);
     int changes = 0;
-    RestorationDriver driver([&] { ++changes; });
+    RestorationDriver driver;
+    driver.on_queue_change([&] { ++changes; });
     REQUIRE_EQ(driver.init(program, 0, stream.value), RAD_OK);
     auto ticket = std::make_shared<RestorationTicket>();
     std::string why;
