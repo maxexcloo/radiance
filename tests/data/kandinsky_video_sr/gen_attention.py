@@ -6,7 +6,8 @@ directory as a second argument for the 28-head and output-projection replay
 (25 MiB of pinned ranges, all weights and generated arrays in that directory).
 Append --residual to generate block-zero attention residual inputs in the same cache.
 Set RAD_KANDINSKY_FULL_CACHE and RAD_KANDINSKY_RESIDUAL_CACHE to the fixture directory
-when running the corresponding cases in kandinsky_nabla_test.
+when running the corresponding cases in kandinsky_nabla_test. Use --block and set
+RAD_KANDINSKY_BLOCK=1 alongside the residual cache for the trained feed-forward continuation.
 """
 import ast
 import functools
@@ -49,7 +50,8 @@ module.body = [f for f in module.body if getattr(f, "name", "") in {
 exec(compile(module, sys.argv[1], "exec"))
 
 # The cached head contains Q/K/V rows in that order, then their biases and both RMS gains.
-residual = len(sys.argv) == 4 and sys.argv[3] == "--residual"
+complete = sys.argv[3:] == ["--block"]
+residual = complete or sys.argv[3:] == ["--residual"]
 full = len(sys.argv) == 3 or residual
 directory = Path(sys.argv[2]) if full else Path(__file__).parent
 directory.mkdir(exist_ok=True, parents=True)
@@ -126,7 +128,7 @@ def dispatch_attention_fn(query, key, value, *, attn_mask, **kwargs):
 
 if residual:
     from gen_residual import generate
-    generate(directory, read_range, source, attn, Kandinsky6SRAttnProcessor(), shape, rope, prior, intermediate)
+    generate(directory, read_range, source, attn, Kandinsky6SRAttnProcessor(), shape, rope, prior, intermediate, complete)
     sys.exit(0)
 
 with torch.no_grad():
