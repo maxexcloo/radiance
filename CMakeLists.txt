@@ -20,6 +20,7 @@ set(RAD_WITH_FFMPEG "AUTO" CACHE STRING
     "ON | OFF | AUTO -- decode image, video and audio parts with libavformat/libavcodec/libswscale/libswresample")
 set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
 option(RAD_BUILD_TESTS "Build the test suite"                            ON)
+option(RAD_BUILD_IMAGESR "Install the experimental ImageSR plugins"     OFF)
 option(RAD_ASAN        "Build host code with AddressSanitizer and UBSan"  OFF)
 option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
 # LLVM 24's VOPD pairing is not repeatable unless patched (docker/llvm-vopd-pairing.patch); when
@@ -361,6 +362,14 @@ add_subdirectory(arch)
 add_subdirectory(plugin/spechub)
 # glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
 add_subdirectory(plugin/glm)
+if(RAD_BUILD_IMAGESR)
+  if(RAD_HIP_FOUND AND "gfx1201" IN_LIST RAD_GPU_TARGETS)
+    set(IMAGESR_WITH_HIP ON)
+  endif()
+  add_subdirectory(prototype/imagesr)
+  install(FILES prototype/imagesr/kandinsky-imagesr-bf16.recipe
+          DESTINATION "${CMAKE_INSTALL_DATADIR}/radiance/recipes")
+endif()
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   enable_testing()

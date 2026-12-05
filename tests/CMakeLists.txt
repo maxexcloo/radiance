@@ -570,6 +570,11 @@ if(TARGET glm AND TARGET glm_device_test)
   endif()
 endif()
 
+if(TARGET kandinsky_imagesr)
+  add_dependencies(shipped_plugins_test kandinsky_imagesr)
+  target_compile_definitions(shipped_plugins_test PRIVATE RAD_TEST_HAS_IMAGESR=1)
+endif()
+
 # plugin_test's libr4d cases run against the shipped RDNA4 library. Only a build whose GPU
 # targets name an RDNA4 card makes one; the define tells the test which kind of build it is in,
 # so a one-card build for another family skips those cases instead of failing strict mode.
