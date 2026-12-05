@@ -29,10 +29,12 @@ struct TurboHostKernels {
 // One stream. Context contains valid, already text-embedded tokens in row order.
 class TurboTransformerBlock {
 public:
-    TurboTransformerBlock(int height, int width, TurboLayer layer) : height_(height), width_(width) {
+    TurboTransformerBlock(int height, int width, int block_index) : height_(height), width_(width) {
+        if (block_index < 0 || block_index >= 30) throw std::invalid_argument("invalid FlashVSR+ block index");
         if (height <= 0 || width <= 0 || height % 8 || width % 8 ||
             int64_t(height) * width > INT32_MAX / 4)
             throw std::invalid_argument("invalid FlashVSR+ token grid");
+        const auto layer = block_index % 6 == 0 ? TurboLayer::original : TurboLayer::sliding;
         for (int h = 0; h < turbo_heads; ++h) streams_.emplace_back(height / 8, width / 8, layer);
     }
 

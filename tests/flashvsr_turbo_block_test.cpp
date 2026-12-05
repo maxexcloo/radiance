@@ -1,6 +1,7 @@
 #include "rad_test.h"
 #include "plugin_loader.h"
 #include "../core/gen/flashvsr_turbo_block.h"
+#include "../core/gen/flashvsr_turbo_condition.h"
 
 using namespace flashvsr;
 
@@ -48,7 +49,7 @@ TEST(first_sliding_block_matches_two_upstream_chunks) {
     const TurboAttentionWeights att{p[0], p[1], p[2], p[3], nq, nk};
     const TurboAttentionWeights cross{p[2], p[0], p[3], p[1], nk, nq};
     const TurboBlockWeights weights{att, cross, ffn[0], ffn[1], nq, norm_bias, mod};
-    TurboTransformerBlock block(8, width, TurboLayer::sliding);
+    TurboTransformerBlock block(8, width, 1);
     std::vector<uint16_t> x(rows * dim);
     // Synthetic checkpoint-layout weights, pinned forward_stream and CPU math SDPA.
     constexpr int sample_rows[] = {0, 1, 9, 117, 193, 255};
@@ -72,6 +73,39 @@ TEST(first_sliding_block_matches_two_upstream_chunks) {
         for (int i = 0; i < 6; ++i)
             CHECK_EQ(rad_bf16_to_f32(output[sample_rows[i] * dim + channels[i]]), expected[chunk][i]);
     }
+}
+
+TEST(turbo_prepares_one_step_time_and_text_for_all_blocks) {
+    KernelPlugin plugin;
+    plugin.open_named_or_throw("libref", false);
+    std::array<std::vector<uint16_t>, 4> matrices, biases;
+    auto projection = [&](int slot, int in, int out) -> TurboProjection {
+        auto& matrix = matrices[slot];
+        auto& bias = biases[slot];
+        matrix.resize(in * out);
+        bias.resize(out);
+        for (int d = 0; d < out; ++d) {
+            matrix[d * in + (7 * d + 3) % in] = rad_f32_to_bf16((d % 5 + 1) * .25f);
+            bias[d] = rad_f32_to_bf16((d % 9 - 4) * .0625f);
+        }
+        return {matrix, bias};
+    };
+    const auto hidden = projection(0, 1536, 1536);
+    TurboConditionWeights weights{projection(1, 256, 1536), hidden, projection(2, 1536, 9216),
+                                  projection(3, 4096, 1536), hidden};
+    std::vector<uint16_t> context(2 * 4096);
+    for (int i = 0; i < int(context.size()); ++i)
+        context[i] = rad_f32_to_bf16((i % 43 - 21) * .0625f);
+    const auto prepared = turbo_condition(plugin.row_or_throw("ref_gemm_nt_bias")->launch,
+                                          plugin.row_or_throw("ref_silu")->launch, weights, context);
+    // Pinned sinusoidal_embedding_1d and Torch BF16 linear/activation fixture.
+    auto check = [](TurboBF16 values, std::array<float, 6> expected) {
+        const std::array<std::size_t, 6> sites{0, 17, 211, 899, values.size() - 2, values.size() - 1};
+        for (int i = 0; i < 6; ++i) CHECK_EQ(rad_bf16_to_f32(values[sites[i]]), expected[i]);
+    };
+    check(prepared.time_embedding, {-.2890625, .25, .0693359375, .5703125, .1748046875, .10546875});
+    check(prepared.modulation, {-.0673828125, .404296875, .015625, .796875, .1953125, .2314453125});
+    check(prepared.text, {-.232421875, .84375, 0, 1.1796875, -.13671875, .020263671875});
 }
 
 RAD_TEST_MAIN()
