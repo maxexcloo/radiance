@@ -517,6 +517,23 @@ void check_kvae_levels(const std::vector<float>& raw, const std::vector<float>& 
         CHECK(rms <= rms_limit);
     };
     if (quarter) {
+        if (const char* trace = std::getenv("RAD_KANDINSKY_KVAE_TRACE")) {
+            auto save = [&](const char* name, const std::vector<T>& data) {
+                const auto prefix = fp32 ? "/torch.float32." : "/torch.bfloat16.";
+                std::ofstream f(std::string(trace) + prefix + name + ".native", std::ios::binary);
+                REQUIRE(f.write(reinterpret_cast<const char*>(data.data()), data.size() * sizeof(T)));
+            };
+            save("stem", stem);
+            save("res0", output);
+            save("res1", level);
+            save("down0", down);
+            save("wide", wide);
+            save("follow", follow);
+            save("down1", compressed);
+            save("res2", encoded);
+            save("res3", last);
+            save("down2", output2);
+        }
         auto ref_encoded = read_values<T>(oracle, encoded.size());
         auto ref_last = read_values<T>(oracle, last.size());
         auto ref_quarter = read_values<T>(oracle, output2.size());

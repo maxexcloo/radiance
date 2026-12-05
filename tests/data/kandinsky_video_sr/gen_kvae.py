@@ -2,6 +2,7 @@
 import ast
 import hashlib
 import math
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -104,7 +105,24 @@ def write(out, tensor):
     out.write((x.view(torch.uint16) if x.dtype == torch.bfloat16 else x).numpy().tobytes())
 
 
-with torch.no_grad(), (directory / ("kvae_quarter.bin" if quarter else "kvae_compress.bin")).open("wb") as out:
+def ordered_conv(x, conv):
+    # Same operands and padding as upstream, with the native FP32 reduction order.
+    _, _, frames, height, width = x.shape
+    weight = conv.weight.float()
+    padded = F.pad(torch.cat((x[:, :, :1].expand(-1, -1, 2, -1, -1), x), 2), (1, 1, 1, 1)).float()
+    acc = torch.zeros((1, weight.shape[0], frames, height, width), dtype=torch.float32)
+    for t in range(3):
+        for y in range(3):
+            for col in range(3):
+                window = padded[:, :, t:t + frames, y:y + height, col:col + width]
+                for c in range(weight.shape[1]):
+                    acc += window[:, c:c + 1] * weight[:, c, t, y, col, None, None, None]
+    return (acc + conv.bias.float()[None, :, None, None, None]).to(x.dtype)
+
+
+trace = os.environ.get("RAD_KANDINSKY_KVAE_TRACE") if quarter else None
+target = Path(trace) if trace else directory
+with torch.no_grad(), (target / ("kvae_quarter.bin" if quarter else "kvae_compress.bin")).open("wb") as out:
     write(out, video)
     for dtype in (torch.float32, torch.bfloat16):
         stem.to(dtype)
@@ -228,6 +246,45 @@ with torch.no_grad(), (directory / ("kvae_quarter.bin" if quarter else "kvae_com
             full_block = last_block(encoded, last_block.make_cache())
             full_output = down2(full_block, down2.make_cache())
             assert full_output.shape == (1, 512, 6, h // 8, w // 8)
+            if trace:
+                # Replay each trained module on the *native* preceding activation,
+                # using the original 17+4 split (9+2 after time compression).
+                previous = x
+                for name, module, reference in (
+                    ("stem", stem, joined), ("res0", block, torch.cat(outputs, 2)),
+                    ("res1", block1, second), ("down0", down, reduced), ("wide", wide, first_wide),
+                    ("follow", follow, last), ("down1", compress, compressed), ("res2", level2, encoded),
+                    ("res3", last_block, full_block), ("down2", down2, full_output),
+                ):
+                    path = Path(trace) / f"{dtype}.{name}.native"
+                    assert path.stat().st_size == reference.numel() * reference.element_size()
+                    native = torch.from_file(str(path), size=reference.numel(), dtype=dtype)
+                    native = native.reshape(reference.permute(0, 2, 3, 4, 1).shape).permute(0, 4, 1, 2, 3)
+                    cache = module.make_cache()
+                    parts = (17, 4) if previous.shape[2] == 21 else (9, 2)
+                    same = torch.cat([module(chunk, cache) for chunk in previous.split(parts, dim=2)], 2)
+                    for comparison, other in (("chain", reference), ("same", same)):
+                        delta = native.float() - other.float()
+                        relative = delta.norm() / other.float().norm()
+                        print(dtype, name, comparison, "differ", delta.count_nonzero().item(),
+                              "max", delta.abs().max().item(), "relative RMS", relative.item())
+                    if name == "stem":
+                        # Same rounded operands and causal geometry, accumulated in FP64.
+                        padded = F.pad(torch.cat((x[:, :, :1].expand(-1, -1, 2, -1, -1), x), 2),
+                                       (1, 1, 1, 1))
+                        ordered = ordered_conv(x, stem.conv)
+                        assert torch.equal(native, ordered)
+                        precise = F.conv3d(padded.double(), stem.conv.weight.double(),
+                                           stem.conv.bias.double()).to(dtype)
+                        for label, value in (("native", native), ("upstream", reference)):
+                            error = value.float() - precise.float()
+                            print(dtype, name, label, "vs rounded FP64", error.count_nonzero().item(),
+                                  "max", error.abs().max().item())
+                    if name == "res0" and dtype == torch.bfloat16:
+                        branch = ordered_conv(F.silu(block.norm1(previous)), block.conv1.conv)
+                        branch = ordered_conv(F.silu(block.norm2(branch)), block.conv2.conv)
+                        assert torch.equal(native, branch + previous)
+                    previous = native.contiguous()
             for parts, counts in (([9, 2], [5, 1]), ([1, 8, 2], [1, 4, 1])):
                 bc, dc = last_block.make_cache(), down2.make_cache()
                 blocks, outputs = [], []
