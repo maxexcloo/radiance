@@ -190,6 +190,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | **Audio (TTS, ASR, Live)** | `POST /v1/audio/speech`, `WS /v1/audio/speech/stream`, `POST /v1/audio/transcriptions`, `WS /v1/realtime` |
 | **Video** | `POST /v1/videos`, `GET /v1/videos`, `GET /v1/videos/:id`, `DELETE /v1/videos/:id`, `GET /v1/videos/:id/content` |
 | **3D Shapes** | `POST /generate`, `POST /send`, `GET /status/:uid` |
+| **Image & Video Restoration** | `POST /v1/upscales`, `GET /v1/upscales/:id`, `DELETE /v1/upscales/:id`, `GET /v1/upscales/:id/content` |
 | **Tokenizer & LoRA** | `POST /tokenize`, `POST /detokenize`, `GET /get_tokenizer_info`, `GET /v1/loras`, `POST /v1/load_lora_adapter`, `POST /v1/unload_lora_adapter`, `POST /v1/loras/validate` |
 | **Health & Metrics** | `GET /health`, `GET\|POST /ping`, `GET /load`, `GET /version`, `GET /server_info`, `GET /metrics` (Prometheus), `GET /` (`/dashboard`), `GET /stats`, `GET /graph`, `GET /sessions`, `GET /history` |
 | **Admin & Fleet** | `GET /diagnostics`, `POST /reset_prefix_cache`, `POST /admin/prefix-cache/save`, `POST /admin/max-in-flight`, `GET\|POST /admin/control-vector[s]`, `DELETE /sessions[/:label]`, `GET /admin/fleet`, `POST /admin/reload`, `POST /admin/models/:name/:action` |
@@ -229,6 +230,21 @@ ID=$(curl -s localhost:8000/v1/videos -H 'Content-Type: application/json' \
   -d '{"model":"minimax-h3","prompt":"waves on a rocky coast","seconds":5,"size":"1344x768"}' | jq -r .id)
 curl -s localhost:8000/v1/videos/$ID
 curl -s localhost:8000/v1/videos/$ID/content -o out.mp4
+```
+
+**Image & video restoration (async job):** a restoration model (`RAD_BUILD_IMAGESR` or
+`RAD_BUILD_SEEDVR2`) takes a multipart `source` (PNG, JPEG or WebP, or for a model that declares
+clips a constant-rate MP4 or MOV with optional AAC-LC audio) and either `scale` (1, 2 or 4, the
+default 1) or `size` (`WIDTHxHEIGHT`, at most four times the source). A video may also carry a
+`seed`. An `Idempotency-Key` header makes a retry return the same job. The model runs one job at a
+time: a second one is refused with 429 while the first runs. `GET /v1/upscales/:id?stream=true`
+sends an `upscale.updated` event with the status on each change until the job ends; disconnecting
+leaves it running. `DELETE` cancels a running job or removes a finished one, and a finished result
+is kept as long as a video.
+```sh
+ID=$(curl -s localhost:8000/v1/upscales -F model=imagesr -F source=@in.png -F scale=2 | jq -r .id)
+curl -s localhost:8000/v1/upscales/$ID
+curl -s localhost:8000/v1/upscales/$ID/content -o out.png
 ```
 
 **Speech / Music (`/v1/audio/speech`) & ASR (`/v1/audio/transcriptions`):**
