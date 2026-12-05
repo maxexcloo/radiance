@@ -155,6 +155,8 @@ public:
     int64_t adapter_leases(const std::string& name, const std::string& adapter) const;
     /* Every model's name, in the order added. */
     std::vector<std::string> names() const;
+    /* Physical model states and requests waiting at the front, for the guarded fleet route. */
+    HttpResponse activity_stream();
 
     /* A job accepted on a leased server outlives the create response. Retain the model until
      * the job finishes and keep_job owns its response. A leased server may be draining. */
@@ -330,6 +332,8 @@ private:
     std::map<std::string, std::pair<uint64_t, std::string>> sessions_read_;
     std::vector<KeptJob>    jobs_;
     std::condition_variable changed_;
+    uint64_t activity_revision_ = 1;
+    void activity_changed_locked() { ++activity_revision_; changed_.notify_all(); }
     std::vector<std::unique_ptr<Entry>> entries_;
 };
 
