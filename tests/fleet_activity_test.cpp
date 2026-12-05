@@ -1,7 +1,10 @@
-/* The fleet's guarded status route and the front wait queue, without starting a model. */
+/* The guarded fleet status stream, with host drivers and the native scheduler. */
 #include "rad_test.h"
 #include "engine_priv.h"
+#include "server/adapters.h"
 #include "server/server.h"
+#define SCHED_FAKES_KV_ONLY
+#include "sched_fakes.h"
 #include "gen/restoration_driver.h"
 #include "gen/shape_driver.h"
 #include "../core/fleet/fleet.cpp"
@@ -98,6 +101,7 @@ struct FleetActivityTestAccess {
         const auto snapshot = client.Get("/admin/fleet");
         REQUIRE(snapshot);
         CHECK_EQ(json::parse(snapshot->body)["models"][0]["state"], "parked");
+        CHECK(!json::parse(snapshot->body)["models"][0].contains("engine_queued"));
         CHECK_EQ(front.activity("video").leases, 0);
         for (const auto& row : rows) CHECK(!row.contains("engine_queued"));
 
@@ -146,6 +150,58 @@ struct FleetActivityTestAccess {
             ~Stream() { if (value) rad_stream_destroy(value); }
         } stream;
         REQUIRE_EQ(rad_stream_create(&stream.value, 0), RAD_OK);
+        Program text_program;
+        text_program.meta.n_ctx_train = text_program.meta.n_vocab = 64;
+        KVGroupInfo attention;
+        attention.decl.kind = RAD_KV_FULL;
+        attention.block_size = 16;
+        text_program.kv_groups.push_back(attention);
+        Config cfg;
+        cfg.n_spec = 0;
+        cfg.max_ctx = cfg.max_tok = 64;
+        cfg.max_seqs = 1;
+        sched_fake::FakeKV kv;
+        kv.setup(text_program.kv_groups, cfg.max_ctx, 32, 1);
+        sched_fake::FakePC cache;
+        cache.kv = &kv;
+        Scheduler scheduler;
+        REQUIRE_EQ(scheduler.init(text_program, cfg, &kv, &cache, {{0, stream.value, &text_program}}), RAD_OK);
+        scheduler.on_queue_change([&] { front.engine_queue_changed(); });
+        server::SchedulerBridge bridge(&scheduler);
+        server::Deps text_deps;
+        text_deps.sched = &bridge;
+        server::Server native_text(text_deps, {});
+        front.attach("video", {}, &native_text);
+        std::vector<uint64_t> ids;
+        depths.clear();
+        read_rows([&](const json& row) {
+            depths.push_back(row.value("engine_queued", -1));
+            CHECK_EQ(row["front_waiting"], 0);
+            if (depths.size() == 1) {
+                std::vector<Request> batch(2);
+                for (auto& request : batch) {
+                    request.prompt = {1, 2};
+                    request.max_tokens = 4;
+                }
+                bridge.submit_all(batch, &ids);
+            } else if (depths.size() == 2) {
+                httplib::Client reader("127.0.0.1", front.port());
+                const auto current = reader.Get("/admin/fleet");
+                CHECK(current);
+                if (!current) return false;
+                const auto model = json::parse(current->body)["models"][0];
+                CHECK_EQ(model["engine_queued"], 2);
+                CHECK_EQ(model["waiting"], 0);
+                CHECK(scheduler.step());
+            } else if (depths.size() == 3) bridge.cancel(ids.back());
+            else return false;
+            return true;
+        });
+        CHECK(depths == std::vector<int>({0, 2, 1, 0}));
+        CHECK(front.detach("video", 0));
+        REQUIRE_EQ(rad_stream_sync(stream.value), RAD_OK);
+        scheduler.fini();
+
         ShapeQueue shape;
         Program program;
         auto& decl = program.shape_gen;

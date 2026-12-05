@@ -402,6 +402,7 @@ std::optional<int64_t> Server::engine_queued() const {
     if (deps_.videos) return deps_.videos->queued();
     if (deps_.audio) return deps_.audio->queued();
     if (deps_.shapes) return deps_.shapes->queued();
+    if (deps_.sched) return deps_.sched->queued();
     return std::nullopt;
 }
 
