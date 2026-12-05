@@ -158,15 +158,15 @@ TEST(first_decoder_memblocks_keep_each_layers_last_input_frame) {
     // For channel zero each block computes current + previous input.
     std::vector<uint16_t> pair(512 * 1024 * 9), identity(512 * 512 * 9), bias(512);
     pair[512 * 9 + 4] = identity[4] = rad_f32_to_bf16(1.f);
-    TurboDecoderFirstGroup::MemWeights block{{{pair, bias}, {identity, bias}, {identity, bias}}};
-    const std::array<TurboDecoderFirstGroup::MemWeights, 3> weights{block, block, block};
+    TurboMemWeights block{{{pair, bias}, {identity, bias}, {identity, bias}}};
+    const TurboDecoderGroupWeights weights{block, block, block};
     auto input = [](int start) {
         std::vector<uint16_t> frames(2 * 512);
         frames[0] = rad_f32_to_bf16(float(start));
         frames[512] = rad_f32_to_bf16(float(start + 1));
         return frames;
     };
-    TurboDecoderFirstGroup stream(1, 1), fresh(1, 1);
+    TurboDecoderGroup<512> stream(1, 1), fresh(1, 1);
     auto first = stream.chunk(conv, weights, 2, input(1));
     CHECK_EQ(rad_bf16_to_f32(first[0]), 1.f);
     CHECK_EQ(rad_bf16_to_f32(first[512]), 5.f);
@@ -189,10 +189,29 @@ TEST(first_decoder_memblocks_keep_each_layers_last_input_frame) {
     project[4] = rad_f32_to_bf16(-1.f);
     features[0] = rad_f32_to_bf16(2.f);
     features[512] = rad_f32_to_bf16(7.f);
-    const auto enlarged = turbo_decoder_first_resize(conv, grow, project, 1, 2, 1, features);
+    const auto enlarged = turbo_decoder_resize<512>(conv, grow, project, 1, 2, 1, features);
     REQUIRE_EQ(enlarged.size(), 2u * 4 * 256);
     for (int p = 0; p < 8; ++p)
         CHECK_EQ(rad_bf16_to_f32(enlarged[p * 256]), p % 4 < 2 ? -2.f : -7.f);
+}
+
+TEST(decoder_tgrow_splits_channel_halves_into_consecutive_frames) {
+    KernelPlugin plugin;
+    plugin.open_named_or_throw("libref", false);
+    const auto conv = plugin.row_or_throw("ref_conv2d_nhwc")->launch;
+    constexpr int channels = 256;
+    std::vector<uint16_t> grow(2 * channels * channels), project(128 * channels * 9), features(4 * channels);
+    grow[0] = rad_f32_to_bf16(1.f);
+    grow[channels * channels] = rad_f32_to_bf16(-1.f);
+    project[4] = rad_f32_to_bf16(1.f);
+    for (int i = 0; i < 4; ++i) features[i * channels] = rad_f32_to_bf16(float(i + 1));
+    const auto out = turbo_decoder_resize<256>(conv, grow, project, 1, 2, 2, features);
+    REQUIRE_EQ(out.size(), 4u * 2 * 4 * 128);
+    for (int t = 0; t < 4; ++t)
+        for (int p = 0; p < 8; ++p) {
+            const float sample = float((t / 2) * 2 + (p % 4) / 2 + 1);
+            CHECK_EQ(rad_bf16_to_f32(out[(t * 8 + p) * 128]), t % 2 ? -sample : sample);
+        }
 }
 
 RAD_TEST_MAIN()
