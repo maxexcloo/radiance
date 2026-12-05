@@ -395,6 +395,12 @@ TEST(kandinsky_dx_projection) {
     std::vector<uint16_t> dx(rows * 640);
     auto output = rad_tensor(dx.data(), RAD_BF16, {1, shape[0], shape[1], shape[2], 640});
     REQUIRE_OK(project_dx(ops, ref_scatter_rows, grid, weights, temb.data(), state, output));
+    if (const char* path = std::getenv("RAD_KANDINSKY_DX_OUTPUT")) {
+        std::ofstream file(path, std::ios::binary);
+        REQUIRE(file.write(reinterpret_cast<const char*>(dx.data()), dx.size() * sizeof(uint16_t)));
+        file.close();
+        REQUIRE(file.good());
+    }
     check_residual(oracle, "DX in latent-grid order", dx, depth ? 0.25f : 0.03125f, depth ? 0.02 : 0.00025);
     CHECK_EQ(oracle.peek(), EOF);
 }
