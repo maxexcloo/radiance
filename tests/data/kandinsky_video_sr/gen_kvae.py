@@ -1,4 +1,4 @@
-"""Run the pinned RGB stem and encoder.down.0.block.0; keep weights and goldens in the cache directory."""
+"""Run the pinned encoder through its first spatial downsampler; keep weights and goldens in the cache directory."""
 import ast
 import hashlib
 import math
@@ -42,7 +42,7 @@ def slice_weights(name, start, size, digest):
 
 tree = source(vae_path, "981f8dee3d2feb7f12ff95e0de0619849a4cc40caf60cf0bf9f5b02b840f8018")
 names = {"Kandinsky6SRSafeConv3d", "Kandinsky6SRCausalConv3d", "Kandinsky6VAERMSNorm",
-         "Kandinsky6SRSpatialNorm3D", "Kandinsky6SRResnetBlock3D"}
+         "Kandinsky6SRSpatialNorm3D", "Kandinsky6SRResnetBlock3D", "Kandinsky6SRDownsample"}
 tree.body = [n for n in tree.body if getattr(n, "name", "") in names or
              (isinstance(n, ast.Assign) and n.targets[0].id == "CONV_CHUNK_ELEMENTS")]
 upstream = dict(torch=torch, nn=nn, F=F, math=math)
@@ -69,7 +69,13 @@ load(stem, slice_weights("kvae-encoder-stem.f32", 5852327220, 5248,
                          "ade1557a965952396fda288ca00de20b658a2b00e44ccee53b776d8b01e60eef"))
 load(block, slice_weights("kvae-block0.f32", 5866488756, 55552,
                           "7e0d63d21ba89ae0b01d0f39a9f4503ccd5c153a0fc50f950e284295116bfe05"))
-video = torch.rand(1, 3, 21, 4, 7, generator=torch.Generator().manual_seed(144)) * 2 - 1
+block1 = upstream["Kandinsky6SRResnetBlock3D"](16, 16)
+load(block1, slice_weights("kvae-block1.f32", 5866544308, 55552,
+                           "66bbae383ec846f7cf8a2a900ada6234ff78dbf714c071c9e8d95c44bc6ebfee"))
+down = upstream["Kandinsky6SRDownsample"](16, compress_time=False)
+load(down, slice_weights("kvae-down0.f32", 5866599860, 22784,
+                         "edfed26a15124e4d99a717c431ffde97998b5f251614af1ba6ba473c93b519a3"))
+video = torch.rand(1, 3, 21, 4, 8, generator=torch.Generator().manual_seed(144)) * 2 - 1
 
 
 def write(out, tensor):
@@ -77,20 +83,25 @@ def write(out, tensor):
     out.write((x.view(torch.uint16) if x.dtype == torch.bfloat16 else x).numpy().tobytes())
 
 
-with torch.no_grad(), (directory / "kvae_input.bin").open("wb") as out:
+with torch.no_grad(), (directory / "kvae_level0.bin").open("wb") as out:
     write(out, video)
     for dtype in (torch.float32, torch.bfloat16):
         stem.to(dtype)
         block.to(dtype)
+        block1.to(dtype)
+        down.to(dtype)
         # The identity posterior captures exactly the video passed to vae.encode.
         identity = SimpleNamespace(dtype=dtype, config=SimpleNamespace(scaling_factor=1),
                                    encode=lambda x, **kwargs: (SimpleNamespace(mode=lambda: x),))
         x = upstream["encode_video"](SimpleNamespace(vae=identity), video)
         stem_cache, block_cache = stem.make_cache(), block.make_cache()
-        stems, outputs = [], []
+        carry1 = block1.make_cache()
+        stems, outputs, seconds, downs = [], [], [], []
         for segment in x.split([17, 4], dim=2):
             stems.append(stem(segment, stem_cache))
             outputs.append(block(stems[-1], block_cache))
+            seconds.append(block1(outputs[-1], carry1))
+            downs.append(down(seconds[-1], {}))
         joined = torch.cat(stems, dim=2)
         result = torch.cat(outputs, dim=2)
         whole = stem(x, stem.make_cache())
@@ -111,5 +122,20 @@ with torch.no_grad(), (directory / "kvae_input.bin").open("wb") as out:
             different = (result != rounded_fp32).sum().item()
             assert different > result.numel() // 4
             print("BF16 versus final-only rounding:", different, "/", result.numel())
+        second = torch.cat(seconds, dim=2)
+        reduced = torch.cat(downs, dim=2)
+        torch.testing.assert_close(second, block1(result, block1.make_cache()))
+        torch.testing.assert_close(reduced, down(second, {}))
+        # Move only the spatial convolution origin from (0,0) to (1,1).
+        def shift_phase(module, inputs, _):
+            return F.conv3d(F.pad(inputs[0], (0, 1, 0, 1)), module.weight, module.bias, module.stride)
+        hook = down.spatial_conv.register_forward_hook(shift_phase)
+        shifted = down(second, {})
+        hook.remove()
+        phase_rms = (shifted.float() - reduced.float()).square().mean().sqrt().item()
+        assert phase_rms > 0.05
+        print(dtype, "downsample phase control RMS", phase_rms)
         write(out, joined)
         write(out, result)
+        write(out, second)
+        write(out, reduced)
