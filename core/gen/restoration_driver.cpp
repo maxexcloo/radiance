@@ -277,6 +277,7 @@ const RadBatch* RestorationDriver::next(int step) {
             tiles_ = std::make_unique<RestorationTiles>(
                 request_->width, request_->height, request_->factor, decl_.tile_side);
             request_->ticket->started.store(true);
+            if (request_->ticket->on_progress) request_->ticket->on_progress();
         }
         if (pass_ == RAD_GEN_PASS_COND) {
             const auto pixels = tiles_->prepare(request_->pixels, tile_index_);
@@ -337,6 +338,7 @@ int RestorationDriver::done() {
             tiles_->blend(pixels);
             ++tile_index_;
             request_->ticket->progress.store(static_cast<int>(100 * tile_index_ / tiles_->tile_count()));
+            if (request_->ticket->on_progress) request_->ticket->on_progress();
             if (tile_index_ == tiles_->tile_count()) publish();
             else pass_ = RAD_GEN_PASS_COND;
         } catch (const std::bad_alloc&) {

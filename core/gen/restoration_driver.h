@@ -6,6 +6,7 @@
 #include "restoration_tiles.h"
 #include "video.h"
 
+#include <functional>
 #include <optional>
 
 namespace rad::gen {
@@ -15,6 +16,7 @@ inline constexpr int64_t restoration_max_pixels = 16 * 1024 * 1024;
 struct RestorationTicket : Ticket {
     std::atomic<bool> started{false};
     std::atomic<int> progress{0};
+    std::function<void()> on_progress;
 };
 
 struct RestorationRequest {
