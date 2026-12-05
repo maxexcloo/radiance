@@ -473,18 +473,53 @@ struct BigVganLayout {
     const char* up_src_fmt  = "%s.upsamplers.%zu";
     const char* res_src_fmt = "%s.resnets.%d";
     bool        interleaved_acts = false;  /* true: activations.(2*d / 2*d+1); false: acts1/acts2 */
+    bool        legacy_names = false;      /* read BigVganLegacy entries when the container has them */
 };
+
+/* LTX-2 containers written before 2.3 hold a vocoder's weights under its declared root `dn`
+ * followed by the checkpoint name below `src` (`bwe.resnets.0.convs1.0.weight` for what is now
+ * `bwe.s0.amp0.d0.conv1.weight`). */
+struct BigVganLegacy {
+    const char* dn;
+    const char* src;
+};
+
+/* `name`, copied from checkpoint tensor `ck`, declared over the legacy entry for `ck` when `lg` is
+ * set and the model holds it. */
+inline rad_weight bigvgan_w(RadBuilder* b, Names& nm, const BigVganLegacy* lg, const char* name,
+                            const char* ck, uint32_t dtype, std::initializer_list<int64_t> shape,
+                            int grp) {
+    const char* old = nullptr;
+    const size_t n = lg ? strlen(lg->src) : 0;
+    RadEncoding e{};
+    if (lg && !strncmp(ck, lg->src, n) && ck[n] == '.') {
+        old = nm.f("%s%s", lg->dn, ck + n);
+        if (!weight_enc(b, old, &e)) old = nullptr;
+    }
+    return decl_view(b, name, old, nullptr, dtype, shape, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                     grp_layer(grp));
+}
+
+inline rad_weight bigvgan_copy(RadBuilder* b, Names& nm, const BigVganLegacy* lg, const char* name,
+                               const char* ck, uint32_t dtype,
+                               std::initializer_list<int64_t> shape, int grp) {
+    if (map_copy(b, name, ck) < 0) return 0;
+    return bigvgan_w(b, nm, lg, name, ck, dtype, shape, grp);
+}
 
 inline int declare_bigvgan_conv(RadBuilder* b, Names& nm, BigVganConv& K, const char* dn,
                                 const char* src, int64_t ci, int64_t co, int64_t k, int64_t dil,
                                 bool wnorm, bool bias, int64_t rows, rad_buf x, rad_buf cu,
-                                rad_buf res, rad_buf y, int grp, const char* act = "none") {
+                                rad_buf res, rad_buf y, int grp, const char* act = "none",
+                                const BigVganLegacy* lg = nullptr) {
     const char* wn = nm.f("%s.weight", dn);
+    const char* ck = nm.ckpt("%s.weight", src);
     if (wnorm) RAD_ARCH_TRY(map_wnorm(b, wn, nm.ckpt("%s.weight_g", src), nm.ckpt("%s.weight_v", src)));
-    else       RAD_ARCH_TRY(map_copy(b, wn, nm.ckpt("%s.weight", src)));
-    K.w = decl_w(b, wn, RAD_F32, { co, ci, k }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(grp));
+    else       RAD_ARCH_TRY(map_copy(b, wn, ck));
+    K.w = bigvgan_w(b, nm, lg, wn, ck, RAD_F32, { co, ci, k }, grp);
     if (bias)
-        K.b = ac_wcopy(b, nm.f("%s.bias", dn), nm.ckpt("%s.bias", src), RAD_F32, { co }, grp);
+        K.b = bigvgan_copy(b, nm, lg, nm.f("%s.bias", dn), nm.ckpt("%s.bias", src), RAD_F32,
+                           { co }, grp);
     if (!K.w || (bias && !K.b)) return RAD_E_INVAL;
     rad_op op = bias ? RAD_OP(b, "conv1d",
                               RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("cin", ci),
@@ -502,13 +537,16 @@ inline int declare_bigvgan_conv(RadBuilder* b, Names& nm, BigVganConv& K, const 
 
 inline int declare_bigvgan_act(RadBuilder* b, Names& nm, BigVganAct& a, const char* dn,
                                const char* src, const char* down_filter, int64_t ch, int64_t rows,
-                               rad_buf x, rad_buf cu, rad_buf y, int grp) {
-    a.alpha = ac_wcopy(b, nm.f("%s.alpha", dn), nm.ckpt("%s.act.alpha", src), RAD_F32, { ch }, grp);
-    a.beta  = ac_wcopy(b, nm.f("%s.beta",  dn), nm.ckpt("%s.act.beta",  src), RAD_F32, { ch }, grp);
-    a.up    = ac_wcopy(b, nm.f("%s.up",    dn), nm.ckpt("%s.upsample.filter", src), RAD_F32,
-                       { 1, 1, 12 }, grp);
-    a.down  = ac_wcopy(b, nm.f("%s.down",  dn), nm.ckpt("%s.%s", src, down_filter), RAD_F32,
-                       { 1, 1, 12 }, grp);
+                               rad_buf x, rad_buf cu, rad_buf y, int grp,
+                               const BigVganLegacy* lg = nullptr) {
+    a.alpha = bigvgan_copy(b, nm, lg, nm.f("%s.alpha", dn), nm.ckpt("%s.act.alpha", src), RAD_F32,
+                           { ch }, grp);
+    a.beta  = bigvgan_copy(b, nm, lg, nm.f("%s.beta",  dn), nm.ckpt("%s.act.beta",  src), RAD_F32,
+                           { ch }, grp);
+    a.up    = bigvgan_copy(b, nm, lg, nm.f("%s.up",    dn), nm.ckpt("%s.upsample.filter", src),
+                           RAD_F32, { 1, 1, 12 }, grp);
+    a.down  = bigvgan_copy(b, nm, lg, nm.f("%s.down",  dn), nm.ckpt("%s.%s", src, down_filter),
+                           RAD_F32, { 1, 1, 12 }, grp);
     if (!a.alpha || !a.beta || !a.up || !a.down) return RAD_E_INVAL;
     a.op = rw(b, RAD_OP(b, "snake_aa",
                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", ch), RAD_INT("ratio", 2),
@@ -545,6 +583,8 @@ struct BigVgan {
                 const std::vector<int64_t>& res_ks, rad_buf in_b,
                 const std::vector<rad_buf>& cu_bufs, int grp) {
         static const int64_t kDil[3] = { 1, 3, 5 };
+        const BigVganLegacy legacy{ dn, src };
+        const BigVganLegacy* lg = lay.legacy_names ? &legacy : nullptr;
         in = in_ch; hidden = hid_ch; out = out_ch; in_buf = in_b;
         rates = up_rates; ks = up_ks; rk = res_ks; cu = cu_bufs;
         const size_t ns = rates.size();
@@ -559,7 +599,8 @@ struct BigVgan {
         avg[0] = decl_b(b, nm.f("%s.h0", dn), RAD_F32, { rows[0], hidden });
         RAD_ARCH_TRY(declare_bigvgan_conv(b, nm, cin, nm.f("%s.%s", dn, lay.in_name),
                                           nm.ckpt("%s.%s", src, lay.in_name), in, hidden, 7, 1,
-                                          lay.wnorm, true, rows[0], in_buf, cu[0], 0, avg[0], grp));
+                                          lay.wnorm, true, rows[0], in_buf, cu[0], 0, avg[0], grp,
+                                          "none", lg));
         st.resize(ns);
         for (size_t s = 0; s < ns; ++s) {
             BigVganStage& St = st[s];
@@ -573,15 +614,15 @@ struct BigVgan {
 
             const char* uwn  = nm.f("%s.s%zu.up.weight", dn, s);
             const char* usrc = nm.ckpt(lay.up_src_fmt, src, s);
+            const char* uck  = nm.ckpt("%s.weight", usrc);
             if (lay.wnorm)
                 RAD_ARCH_TRY(map_wnorm(b, uwn, nm.ckpt("%s.weight_g", usrc),
                                        nm.ckpt("%s.weight_v", usrc)));
             else
-                RAD_ARCH_TRY(map_copy(b, uwn, nm.ckpt("%s.weight", usrc)));
-            St.up.w = decl_w(b, uwn, RAD_F32, { ci, co, St.k }, RAD_ACCESS_PER_TOKEN,
-                             RAD_SHARD_NONE, grp_layer(grp));
-            St.up.b = ac_wcopy(b, nm.f("%s.s%zu.up.bias", dn, s), nm.ckpt("%s.bias", usrc),
-                               RAD_F32, { co }, grp);
+                RAD_ARCH_TRY(map_copy(b, uwn, uck));
+            St.up.w = bigvgan_w(b, nm, lg, uwn, uck, RAD_F32, { ci, co, St.k }, grp);
+            St.up.b = bigvgan_copy(b, nm, lg, nm.f("%s.s%zu.up.bias", dn, s),
+                                   nm.ckpt("%s.bias", usrc), RAD_F32, { co }, grp);
             if (!St.up.w || !St.up.b) return RAD_E_INVAL;
             St.up.op = rw(b, RAD_OP(b, "conv_t1d",
                                     RAD_PARAMS(RAD_RANGE("M", 1, rows[s]), RAD_INT("cin", ci),
@@ -608,18 +649,20 @@ struct BigVgan {
                         : nm.ckpt("%s.acts2.%d", rs, d);
                     RAD_ARCH_TRY(declare_bigvgan_act(b, nm, U.a1, nm.f("%s.act1", bn), a1s,
                                                      lay.down_filter, co, R, x, cu[s + 1],
-                                                     t1[s + 1], grp));
+                                                     t1[s + 1], grp, lg));
                     RAD_ARCH_TRY(declare_bigvgan_conv(b, nm, U.c1, nm.f("%s.conv1", bn),
                                                       nm.ckpt("%s.convs1.%d", rs, d), co, co,
                                                       rk[(size_t)j], kDil[d], lay.wnorm, true, R,
-                                                      t1[s + 1], cu[s + 1], 0, t2[s + 1], grp));
+                                                      t1[s + 1], cu[s + 1], 0, t2[s + 1], grp,
+                                                      "none", lg));
                     RAD_ARCH_TRY(declare_bigvgan_act(b, nm, U.a2, nm.f("%s.act2", bn), a2s,
                                                      lay.down_filter, co, R, t2[s + 1], cu[s + 1],
-                                                     t1[s + 1], grp));
+                                                     t1[s + 1], grp, lg));
                     RAD_ARCH_TRY(declare_bigvgan_conv(b, nm, U.c2, nm.f("%s.conv2", bn),
                                                       nm.ckpt("%s.convs2.%d", rs, d), co, co,
                                                       rk[(size_t)j], 1, lay.wnorm, true, R,
-                                                      t1[s + 1], cu[s + 1], x, amp[j][s + 1], grp));
+                                                      t1[s + 1], cu[s + 1], x, amp[j][s + 1], grp,
+                                                      "none", lg));
                 }
             }
             avg[s + 1] = decl_b(b, nm.f("%s.s%zu.out", dn, s), RAD_F32, { R, co });
@@ -635,10 +678,10 @@ struct BigVgan {
         wav = decl_b(b, nm.f("%s.%s", dn, lay.out_buf), RAD_F32, { Rn, out });
         RAD_ARCH_TRY(declare_bigvgan_act(b, nm, act, nm.f("%s.%s", dn, lay.act_out),
                                          nm.ckpt("%s.%s", src, lay.act_out), lay.down_filter,
-                                         cn, Rn, avg[ns], cu[ns], t1[ns], grp));
+                                         cn, Rn, avg[ns], cu[ns], t1[ns], grp, lg));
         return declare_bigvgan_conv(b, nm, cout, nm.f("%s.%s", dn, lay.out_name),
                                     nm.ckpt("%s.%s", src, lay.out_name), cn, out, 7, 1, lay.wnorm,
-                                    false, Rn, t1[ns], cu[ns], 0, wav, grp, lay.out_act);
+                                    false, Rn, t1[ns], cu[ns], 0, wav, grp, lay.out_act, lg);
     }
 
     template <typename EmitCu>
