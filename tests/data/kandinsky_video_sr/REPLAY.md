@@ -20,11 +20,11 @@ Set `RAD_KANDINSKY_DX_OUTPUT` to a file path to retain the native output as cont
 
 ## KVAE Encoder Input
 
-Set `VAE` to `src/diffusers/models/autoencoders/autoencoder_kandinsky6_sr.py` and `PIPELINE` to `src/diffusers/pipelines/kandinsky6/pipeline_kandinsky6_sr.py` at the same Diffusers commit. The generator checks both source hashes and six weight ranges (5,910,528 payload bytes total). It exercises the stem, both level-zero residual blocks and the spatial downsampler on a 21-frame RGB clip, then both 128-channel level-one residual outputs. The downsampler preserves time and halves each spatial axis. The cache holds the weights and oracle outputs.
+Set `VAE` to `src/diffusers/models/autoencoders/autoencoder_kandinsky6_sr.py` and `PIPELINE` to `src/diffusers/pipelines/kandinsky6/pipeline_kandinsky6_sr.py` at the same Diffusers commit. The generator checks both source hashes and eight weight ranges (22,564,864 payload bytes total). It exercises the stem, both level-zero residual blocks and the spatial downsampler on a 21-frame RGB clip, then the level-one residuals, the first temporal downsampler and the first 256-channel level-two residual. The downsampler preserves time and halves each spatial axis. The cache holds the weights and oracle outputs.
 
 ```sh
 python gen_kvae.py "$CACHE" "$VAE" "$PIPELINE"
 RAD_KANDINSKY_KVAE_CACHE="$CACHE" "$TEST" kandinsky_kvae_encoder_input
 ```
 
-The first level-one block widens 32 channels to 128 with a causal convolution and a learned pointwise skip. The second block retains 128 channels. The next range in the same VAE checkpoint, bytes `[5872394036,5874888500)`, contains `encoder.down.1.downsample`, including the first temporal compression. The encoder compresses time at levels 1 and 2. Its final `encoder.conv_out` projects 1,024 channels to 128 posterior moments. The pipeline takes the 64-channel mode and multiplies by `0.910344004631042`.
+The first level-one block widens 32 channels to 128 with a causal convolution and a learned pointwise skip. The second block retains 128 channels. Level-one downsampling keeps the initial frame and pairs subsequent frames. The 17+4 and 1+16+4 splits yield 9+2 and 1+8+2 outputs. Level two begins with a 256-channel residual on the resulting 11 frames. Its next block is `encoder.down.2.block.1`, followed by the second temporal downsampler. The encoder compresses time at levels 1 and 2. Its final `encoder.conv_out` projects 1,024 channels to 128 posterior moments. The pipeline takes the 64-channel mode and multiplies by `0.910344004631042`.

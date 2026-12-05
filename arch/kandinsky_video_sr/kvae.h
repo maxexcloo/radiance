@@ -20,10 +20,15 @@ struct KvaeResidualWeights {
     KvaeConv shortcut{};
 };
 
+struct KvaeDownWeights {
+    KvaeConv spatial, linear;
+    std::array<KvaeConv, 2> temporal{};
+};
+
 struct KvaeLevelWeights {
     KvaeConv stem;
     std::array<KvaeResidualWeights, 2> blocks;
-    KvaeConv spatial, linear;
+    KvaeDownWeights down;
 };
 
 struct KvaeOps {
@@ -37,6 +42,8 @@ class KvaeEncoderLevel {
     int height, width;
     struct BlockHistory { std::vector<T> conv1, conv2; };
     struct History { std::vector<T> rgb; std::array<BlockHistory, 2> blocks; } history;
+
+    std::vector<T> previous_spatial;
 
     static RadTensor matrix(T* data, int64_t rows, int channels) {
         return {data, dtype, 2, {rows, channels}, {channels, 1}};
@@ -110,18 +117,48 @@ class KvaeEncoderLevel {
         return ops.add(&args, nullptr);
     }
 
-    int downsample(const KvaeOps& ops, const KvaeLevelWeights& w, int frames,
-                   std::span<T> input, std::span<T> output) {
+    static int pointwise(const KvaeOps& ops, KvaeConv w, int cin, std::span<T> input, std::span<T> output) {
+        const int cout = w.weight.shape[0];
+        RadTensor tensors[] = {matrix(input.data(), input.size() / cin, cin), w.weight, w.bias,
+                               matrix(output.data(), output.size() / cout, cout)};
+        RadParam params[] = {RAD_INT("cin", cin), RAD_INT("cout", cout), RAD_INT("k", 1)};
+        RadArgs args{tensors, 4, params, 3};
+        return ops.conv2d(&args, nullptr);
+    }
+
+    static int temporal_conv(const KvaeOps& ops, KvaeConv w, int stride, int first_end, size_t frame_size,
+                             std::span<T> input, std::span<const T> left, std::span<T> output) {
+        // A [cout,cin,2,1,1] filter consumes (previous,current) adjacent in each input channel.
+        std::vector<T> pairs(2 * output.size());
+        for (size_t off = 0; off < output.size(); off += frame_size) {
+            const size_t end = off * stride + first_end * frame_size;
+            const T* previous = end ? input.data() + end - frame_size : left.data();
+            for (size_t j = 0; j < frame_size; ++j) {
+                pairs[2 * (off + j)] = previous[j];
+                pairs[2 * (off + j) + 1] = input[end + j];
+            }
+        }
+        return pointwise(ops, w, 2 * w.weight.shape[1], pairs, output);
+    }
+
+public:
+    int run_downsample(const KvaeOps& ops, const KvaeDownWeights& w, int frames,
+                       std::span<T> input, std::span<T> output) {
         const int cin = w.spatial.weight.shape[1], cout = w.spatial.weight.shape[0];
+        const bool temporal = w.temporal[0].weight.data != nullptr;
+        const bool first = previous_spatial.empty();
+        const int out_frames = temporal ? (frames + int(first)) / 2 : frames;
         const size_t in_frame = size_t(height) * width * cin, out_frame = size_t(height / 2) * (width / 2) * cout;
-        std::vector<T> mixed(out_frame);
+        if (height < 2 || width < 2 || height % 2 || width % 2 || frames < 1 ||
+            (temporal && frames % 2 != int(first)) || input.size() != frames * in_frame ||
+            output.size() != out_frames * out_frame) return RAD_E_SHAPE;
+        std::vector<T> mixed(frames * out_frame);
         RadParam spatial[] = {RAD_INT("cin", cin), RAD_INT("cout", cout), RAD_INT("k", 3),
                               RAD_INT("stride", 2), RAD_STR("pad", "same")};
         RadParam shortcut[] = {RAD_INT("cin", cin), RAD_INT("cout", cout)};
-        RadParam linear[] = {RAD_INT("cin", cout), RAD_INT("cout", cout), RAD_INT("k", 1)};
         for (int f = 0; f < frames; ++f) {
             auto x = matrix(input.data() + f * in_frame, height, width * cin);
-            auto y = matrix(mixed.data(), height / 2, width / 2 * cout);
+            auto y = matrix(mixed.data() + f * out_frame, height / 2, width / 2 * cout);
             RadTensor taps[] = {x, w.spatial.weight, w.spatial.bias, y};
             RadArgs conv{taps, 4, spatial, 5};
             int rc = ops.conv2d(&conv, nullptr);
@@ -131,17 +168,45 @@ class KvaeEncoderLevel {
             RadArgs average{pair, 2, shortcut, 2};
             rc = ops.s2d_avg_add(&average, nullptr);
             if (rc != RAD_OK) return rc;
-            RadTensor proj[] = {y, w.linear.weight, w.linear.bias,
-                                matrix(output.data() + f * out_frame, height / 2, width / 2 * cout)};
-            RadArgs project{proj, 4, linear, 3};
-            rc = ops.conv2d(&project, nullptr);
-            if (rc != RAD_OK) return rc;
         }
-        return RAD_OK;
+        if (!temporal) return pointwise(ops, w.linear, cout, mixed, output);
+        std::vector<T> unstrided(mixed.size()), strided(output.size()), pooled(output.size());
+        const auto left = first ? std::span<const T>(mixed).first(out_frame) : std::span<const T>(previous_spatial);
+        int rc = temporal_conv(ops, w.temporal[0], 1, 0, out_frame, mixed, left, unstrided);
+        if (rc != RAD_OK) return rc;
+        const int first_end = first ? 0 : 1;
+        rc = temporal_conv(ops, w.temporal[1], 2, first_end, out_frame, unstrided,
+                           std::span(unstrided).first(out_frame), strided);
+        if (rc != RAD_OK) return rc;
+        for (int t = 0; t < out_frames; ++t) {
+            const int end = first_end + 2 * t, begin = std::max(0, end - 1);
+            for (size_t i = 0; i < out_frame; ++i) {
+                T a = mixed[begin * out_frame + i], b = mixed[end * out_frame + i];
+                if constexpr (std::is_same_v<T, float>) pooled[t * out_frame + i] = (a + b) * 0.5f;
+                else pooled[t * out_frame + i] = rad_f32_to_bf16((rad_bf16_to_f32(a) + rad_bf16_to_f32(b)) * 0.5f);
+            }
+        }
+        auto sum = matrix(pooled.data(), output.size() / cout, cout);
+        RadTensor tensors[] = {matrix(strided.data(), sum.shape[0], cout), sum, sum};
+        RadParam n = RAD_INT("n", cout);
+        RadArgs args{tensors, 3, &n, 1};
+        rc = ops.add(&args, nullptr);
+        if (rc != RAD_OK) return rc;
+        rc = pointwise(ops, w.linear, cout, pooled, output);
+        if (rc == RAD_OK) previous_spatial.assign(mixed.end() - out_frame, mixed.end());
+        return rc;
     }
 
-public:
     KvaeEncoderLevel(int h, int w) : height(h), width(w) {}
+
+    int run_first_block(const KvaeOps& ops, const KvaeResidualWeights& weights, int frames,
+                        std::span<T> input, std::span<T> output) {
+        if (frames < 1 || height < 1 || width < 1) return RAD_E_SHAPE;
+        auto next = history.blocks[0];
+        int rc = residual(ops, weights, next, frames, input, output);
+        if (rc == RAD_OK) history.blocks[0] = std::move(next);
+        return rc;
+    }
 
     int run_blocks(const KvaeOps& ops, const std::array<KvaeResidualWeights, 2>& blocks, int frames,
                    std::span<T> input, std::span<T> first, std::span<T> second) {
@@ -174,7 +239,7 @@ public:
         if (rc != RAD_OK) return rc;
         rc = residual(ops, weights.blocks[1], next.blocks[1], frames, first, second);
         if (rc != RAD_OK) return rc;
-        rc = downsample(ops, weights, frames, second, down);
+        rc = run_downsample(ops, weights.down, frames, second, down);
         if (rc == RAD_OK) history = std::move(next);
         return rc;
     }

@@ -81,6 +81,12 @@ load(wide, slice_weights("kvae-level1-block0.f32", 5866622644, 2230400,
 follow = upstream["Kandinsky6SRResnetBlock3D"](128, 128)
 load(follow, slice_weights("kvae-level1-block1.f32", 5868853044, 3540992,
                            "1ff743c2593c64e5a63caf8265476e5466afdb01005a296c246e9647c74d142f"))
+compress = upstream["Kandinsky6SRDownsample"](128, compress_time=True)
+load(compress, slice_weights("kvae-level1-down.f32", 5872394036, 2494464,
+                             "706dc744a0da84ba2c3b03be608a344125fe7632557137170f4944ee6c652e8a"))
+level2 = upstream["Kandinsky6SRResnetBlock3D"](256, 256)
+load(level2, slice_weights("kvae-level2-block0.f32", 5874888500, 14159872,
+                           "98ce62771e843038e190692acc04b81266be28caa932dcdfbdb22c6fc1220fb1"))
 video = torch.rand(1, 3, 21, 4, 8, generator=torch.Generator().manual_seed(144)) * 2 - 1
 
 
@@ -89,7 +95,7 @@ def write(out, tensor):
     out.write((x.view(torch.uint16) if x.dtype == torch.bfloat16 else x).numpy().tobytes())
 
 
-with torch.no_grad(), (directory / "kvae_level1.bin").open("wb") as out:
+with torch.no_grad(), (directory / "kvae_compress.bin").open("wb") as out:
     write(out, video)
     for dtype in (torch.float32, torch.bfloat16):
         stem.to(dtype)
@@ -98,6 +104,8 @@ with torch.no_grad(), (directory / "kvae_level1.bin").open("wb") as out:
         down.to(dtype)
         wide.to(dtype)
         follow.to(dtype)
+        compress.to(dtype)
+        level2.to(dtype)
         # The identity posterior captures exactly the video passed to vae.encode.
         identity = SimpleNamespace(dtype=dtype, config=SimpleNamespace(scaling_factor=1),
                                    encode=lambda x, **kwargs: (SimpleNamespace(mode=lambda: x),))
@@ -172,3 +180,33 @@ with torch.no_grad(), (directory / "kvae_level1.bin").open("wb") as out:
                       "different, max", delta.abs().max().item(), "RMS", delta.square().mean().sqrt().item())
         write(out, first_wide)
         write(out, last)
+        def stream(parts):
+            history, block_history = compress.make_cache(), level2.make_cache()
+            samples, encoded = [], []
+            for piece in last.split(parts, dim=2):
+                samples.append(compress(piece, history))
+                encoded.append(level2(samples[-1], block_history))
+            return samples, torch.cat(encoded, 2)
+
+        samples, encoded = stream([17, 4])
+        assert [x.shape[2] for x in samples] == [9, 2]
+        compressed = torch.cat(samples, 2)
+        assert compressed.shape == (1, 256, 11, 1, 2)
+        for parts in ([21], [1, 16, 4]):
+            other, result = stream(parts)
+            torch.testing.assert_close(compressed, torch.cat(other, 2))
+            torch.testing.assert_close(encoded, result)
+
+        # Keep the stride-two phase but erase the stride-one filter's incoming frame.
+        history = compress.make_cache()
+        compress(last[:, :, :17], history)
+        history["temporal_conv"][0]["padding"].zero_()
+        wrong_carry = compress(last[:, :, 17:], history)
+        carry_rms = (samples[-1].float() - wrong_carry.float()).square().mean().sqrt().item()
+        # Change only the temporal origin by one input frame and keep eleven output frames.
+        shifted = compress(torch.cat((last[:, :, :1], last[:, :, :-1]), dim=2), compress.make_cache())
+        time_rms = (compressed.float() - shifted.float()).square().mean().sqrt().item()
+        assert min(time_rms, carry_rms) > 0.001
+        print(dtype, "temporal phase/carry control RMS", time_rms, carry_rms)
+        write(out, compressed)
+        write(out, encoded)
