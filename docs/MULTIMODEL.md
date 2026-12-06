@@ -72,6 +72,8 @@ groups:
     exclusive: [qwen-27b, video-gen]  # never resident at the same time
 ```
 
+An optional `capabilities:` mapping on a model supplies static fields to `/v1/models` and `/v1/models/{id}` before the model has opened. Use the same capability names as a loaded card, for example `capabilities: {video_generation: true, video_fps_num: 24, video_fps_den: 1}`. Omit limits you cannot verify. Once the model opens, the server's capabilities take precedence and stay available after parking or unloading. Reading a card never loads the model.
+
 ### Key Fleet Features
 
 - **Virtual Pool IDs (`pool:`):** A `models:` entry that lists `pool: [id, id]` and names no `model:` file is a virtual id: a request naming it rides whichever member is resident — joining a load in flight, or loading the list's first member when none is — so a consumer that does not care which member answers never starts a swap. Members keep their own names; the scheduler never loads or parks the virtual id.
@@ -88,6 +90,7 @@ All fleet admin endpoints require loopback access or a valid API key. The per-mo
 | Method & Path | Action |
 |---|---|
 | `GET /admin/fleet` | Inspect fleet state, resident/parked models, card ledger and queue depths |
+| `GET /admin/fleet?stream=true` | Subscribe to model state and front waiters over SSE |
 | `POST /admin/reload` | Hot-reload `radiance.yaml` (same as `SIGHUP`) |
 | `POST /admin/max-in-flight` | Set live global concurrency cap (`{"max_in_flight": N}`, `0` clears) |
 | `POST /admin/prefix-cache/save` | Dump resident prefix cache and checkpoints to disk on demand |
@@ -97,6 +100,8 @@ All fleet admin endpoints require loopback access or a valid API key. The per-mo
 | `POST /admin/models/:name/pin` | Pin a model so the scheduler never evicts it |
 | `POST /admin/models/:name/unpin` | Remove pin |
 | `POST /admin/models/:name/max-in-flight` | Set live concurrency cap (`{"max_in_flight": N}`) |
+
+Each `fleet.updated` event contains a `models` array with `id`, `state` and `front_waiting` for each physical model. The first event gives the current snapshot. Slow readers receive the latest state and may skip intermediate transitions. `front_waiting` counts requests waiting for the model to open. For resident image, video, audio and shape generators, `engine_queued` counts accepted requests waiting for execution lanes. For restoration it counts requests waiting for their first pass (0 or 1). For the native text scheduler it counts accepted sequences still waiting for admission, including preempted sequences awaiting readmission. The ordinary fleet snapshot exposes the same optional `engine_queued` field alongside its front waiter count (`waiting`). Models without a resident queue producer omit the depth.
 
 ---
 

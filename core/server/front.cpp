@@ -1,5 +1,7 @@
 /* front.cpp -- the listener in front of every model's server (front.h, docs/MULTIMODEL.md §5). */
 #include "server/front.h"
+#include "lora/library.h"
+#include "server/media_req.h"
 #include "server/server.h"
 #include "rad_internal.h"
 
@@ -10,6 +12,7 @@
 #include <ctime>
 #include <cstring>
 #include <map>
+#include <set>
 
 namespace rad {
 namespace server {
@@ -18,12 +21,13 @@ namespace {
 
 /* Requests that name a job by its id in the path. Without a model, ask the resident servers. */
 bool id_route(const std::string& path) {
-    return path.starts_with("/v1/videos/") || path.starts_with("/status/");
+    return path.starts_with("/v1/videos/") || path.starts_with("/status/") ||
+           path.starts_with("/v1/upscales/");
 }
 
 /* The id in such a path: the segment after the route's prefix. */
 std::string route_id(const std::string& path) {
-    const size_t at = path.starts_with("/status/") ? 8 : 11;
+    const size_t at = path.starts_with("/status/") ? 8 : path.find('/', 4) + 1;
     const size_t end = path.find('/', at);
     return path.substr(at, end == std::string::npos ? std::string::npos : end - at);
 }
@@ -261,7 +265,8 @@ void Front::route(const std::string& method, const std::string& path, Handler h)
 }
 
 void Front::add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-                bool required, const std::vector<std::string>& members, bool cvec_names) {
+                bool required, const std::vector<std::string>& members, bool cvec_names,
+                const std::string& declared_caps, const LoraConfig& lora) {
     std::lock_guard<std::mutex> lk(mu_);
     /* A name served before (a virtual id that a reload turned into a model, or the reverse)
      * keeps its entry, and `members` restates what it is now: routing and registration land in
@@ -271,9 +276,12 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
             p->aliases = aliases;
             p->wait_ms = wait_ms;
             p->required = required;
+            if (p->members.empty() != members.empty()) p->caps.clear();
             p->members = members;
             p->cvec_names = cvec_names;
-            changed_.notify_all();
+            p->declared_caps = declared_caps;
+            p->lora = lora;
+            activity_changed_locked();
             return;
         }
     auto e = std::make_unique<Entry>();
@@ -283,11 +291,15 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
     e->required = required;
     e->members = members;
     e->cvec_names = cvec_names;
+    e->declared_caps = declared_caps;
+    e->lora = lora;
     entries_.push_back(std::move(e));
+    activity_changed_locked();
 }
 
 void Front::update(const std::string& name, const std::vector<std::string>& aliases,
-                   int64_t wait_ms, bool required, bool cvec_names) {
+                   int64_t wait_ms, bool required, bool cvec_names,
+                   const std::string& declared_caps, bool reconfigured, const LoraConfig& lora) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
@@ -295,6 +307,9 @@ void Front::update(const std::string& name, const std::vector<std::string>& alia
             p->wait_ms = wait_ms;
             p->required = required;
             p->cvec_names = cvec_names;
+            p->declared_caps = declared_caps;
+            p->lora = lora;
+            if (reconfigured) p->caps.clear();
         }
 }
 
@@ -322,7 +337,7 @@ void Front::remove(const std::string& name) {
         Entry* e = entries_[i].get();
         if (e->name != name || e->removed) continue;
         e->removed = true;
-        changed_.notify_all();
+        activity_changed_locked();
         changed_.wait(lk, [&] { return e->leases == 0 && e->waiting == 0; });
         for (size_t j = 0; j < entries_.size(); ++j)
             if (entries_[j].get() == e) { entries_.erase(entries_.begin() + (long)j); break; }
@@ -334,21 +349,21 @@ void Front::loading(const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) p->state = State::Loading;
-    changed_.notify_all();
+    activity_changed_locked();
 }
 
 void Front::abandon(const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed && p->state == State::Loading) p->state = State::Cold;
-    changed_.notify_all();
+    activity_changed_locked();
 }
 
 void Front::retry(const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed && p->state == State::Failed) p->state = State::Cold;
-    changed_.notify_all();
+    activity_changed_locked();
 }
 
 void Front::set_parked(const std::string& name, bool parked) {
@@ -358,7 +373,7 @@ void Front::set_parked(const std::string& name, bool parked) {
             if (parked && p->state == State::Cold) p->state = State::Parked;
             else if (!parked && p->state == State::Parked) p->state = State::Cold;
         }
-    changed_.notify_all();
+    activity_changed_locked();
 }
 
 void Front::fail(const std::string& name, const std::string& why, int64_t retry_ms) {
@@ -370,7 +385,7 @@ void Front::fail(const std::string& name, const std::string& why, int64_t retry_
             p->retry_ns = rad_mono_ns() + (uint64_t)std::max<int64_t>(retry_ms, 0) * 1000000ull;
             p->server = nullptr;
         }
-    changed_.notify_all();
+    activity_changed_locked();
 }
 
 void Front::attach(const std::string& name, const std::vector<std::string>& aliases, Server* s) {
@@ -389,7 +404,7 @@ void Front::attach(const std::string& name, const std::vector<std::string>& alia
     e->state = State::Open;
     e->why.clear();
     e->last_used_ns = rad_mono_ns();
-    changed_.notify_all();
+    activity_changed_locked();
 }
 
 bool Front::detach(const std::string& name, int wait_ms) {
@@ -399,15 +414,56 @@ bool Front::detach(const std::string& name, int wait_ms) {
         if (p->name == name && (p->state == State::Open || p->state == State::Closing)) e = p.get();
     if (!e) return true;
     e->state = State::Closing;
-    changed_.notify_all();
+    activity_changed_locked();
     const bool idle = changed_.wait_for(lk, std::chrono::milliseconds(wait_ms),
                                         [&] { return e->leases == 0; });
     if (idle) {
         e->state = State::Cold;
         e->server = nullptr;
-        changed_.notify_all();
+        activity_changed_locked();
     }
     return idle;
+}
+
+std::optional<int64_t> Front::Entry::engine_queued() const {
+    return state == State::Open && server ? server->engine_queued() : std::nullopt;
+}
+
+void Front::engine_queue_changed() {
+    std::lock_guard<std::mutex> lk(mu_);
+    activity_changed_locked();
+}
+
+HttpResponse Front::activity_stream() {
+    HttpResponse res;
+    init_sse_response(&res);
+    res.next = [this, seen = uint64_t{0}](std::string& chunk) mutable {
+        struct Row { std::string id; State state; int64_t waiting; std::optional<int64_t> queued; };
+        std::vector<Row> rows;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (!changed_.wait_for(lk, std::chrono::seconds(1), [&] {
+                    return stopping() || seen != activity_revision_;
+                })) {
+                chunk = ": keep-alive\n\n";
+                return true;
+            }
+            if (stopping()) return false;
+            seen = activity_revision_;
+            for (const auto& p : entries_)
+                if (!p->removed && p->members.empty())
+                    rows.push_back({p->name, p->state, p->waiting, p->engine_queued()});
+        }
+        json models = json::array();
+        for (const auto& row : rows) {
+            json model = {{"id", row.id}, {"state", state_name(row.state)}, {"front_waiting", row.waiting}};
+            if (row.queued) model["engine_queued"] = *row.queued;
+            models.push_back(std::move(model));
+        }
+        chunk = sse_named_event("fleet.updated", json{{"models", std::move(models)}});
+        return true;
+    };
+    return res;
 }
 
 std::string Front::capabilities(const std::string& name) const {
@@ -415,20 +471,22 @@ std::string Front::capabilities(const std::string& name) const {
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
             Entry* t = routed_locked(p.get());
-            return t ? t->caps : std::string();
+            return t ? t->card_caps() : std::string();
         }
     return std::string();
 }
 
-Front::Activity Front::activity(const std::string& name) const {
+Front::Activity Front::activity(const std::string& name, std::optional<int64_t>* engine_queued) const {
     std::lock_guard<std::mutex> lk(mu_);
     Activity a;
+    if (engine_queued) engine_queued->reset();
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
             /* A virtual name's activity is the member it currently routes to: what /admin/fleet
              * and the dashboards show for it is what could actually serve it right now. */
             const Entry* x = routed_locked(p.get());
             if (!x) x = p.get();
+            if (engine_queued) *engine_queued = x->engine_queued();
             a.state = x->state;
             a.leases = x->leases;
             a.waiting = x->waiting;
@@ -599,7 +657,9 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
     auto named = [&](const Entry* x) {
         return virt ? virt->name + "' routes to '" + x->name : x->name;
     };
+    const bool queued = t->state != State::Open;
     ++t->waiting;
+    if (queued) activity_changed_locked();
     /* The virtual name the request came through is counted as waited on too: removing it (a
      * reload that drops the id) then drains behind this wait, which keeps reading its members. */
     if (virt) ++virt->waiting;
@@ -620,14 +680,15 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
                 --t->waiting;
                 t = n;
                 ++t->waiting;
-                changed_.notify_all();
+                activity_changed_locked();
             }
         }
         if (woke == std::cv_status::timeout) break;
     }
     --t->waiting;
     if (virt) --virt->waiting;
-    changed_.notify_all();
+    if (queued) activity_changed_locked();
+    else changed_.notify_all();
     if (t->removed) {
         *refusal = refuse(path, 404, "not_found_error",
                           "model '" + named(t) + "' is no longer served here");
@@ -751,6 +812,30 @@ bool Front::dashboard_read(const HttpRequest& q) {
            p == "/server_info" || p == "/admin/control-vector" || p == "/admin/control-vectors";
 }
 
+std::optional<HttpResponse> Front::cold_loras(const std::string& model) {
+    LoraConfig lora;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const Entry* r = routed_locked(resolve(model));
+        if (!r || r->state == State::Open || !r->lora.enabled()) return std::nullopt;
+        /* A loaded text model answers 404 here: only a generator lists adapters, and that is
+         * known once the model has opened or the fleet file declares it. */
+        const json caps = json::parse(r->card_caps().empty() ? "{}" : r->card_caps(), nullptr, false);
+        bool generator = false;
+        for (const char* k : {"image_generation", "video_generation", "audio_generation", "shape_generation"})
+            generator = generator || (caps.is_object() && caps.value(k, false));
+        if (!generator) return std::nullopt;
+        lora = r->lora;
+    }
+    /* What Engine::gen_lora_names answers after a fresh load: the files under --lora-dir and the
+     * adapters --lora names. Runtime loads and unloads (/v1/load_lora_adapter) are not seen. */
+    std::set<std::string> names = lora::discovered_adapters(lora.dir);
+    for (const auto& [name, path] : lora.adapters) names.insert(name);
+    json data = json::array();
+    for (const std::string& n : names) data.push_back({{"id", n}, {"object", "lora"}});
+    return HttpResponse::json_body(200, json{{"object", "list"}, {"data", std::move(data)}}.dump());
+}
+
 /* A re-tune or deletion of a control vector. Uploads die with the model, so a model that is not
  * open holds nothing of the caller's to change, and loading it to find that out would be paid for
  * nothing. An upload (POST on the collection) does bring it back. */
@@ -801,7 +886,9 @@ Handler Front::kept_job(const HttpRequest& q) {
             return nullptr;
         }
         Handler h = jobs_[i].answer;
-        if (q.method == "DELETE") jobs_.erase(jobs_.begin() + (std::ptrdiff_t)i);
+        const bool upscale = q.path.starts_with("/v1/upscales/");
+        if (q.method == "DELETE" && (!upscale || q.path == "/v1/upscales/" + id))
+            jobs_.erase(jobs_.begin() + (std::ptrdiff_t)i);
         return h;
     }
     return nullptr;
@@ -896,6 +983,8 @@ HttpResponse Front::forward(HttpRequest q) {
         if (Handler kept = kept_job(q)) return kept(q);
         return refuse(q.path, 404, "not_found_error", "no model holds " + q.path);
     }
+    if (q.method == "GET" && path_canonical(q.path) == "/v1/loras")
+        if (std::optional<HttpResponse> listed = cold_loras(model)) return std::move(*listed);
     /* A dashboard read is not a use of the model: it does not bring one back, and it does not
      * keep one that nobody asks anything of from going idle. */
     const bool cvec_change = control_vector_change(q);
@@ -1105,6 +1194,8 @@ HttpResponse Front::models(const HttpRequest& q) {
                  * member's rewritten answer below does the same); a plain card keeps its id. */
                 json card = {{"id", isv ? id : r->name}, {"object", "model"}, {"owned_by", "radiance"},
                              {"state", rt ? state_name(rt->state) : state_name(State::Cold)}};
+                if (rt && id.find(':') == std::string::npos && !rt->card_caps().empty())
+                    card["capabilities"] = json::parse(rt->card_caps());
                 if (isv) {
                     card["virtual"] = true;
                     if (rt) card["routes_to"] = rt->name;
@@ -1135,7 +1226,7 @@ HttpResponse Front::models(const HttpRequest& q) {
         return resp;
     }
     struct Row { Entry* e; std::shared_ptr<void> hold; std::string name; std::vector<std::string> aliases;
-                 State st; bool virt = false; std::string routes; };
+                 State st; bool virt = false; std::string routes, caps; };
     std::vector<Row> rows;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1148,10 +1239,13 @@ HttpResponse Front::models(const HttpRequest& q) {
                 if (Entry* t = routed_locked(p.get())) {
                     r.st = t->state;
                     r.routes = t->name;
+                    r.caps = t->card_caps();
                 } else
                     r.st = State::Cold;
             } else if (p->state == State::Open)
                 r.hold = lease_quiet(p.get());
+            else
+                r.caps = p->card_caps();
             rows.push_back(std::move(r));
         }
     }
@@ -1184,6 +1278,7 @@ HttpResponse Front::models(const HttpRequest& q) {
             const bool own = card.value("id", "") == row.name;
             if (own) {
                 card["state"] = state_name(row.st);
+                if (!row.caps.empty()) card["capabilities"] = json::parse(row.caps);
                 if (row.virt) {
                     card["virtual"] = true;
                     if (!row.routes.empty()) card["routes_to"] = row.routes;

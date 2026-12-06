@@ -368,6 +368,7 @@ public:
     int run();
 
 private:
+    friend struct FleetActivityTestAccess;
     friend struct FleetHostFillTestAccess;
     friend struct FleetMemoryTestAccess;
     friend struct FleetSwapHoldTestAccess;
@@ -2826,11 +2827,12 @@ std::string Fleet::reload() {
             /* Empty members: a name a reload turned back into a model loses its routing in the
              * same lock hold that registers it -- no request can see it registered but unrouted. */
             front_.add(e.name, e.aliases, nf.load_timeout_ms, required, {},
-                       e.cfg.control_vector_slots > 0);
+                       e.cfg.control_vector_slots > 0, e.capabilities, e.cfg.lora);
             RAD_INFO("model %s: added", e.name.c_str());
             continue;
         }
-        if (m->entry.args != e.args || m->entry.cards != e.cards) {
+        const bool reconfigured = m->entry.args != e.args || m->entry.cards != e.cards;
+        if (reconfigured) {
             if (!unload(*m, fc_.drain_timeout_ms, "its configuration changed"))
                 return "model " + m->entry.name + ": device fence prevents reconfiguration";
             RAD_INFO("model %s: reconfigured", e.name.c_str());
@@ -2842,7 +2844,7 @@ std::string Fleet::reload() {
             m->entry = e;
         }
         front_.update(e.name, e.aliases, nf.load_timeout_ms, required,
-                      e.cfg.control_vector_slots > 0);
+                      e.cfg.control_vector_slots > 0, e.capabilities, reconfigured, e.cfg.lora);
     }
     /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
     for (const VirtualEntry& v : nf.virtuals)
@@ -3116,11 +3118,13 @@ json Fleet::status() {
     for (const std::string& n : front_.names()) {
         json j = json::parse(describe(n), nullptr, false);
         if (!j.is_object()) j = json::object();
-        const server::Front::Activity a = front_.activity(n);
+        std::optional<int64_t> engine_queued;
+        const server::Front::Activity a = front_.activity(n, &engine_queued);
         j["id"] = n;
         j["state"] = server::Front::state_name(a.state);
         j["in_flight"] = a.leases;
         j["waiting"] = a.waiting;
+        if (engine_queued) j["engine_queued"] = *engine_queued;
         j.update(placement(n));
         /* A model that is not serving and waits for room is shown as waiting, whatever it was
          * doing when the wait began (a load, a return from its park). */
@@ -3216,6 +3220,8 @@ void Fleet::add_routes() {
     };
     front_.route("GET", "/admin/fleet", [this, guard, ok](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
+        const auto stream = q.query.find("stream");
+        if (stream != q.query.end() && stream->second == "true") return front_.activity_stream();
         return ok(status());
     });
     /* The dashboard's history (server/history.h): with `model` the hour of that model's figures,
@@ -3536,7 +3542,7 @@ int Fleet::run() {
     for (const ModelEntry& e : fc_.models) {
         const bool required = e.pin || fc_.models.size() == 1;
         front_.add(e.name, e.aliases, fc_.load_timeout_ms, required, {},
-                   e.cfg.control_vector_slots > 0);
+                   e.cfg.control_vector_slots > 0, e.capabilities, e.cfg.lora);
         if (required) preload.push_back(e.name);
     }
     /* Virtual ids (docs/MULTIMODEL.md §8.5) join after the models: their members must be entries

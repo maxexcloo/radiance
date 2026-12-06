@@ -20,6 +20,8 @@ set(RAD_WITH_FFMPEG "AUTO" CACHE STRING
     "ON | OFF | AUTO -- decode image, video and audio parts with libavformat/libavcodec/libswscale/libswresample")
 set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
 option(RAD_BUILD_TESTS "Build the test suite"                            ON)
+option(RAD_BUILD_IMAGESR "Install the experimental ImageSR plugins"     OFF)
+option(RAD_BUILD_SEEDVR2 "Install the gfx1201 SeedVR2 restoration plugins" OFF)
 option(RAD_ASAN        "Build host code with AddressSanitizer and UBSan"  OFF)
 option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
 # LLVM 24's VOPD pairing is not repeatable unless patched (docker/llvm-vopd-pairing.patch); when
@@ -361,6 +363,17 @@ add_subdirectory(arch)
 add_subdirectory(plugin/spechub)
 # glm: GLM-5.3-Flash's own fused kernels, ops only glm5next issues where a library declares them.
 add_subdirectory(plugin/glm)
+# Kernels of the opt-in restoration models, whose architecture plugins in arch/ build under the same
+# options.
+if(RAD_BUILD_IMAGESR)
+  add_subdirectory(plugin/imagesr_ref)
+endif()
+if(RAD_BUILD_SEEDVR2)
+  if(NOT RAD_HIP_FOUND OR NOT "gfx1201" IN_LIST RAD_GPU_TARGETS)
+    message(FATAL_ERROR "RAD_BUILD_SEEDVR2 requires HIP and the gfx1201 GPU target")
+  endif()
+  add_subdirectory(plugin/seedvr2_gfx1201)
+endif()
 add_subdirectory(tools)
 if(RAD_BUILD_TESTS)
   enable_testing()

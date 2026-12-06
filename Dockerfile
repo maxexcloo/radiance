@@ -186,6 +186,8 @@ COPY . .
 
 # Declared after COPY so changing -t or -j keeps the layers above.
 ARG GPU_TARGETS="gfx1201;gfx12-generic;gfx11-generic;gfx1151"
+ARG BUILD_IMAGESR=OFF
+ARG BUILD_SEEDVR2=OFF
 # Parallel compile jobs; empty means one per core. A device-kernel translation unit takes 2-3 GB
 # of RAM under hipcc, so lower it on a host that is also serving.
 ARG JOBS=
@@ -203,8 +205,8 @@ RUN --mount=type=cache,id=radiance-ccache,target=/ccache \
     ccache -z > /dev/null \
  && cmake -S . -B /build -G Ninja \
       -DCMAKE_INSTALL_PREFIX=/opt/radiance \
-      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON \
-      "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
+      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON "-DRAD_BUILD_IMAGESR=${BUILD_IMAGESR}" \
+      "-DRAD_BUILD_SEEDVR2=${BUILD_SEEDVR2}" "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
       -DCMAKE_HIP_COMPILER=/opt/rocm-repeatable/lib/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
       -DCMAKE_HIP_FLAGS=--rocm-path=/opt/rocm \
       -DRAD_HIP_VOPD_REPEATABLE=ON \

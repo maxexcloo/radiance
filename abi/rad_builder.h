@@ -1277,6 +1277,26 @@ enum {
 
 int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);
 
+/* A restoration model, served by /v1/upscales on a single rank. A still runs one tile at a time
+ * through the COND, DENOISE and DECODE passes, which carry the tile's reference pixels, its size
+ * and the scale in plugin_words_h[0]; the decoder leaves the tile in `output` as interleaved BF16
+ * RGB in [-1, 1], [tile_side * tile_side, 3]. `latent_scale` is the pixels a latent cell covers,
+ * which a tile's sides are multiples of.
+ *
+ * A model that also restores a fresh clip declares `clip_frames`, the longest clip it takes, and
+ * `clip_output`, a device U8 buffer of at least [clip_frames * tile_side * tile_side, 3] the decoder
+ * writes the clip's frames to; 0 for both restores stills only. A clip runs through the video passes, staged
+ * by rad_arch_encode_geom (below). */
+typedef struct RadRestorationDecl {
+    int32_t tile_side;
+    int32_t latent_scale;
+    rad_buf output;
+    int32_t clip_frames;
+    rad_buf clip_output;
+} RadRestorationDecl;
+
+int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d);
+
 /* ================================================================== adapter key names */
 /* How LoRA files written for this model name its linears, for an image or video generator served
  * with runtime adapters (--lora, --lora-dir, --max-loras; core/lora/). Adapter files from training
@@ -2221,7 +2241,9 @@ int64_t rad_arch_video_positions(int which, const RadVideoGeom* g, float* pos, i
  * returns the count, with `out` it fills out[cap]; negative for media the encoders cannot take.
  * Entry 0 of an Aencode geometry is the samples padded to the encoder's hop, entry 23 of a Vencode
  * geometry the frames padded to whole clips and entry 24 its latent frames: the driver stages the
- * media padded to those lengths. A plugin with encoders exports it. Called on any thread. */
+ * media padded to those lengths. A clip restoration model (RadRestorationDecl::clip_frames)
+ * also returns the original frames, latent height, latent width and fixed text rows in entries
+ * 0..3 of its 25-entry VENCODE geometry. A plugin with encoders exports it. Called on any thread. */
 int64_t rad_arch_encode_geom(int32_t kind, const int64_t* in, int32_t* out, int64_t cap);
 
 /* The packed sequence of a step with reference media or keyframes in: `ref_tab` is

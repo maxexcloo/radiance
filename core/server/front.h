@@ -42,6 +42,7 @@
  * object, and so its stream, holds a lease), so a server is never destroyed under a stream.
  */
 #pragma once
+#include "lora/config.h"
 #include "server/http.h"
 
 #include <array>
@@ -52,6 +53,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -100,9 +102,11 @@ public:
      * currently routes to. Members are looked up when a request routes, so they may be added
      * after the virtual name; the list may also clear again (a reload that turned the name back
      * into a model passes empty members), in the same lock hold as the registration.
-     * `cvec_names`: it has control-vector slots, so a request waking it may name one. */
+     * `cvec_names`: it has control-vector slots, so a request waking it may name one.
+     * `lora`: its adapter configuration, so GET /v1/loras answers while it is not open. */
     void add(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-             bool required, const std::vector<std::string>& members = {}, bool cvec_names = false);
+             bool required, const std::vector<std::string>& members = {}, bool cvec_names = false,
+             const std::string& declared_caps = {}, const LoraConfig& lora = {});
     /* True for a virtual name (which no fleet command -- load, park, unload, pin, unpin --
      * addresses). */
     bool is_virtual(const std::string& name) const;
@@ -111,9 +115,10 @@ public:
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
     void remove(const std::string& name);
-    /* The model's aliases, wait, health requirement and slots change (hot reload). */
+    /* The model's aliases, wait, health requirement, slots and adapters change (hot reload). */
     void update(const std::string& name, const std::vector<std::string>& aliases, int64_t wait_ms,
-                bool required, bool cvec_names = false);
+                bool required, bool cvec_names = false, const std::string& declared_caps = {},
+                bool reconfigured = false, const LoraConfig& lora = {});
     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
      * must not block or call back into the Front; the fleet queues a load. */
@@ -124,7 +129,7 @@ public:
     void set_metrics(std::function<std::string()> f) { fleet_metrics_ = std::move(f); }
 
     /* What the model does (Server::capabilities_json), from when it last opened: it stays known
-     * while the model is parked, when its server cannot be asked. Empty before its first load. */
+     * after unload. Before the first load, return any capabilities declared in the fleet file. */
     std::string capabilities(const std::string& name) const;
 
     /* The fleet is loading it. */
@@ -148,13 +153,16 @@ public:
      * the model is Cold. */
     bool detach(const std::string& name, int wait_ms);
 
-    Activity activity(const std::string& name) const;
+    Activity activity(const std::string& name, std::optional<int64_t>* engine_queued = nullptr) const;
     /* The leases a model's name now holds under the name `name:adapter` (the tail a request put
      * after the colon). 0 when nothing runs under that suffix and 0 for a model that serves no
      * adapter of that name: the Front counts names, and an unasked name has none. */
     int64_t adapter_leases(const std::string& name, const std::string& adapter) const;
     /* Every model's name, in the order added. */
     std::vector<std::string> names() const;
+    /* Physical model states and requests waiting at the front, for the guarded fleet route. */
+    HttpResponse activity_stream();
+    void engine_queue_changed();
 
     /* A job accepted on a leased server outlives the create response. Retain the model until
      * the job finishes and keep_job owns its response. A leased server may be draining. */
@@ -211,6 +219,9 @@ public:
     /* A read the dashboard polls. It reports on a model and is no reason to bring one back, so it
      * is refused while that model is not open, where a request for work would wait for it. */
     static bool dashboard_read(const HttpRequest& q);
+    /* GET /v1/loras for a generator that is not open, from its adapter files; none when the
+     * model is open, takes no adapters, or is not yet known to be a generator. */
+    std::optional<HttpResponse> cold_loras(const std::string& model);
     /* The per-model routes whose handlers answer the local operator keyless (the lora admin,
      * /diagnostics, /reset_prefix_cache, DELETE /sessions, /admin/control-vector). A refused
      * request that woke its model first churned the fleet for nothing -- wake, HF fetch,
@@ -232,6 +243,7 @@ public:
 
 private:
     struct Entry {
+        std::optional<int64_t> engine_queued() const;
         std::string              name;
         std::vector<std::string> aliases;
         Server*                  server = nullptr;
@@ -242,6 +254,9 @@ private:
         std::vector<std::string> members;
         std::string              why;               /* State::Failed: the reason */
         std::string              caps;              /* what it does, from when it last opened */
+        std::string              declared_caps;     /* capabilities configured before first load */
+        const std::string& card_caps() const { return caps.empty() ? declared_caps : caps; }
+        LoraConfig               lora;              /* --lora, --lora-dir: listed while not open */
         uint64_t                 retry_ns = 0;      /* State::Failed: when a request may ask again */
         int64_t                  wait_ms = 0;
         bool                     required = false;
@@ -330,6 +345,8 @@ private:
     std::map<std::string, std::pair<uint64_t, std::string>> sessions_read_;
     std::vector<KeptJob>    jobs_;
     std::condition_variable changed_;
+    uint64_t activity_revision_ = 1;
+    void activity_changed_locked() { ++activity_revision_; changed_.notify_all(); }
     std::vector<std::unique_ptr<Entry>> entries_;
 };
 
