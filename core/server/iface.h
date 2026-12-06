@@ -647,6 +647,9 @@ struct ImageGenInfo {
      * encoder only (RAD_GEN_LAYOUT_JOINT_STEP). */
     bool    refs_encoder_only = false;
     bool    refs_fit_output = false;
+
+    int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
+
     /* A reference picture is shrunk to `ref_area` only when larger, then centre-cropped to the
      * size multiple; otherwise resized to `ref_area` at its aspect. */
     bool    ref_shrink_only = false;
