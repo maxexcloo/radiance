@@ -49,7 +49,6 @@ public:
     const RadBatch* batch_for(int) const override { return clip_ ? &clip_batch_ : &batch_; }
     const std::vector<Readback>& readbacks() const override { return readbacks_; }
     int done() override;
-    int64_t queued() const override;
     int64_t running() const override;
 
 private:

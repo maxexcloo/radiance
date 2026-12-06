@@ -9,6 +9,10 @@
 #pragma once
 #include "rad_core.h"
 
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -42,11 +46,37 @@ struct IPassDriver {
     virtual int  fatal_status() const { return fatal_; }
 
     /* For /health, /stats and the dashboard. */
-    virtual int64_t queued() const = 0;
+    virtual int64_t queued() const { return pending_.load(); }
+    /* Installed before submitting work or starting the pass loop. The callback signals a
+     * change; readers can sample queued() without locking a driver from the fleet lock. */
+    void on_queue_change(std::function<void()> notify) { queue_changed_ = std::move(notify); }
     virtual int64_t running() const = 0;
 
 protected:
+    /* Under the driver's lock; the subscriber hears of a change when the QueueUpdate holding
+     * that lock releases it. */
+    void set_pending(int64_t pending) {
+        if (pending_.exchange(pending) != pending) pending_changed_ = true;
+    }
+    /* Holds the driver's lock for one operation and publishes a changed depth once, after
+     * releasing it, as Scheduler::QueueUpdate does. */
+    struct QueueUpdate {
+        IPassDriver& driver;
+        std::unique_lock<std::mutex> lock;
+        QueueUpdate(IPassDriver& d, std::mutex& m) : driver(d), lock(m) {}
+        ~QueueUpdate() {
+            const bool changed = std::exchange(driver.pending_changed_, false);
+            lock.unlock();
+            if (changed && driver.queue_changed_) driver.queue_changed_();
+        }
+    };
+
     int fatal_ = RAD_OK;
+
+private:
+    std::atomic<int64_t> pending_{0};
+    std::function<void()> queue_changed_;
+    bool pending_changed_ = false;  /* guarded by the driver's lock */
 };
 
 }  /* namespace gen */

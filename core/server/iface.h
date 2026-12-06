@@ -15,6 +15,7 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -235,6 +236,7 @@ public:
         bool host_on = false;
     };
     virtual TierCounters tier_counters() const { return TierCounters{}; }
+    virtual std::optional<int64_t> queued() const { return std::nullopt; }
 };
 
 /* ================================================================== text frontend

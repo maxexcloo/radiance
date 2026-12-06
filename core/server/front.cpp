@@ -1,5 +1,6 @@
 /* front.cpp -- the listener in front of every model's server (front.h, docs/MULTIMODEL.md §5). */
 #include "server/front.h"
+#include "server/media_req.h"
 #include "server/server.h"
 #include "rad_internal.h"
 
@@ -274,7 +275,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
             p->required = required;
             p->members = members;
             p->cvec_names = cvec_names;
-            changed_.notify_all();
+            activity_changed_locked();
             return;
         }
     auto e = std::make_unique<Entry>();
@@ -285,6 +286,7 @@ void Front::add(const std::string& name, const std::vector<std::string>& aliases
     e->members = members;
     e->cvec_names = cvec_names;
     entries_.push_back(std::move(e));
+    activity_changed_locked();
 }
 
 void Front::update(const std::string& name, const std::vector<std::string>& aliases,
@@ -323,7 +325,7 @@ void Front::remove(const std::string& name) {
         Entry* e = entries_[i].get();
         if (e->name != name || e->removed) continue;
         e->removed = true;
-        changed_.notify_all();
+        activity_changed_locked();
         changed_.wait(lk, [&] { return e->leases == 0 && e->waiting == 0; });
         for (size_t j = 0; j < entries_.size(); ++j)
             if (entries_[j].get() == e) { entries_.erase(entries_.begin() + (long)j); break; }
@@ -335,21 +337,21 @@ void Front::loading(const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed) p->state = State::Loading;
-    changed_.notify_all();
+    activity_changed_locked();
 }
 
 void Front::abandon(const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed && p->state == State::Loading) p->state = State::Cold;
-    changed_.notify_all();
+    activity_changed_locked();
 }
 
 void Front::retry(const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)
         if (p->name == name && !p->removed && p->state == State::Failed) p->state = State::Cold;
-    changed_.notify_all();
+    activity_changed_locked();
 }
 
 void Front::set_parked(const std::string& name, bool parked) {
@@ -359,7 +361,7 @@ void Front::set_parked(const std::string& name, bool parked) {
             if (parked && p->state == State::Cold) p->state = State::Parked;
             else if (!parked && p->state == State::Parked) p->state = State::Cold;
         }
-    changed_.notify_all();
+    activity_changed_locked();
 }
 
 void Front::fail(const std::string& name, const std::string& why, int64_t retry_ms) {
@@ -371,7 +373,7 @@ void Front::fail(const std::string& name, const std::string& why, int64_t retry_
             p->retry_ns = rad_mono_ns() + (uint64_t)std::max<int64_t>(retry_ms, 0) * 1000000ull;
             p->server = nullptr;
         }
-    changed_.notify_all();
+    activity_changed_locked();
 }
 
 void Front::attach(const std::string& name, const std::vector<std::string>& aliases, Server* s) {
@@ -390,7 +392,7 @@ void Front::attach(const std::string& name, const std::vector<std::string>& alia
     e->state = State::Open;
     e->why.clear();
     e->last_used_ns = rad_mono_ns();
-    changed_.notify_all();
+    activity_changed_locked();
 }
 
 bool Front::detach(const std::string& name, int wait_ms) {
@@ -400,15 +402,56 @@ bool Front::detach(const std::string& name, int wait_ms) {
         if (p->name == name && (p->state == State::Open || p->state == State::Closing)) e = p.get();
     if (!e) return true;
     e->state = State::Closing;
-    changed_.notify_all();
+    activity_changed_locked();
     const bool idle = changed_.wait_for(lk, std::chrono::milliseconds(wait_ms),
                                         [&] { return e->leases == 0; });
     if (idle) {
         e->state = State::Cold;
         e->server = nullptr;
-        changed_.notify_all();
+        activity_changed_locked();
     }
     return idle;
+}
+
+std::optional<int64_t> Front::Entry::engine_queued() const {
+    return state == State::Open && server ? server->engine_queued() : std::nullopt;
+}
+
+void Front::engine_queue_changed() {
+    std::lock_guard<std::mutex> lk(mu_);
+    activity_changed_locked();
+}
+
+HttpResponse Front::activity_stream() {
+    HttpResponse res;
+    init_sse_response(&res);
+    res.next = [this, seen = uint64_t{0}](std::string& chunk) mutable {
+        struct Row { std::string id; State state; int64_t waiting; std::optional<int64_t> queued; };
+        std::vector<Row> rows;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (!changed_.wait_for(lk, std::chrono::seconds(1), [&] {
+                    return stopping() || seen != activity_revision_;
+                })) {
+                chunk = ": keep-alive\n\n";
+                return true;
+            }
+            if (stopping()) return false;
+            seen = activity_revision_;
+            for (const auto& p : entries_)
+                if (!p->removed && p->members.empty())
+                    rows.push_back({p->name, p->state, p->waiting, p->engine_queued()});
+        }
+        json models = json::array();
+        for (const auto& row : rows) {
+            json model = {{"id", row.id}, {"state", state_name(row.state)}, {"front_waiting", row.waiting}};
+            if (row.queued) model["engine_queued"] = *row.queued;
+            models.push_back(std::move(model));
+        }
+        chunk = sse_named_event("fleet.updated", json{{"models", std::move(models)}});
+        return true;
+    };
+    return res;
 }
 
 std::string Front::capabilities(const std::string& name) const {
@@ -421,15 +464,17 @@ std::string Front::capabilities(const std::string& name) const {
     return std::string();
 }
 
-Front::Activity Front::activity(const std::string& name) const {
+Front::Activity Front::activity(const std::string& name, std::optional<int64_t>* engine_queued) const {
     std::lock_guard<std::mutex> lk(mu_);
     Activity a;
+    if (engine_queued) engine_queued->reset();
     for (auto& p : entries_)
         if (p->name == name && !p->removed) {
             /* A virtual name's activity is the member it currently routes to: what /admin/fleet
              * and the dashboards show for it is what could actually serve it right now. */
             const Entry* x = routed_locked(p.get());
             if (!x) x = p.get();
+            if (engine_queued) *engine_queued = x->engine_queued();
             a.state = x->state;
             a.leases = x->leases;
             a.waiting = x->waiting;
@@ -600,7 +645,9 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
     auto named = [&](const Entry* x) {
         return virt ? virt->name + "' routes to '" + x->name : x->name;
     };
+    const bool queued = t->state != State::Open;
     ++t->waiting;
+    if (queued) activity_changed_locked();
     /* The virtual name the request came through is counted as waited on too: removing it (a
      * reload that drops the id) then drains behind this wait, which keeps reading its members. */
     if (virt) ++virt->waiting;
@@ -621,14 +668,15 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
                 --t->waiting;
                 t = n;
                 ++t->waiting;
-                changed_.notify_all();
+                activity_changed_locked();
             }
         }
         if (woke == std::cv_status::timeout) break;
     }
     --t->waiting;
     if (virt) --virt->waiting;
-    changed_.notify_all();
+    if (queued) activity_changed_locked();
+    else changed_.notify_all();
     if (t->removed) {
         *refusal = refuse(path, 404, "not_found_error",
                           "model '" + named(t) + "' is no longer served here");

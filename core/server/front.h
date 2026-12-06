@@ -52,6 +52,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -148,13 +149,16 @@ public:
      * the model is Cold. */
     bool detach(const std::string& name, int wait_ms);
 
-    Activity activity(const std::string& name) const;
+    Activity activity(const std::string& name, std::optional<int64_t>* engine_queued = nullptr) const;
     /* The leases a model's name now holds under the name `name:adapter` (the tail a request put
      * after the colon). 0 when nothing runs under that suffix and 0 for a model that serves no
      * adapter of that name: the Front counts names, and an unasked name has none. */
     int64_t adapter_leases(const std::string& name, const std::string& adapter) const;
     /* Every model's name, in the order added. */
     std::vector<std::string> names() const;
+    /* Physical model states and requests waiting at the front, for the guarded fleet route. */
+    HttpResponse activity_stream();
+    void engine_queue_changed();
 
     /* A job accepted on a leased server outlives the create response. Retain the model until
      * the job finishes and keep_job owns its response. A leased server may be draining. */
@@ -232,6 +236,7 @@ public:
 
 private:
     struct Entry {
+        std::optional<int64_t> engine_queued() const;
         std::string              name;
         std::vector<std::string> aliases;
         Server*                  server = nullptr;
@@ -330,6 +335,8 @@ private:
     std::map<std::string, std::pair<uint64_t, std::string>> sessions_read_;
     std::vector<KeptJob>    jobs_;
     std::condition_variable changed_;
+    uint64_t activity_revision_ = 1;
+    void activity_changed_locked() { ++activity_revision_; changed_.notify_all(); }
     std::vector<std::unique_ptr<Entry>> entries_;
 };
 

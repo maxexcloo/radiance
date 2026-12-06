@@ -368,6 +368,7 @@ public:
     int run();
 
 private:
+    friend struct FleetActivityTestAccess;
     friend struct FleetHostFillTestAccess;
     friend struct FleetMemoryTestAccess;
     friend struct FleetSwapHoldTestAccess;
@@ -3116,11 +3117,13 @@ json Fleet::status() {
     for (const std::string& n : front_.names()) {
         json j = json::parse(describe(n), nullptr, false);
         if (!j.is_object()) j = json::object();
-        const server::Front::Activity a = front_.activity(n);
+        std::optional<int64_t> engine_queued;
+        const server::Front::Activity a = front_.activity(n, &engine_queued);
         j["id"] = n;
         j["state"] = server::Front::state_name(a.state);
         j["in_flight"] = a.leases;
         j["waiting"] = a.waiting;
+        if (engine_queued) j["engine_queued"] = *engine_queued;
         j.update(placement(n));
         /* A model that is not serving and waits for room is shown as waiting, whatever it was
          * doing when the wait began (a load, a return from its park). */
@@ -3216,6 +3219,8 @@ void Fleet::add_routes() {
     };
     front_.route("GET", "/admin/fleet", [this, guard, ok](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
+        const auto stream = q.query.find("stream");
+        if (stream != q.query.end() && stream->second == "true") return front_.activity_stream();
         return ok(status());
     });
     /* The dashboard's history (server/history.h): with `model` the hour of that model's figures,
