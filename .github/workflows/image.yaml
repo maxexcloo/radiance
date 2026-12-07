@@ -50,5 +50,7 @@ jobs:
             --build-arg REVISION="${GITHUB_SHA:0:12}" \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --cache-from "type=registry,ref=ghcr.io/${GITHUB_REPOSITORY}:buildcache" \
+            --cache-to "type=registry,ref=ghcr.io/${GITHUB_REPOSITORY}:buildcache,mode=max" \
             --tag "ghcr.io/${GITHUB_REPOSITORY}:sha-${GITHUB_SHA}" \
             --push -
