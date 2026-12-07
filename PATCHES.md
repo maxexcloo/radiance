@@ -8,8 +8,9 @@ publishes the image. Upstream status is the owner's decision once a patch is pro
 |---|---|---|---|
 | `patch/image-masks` | Masked image edits for generators that declare `RAD_GEN_COND_INPAINT` (flux3, qwenimage21) | — | [#957](https://codeberg.org/StillDeadcode/radiance/pulls/957) |
 | `patch/image-caps` | Image reference, output-pixel and size-multiple limits on model cards | — | [#956](https://codeberg.org/StillDeadcode/radiance/pulls/956) |
+| `patch/image-guidance` | Default guidance, negative-prompt use and step limits on image model cards | `patch/image-caps` | Not proposed |
 | `patch/video-caps` | Per-model video frame limits and cadence, image-conditioning and keyframe flags on cards | — | [#955](https://codeberg.org/StillDeadcode/radiance/pulls/955) |
-| `patch/cold-cards` | Capabilities on cold, parked and virtual model cards from the fleet file | — | Not proposed |
+| `patch/cold-cards` | Capabilities on cold, parked and virtual model cards from the fleet file | — | [Issue #958](https://codeberg.org/StillDeadcode/radiance/issues/958) |
 | `patch/cold-loras` | Cold `GET /v1/loras` answered from `lora-dir` without waking the model | `patch/cold-cards` | Not proposed |
 | `patch/cold-context` | Configured `max-model-len` on cold, parked and virtual model cards | — (conflicts textually with cold-cards and cold-loras; resolution recorded) | [#954](https://codeberg.org/StillDeadcode/radiance/pulls/954) |
 | `patch/restoration` | Still-image restoration driver and `/v1/upscales` jobs with status SSE, tile progress, size check and `capabilities.restoration` | — | Not proposed |
