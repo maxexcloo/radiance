@@ -53,4 +53,5 @@ jobs:
             --cache-from "type=registry,ref=ghcr.io/${GITHUB_REPOSITORY}:buildcache" \
             --cache-to "type=registry,ref=ghcr.io/${GITHUB_REPOSITORY}:buildcache,mode=max" \
             --tag "ghcr.io/${GITHUB_REPOSITORY}:sha-${GITHUB_SHA}" \
+            --tag "ghcr.io/${GITHUB_REPOSITORY}:v${version}-mx.${GITHUB_RUN_NUMBER}" \
             --push -
