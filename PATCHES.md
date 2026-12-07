@@ -4,6 +4,10 @@
 branch is one feature based on the upstream release tag; `build` merges them in this order and
 publishes the image. Upstream status is the owner's decision once a patch is proven.
 
+A patch adds a feature Studio or another of our uses needs, as one cleanly delineated change
+written to Radiance's own conventions (API shapes, naming, docs and tests) so it can go upstream
+unchanged. Standard APIs and upstream's designs come before fork-only ones.
+
 | Branch | Purpose | Needs | Upstream |
 |---|---|---|---|
 | `patch/image-masks` | Masked image edits for generators that declare `RAD_GEN_COND_INPAINT` (flux3, qwenimage21) | — | [#957](https://codeberg.org/StillDeadcode/radiance/pulls/957) |
