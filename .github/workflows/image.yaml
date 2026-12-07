@@ -43,7 +43,7 @@ jobs:
             --build-arg BUILD_IMAGESR=ON \
             --build-arg BUILD_SEEDVR2=ON \
             --build-arg JOBS=4 \
-            --build-arg TEST_JOBS=2 \
+            --build-arg TEST_JOBS=1 \
             --build-arg TEST_CPU_BUDGET_SCALE=2 \
             --build-arg TEST_EXCLUDE=hostbench_test_perf \
             --build-arg VERSION="$version" \
