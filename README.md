@@ -1,4 +1,10 @@
-# radiance
+# Radiance Downstream
+
+This branch is upstream [Radiance](https://codeberg.org/StillDeadcode/radiance)
+with the fork's `patch/*` branches merged; `main` mirrors upstream. Each push
+to `build` publishes a gfx1201 image as
+`ghcr.io/maxexcloo/radiance:sha-<commit>`. The instructions below describe
+upstream Radiance.
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 
