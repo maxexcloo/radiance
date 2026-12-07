@@ -10,15 +10,24 @@ unchanged. Standard APIs and upstream's designs come before fork-only ones.
 
 | Branch | Purpose | Needs | Upstream |
 |---|---|---|---|
-| `patch/image-masks` | Masked image edits for generators that declare `RAD_GEN_COND_INPAINT` (flux3, qwenimage21) | — | [#957](https://codeberg.org/StillDeadcode/radiance/pulls/957) |
-| `patch/image-caps` | Image reference, output-pixel and size-multiple limits on model cards | — | [#956](https://codeberg.org/StillDeadcode/radiance/pulls/956) |
-| `patch/image-guidance` | Default guidance, negative-prompt use and step limits on image model cards | `patch/image-caps` | Not proposed |
-| `patch/video-caps` | Per-model video frame limits and cadence, image-conditioning and keyframe flags on cards | — | [#955](https://codeberg.org/StillDeadcode/radiance/pulls/955) |
-| `patch/cold-cards` | Capabilities on cold, parked and virtual model cards from the fleet file | — | [Issue #958](https://codeberg.org/StillDeadcode/radiance/issues/958) |
-| `patch/cold-loras` | Cold `GET /v1/loras` answered from `lora-dir` without waking the model | `patch/cold-cards` | Not proposed |
-| `patch/cold-context` | Configured `max-model-len` on cold, parked and virtual model cards | — (conflicts textually with cold-cards and cold-loras; resolution recorded) | [#954](https://codeberg.org/StillDeadcode/radiance/pulls/954) |
-| `patch/restoration` | Still-image restoration driver and `/v1/upscales` jobs with status SSE, tile progress, size check and `capabilities.restoration` | — | Not proposed |
-| `patch/restoration-video` | Short-clip restoration: clip declaration, MP4 decode and encode, AAC passthrough, video caps | `patch/restoration` | Not proposed |
+| `patch/fault-report-reused-va` | Fault reports place an address in a live paged range before a freed one | — | PR prepared |
+| `patch/ltx2-vocoder-names` | Upstream #911 carried until its release: LTX-2 vocoders declared under pre-2.5 container names | — | [#911](https://codeberg.org/StillDeadcode/radiance/pulls/911) (being merged manually); drop on sync |
+| `patch/image-masks` | Masked image edits for generators that declare `RAD_GEN_COND_INPAINT` (flux3, qwenimage21) | — | [#957](https://codeberg.org/StillDeadcode/radiance/pulls/957) (being merged manually) |
+| `patch/image-caps` | Image reference, output-pixel and size-multiple limits and transparency (`image_transparent`) on model cards | — | [#956](https://codeberg.org/StillDeadcode/radiance/pulls/956) (being merged manually) |
+| `patch/image-guidance` | Default guidance, negative-prompt use and step limits on image model cards | `patch/image-caps` | PR pending (stacked on #956) |
+| `patch/video-caps` | Per-model video frame limits and cadence, image-conditioning and keyframe flags on cards | — | [#955](https://codeberg.org/StillDeadcode/radiance/pulls/955) (being merged manually) |
+| `patch/cold-cards` | Capabilities on cold, parked and virtual model cards from the fleet file | — | PR pending (closes #958) |
+| `patch/cold-loras` | Cold `GET /v1/loras` answered from `lora-dir` without waking the model | `patch/cold-cards` | PR pending (stacked on cold-cards) |
+| `patch/operator-metadata` | Operator `metadata:` on model cards and `<stem>.metadata.json` on `/v1/loras` (Radiance never reads them) | `patch/cold-loras` | Not proposed |
+| `patch/cold-context` | Configured `max-model-len` on cold, parked and virtual model cards | — (conflicts textually with cold-cards, cold-loras and operator-metadata; resolution recorded) | [#954](https://codeberg.org/StillDeadcode/radiance/pulls/954) (being merged manually) |
+| `patch/card-loras` | Whether a generator takes adapters (`capabilities.loras`) on model cards | — | Not proposed |
+| `patch/image-response-model` | Image responses name the model that made them | — | PR prepared |
+| `patch/request-priority` | `priority` on image and video requests (priority-then-arrival admission) | — | Not proposed |
+| `patch/fleet-config-check` | `POST /admin/reload/check` validates candidate fleet YAML without touching the file or fleet | — | PR prepared |
+| `patch/fleet-variants` | `variants:` derives `<name>-<suffix>` models from one entry | — | Fork-only |
+| `patch/fleet-pool-placement` | Pools route by fit, priority, free cards and `pool-spill`; pool cards list `pool` | — | Not proposed |
+| `patch/restoration` | Restoration driver and synchronous `/v1/images/edits` upscaling in #909's shape at the smallest scale that reaches the target, flat `upscale_*` card keys | — | Not proposed |
+| `patch/restoration-video` | Upscaling clips of any length in overlapping windows as `/v1/videos` jobs (`input_reference`), with progress as each window's passes finish, job ids routed to the model holding the job, clip side and size-multiple card keys and AAC passthrough | `patch/restoration` | Not proposed |
 | `patch/engine-kandinsky-imagesr` | Kandinsky ImageSR engine, reference kernels, recipe, `tools/imagesr_prep.py`, `RAD_BUILD_IMAGESR` | `patch/restoration` | Not proposed |
 | `patch/engine-seedvr2` | SeedVR2 3B still and clip engine, gfx1201 kernels, `tools/seedvr2_prep.py`, `RAD_BUILD_SEEDVR2` | `patch/restoration-video` | Not proposed |
 
