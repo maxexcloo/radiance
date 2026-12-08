@@ -16,9 +16,10 @@
 #   llvm     ROCm's libLLVM rebuilt from ROCm's llvm-project at the commit the image's clang
 #            reports, with docker/llvm-vopd-pairing.patch, which makes LLVM 24's device code
 #            repeatable across builds (cmake/RadAddPlugin.cmake, rad_hip_repeatable)
-#   build    ROCm dev image + cmake/ninja/g++-14; configures, builds and installs to /stage, with
-#            device code compiled by ROCm's clang from a shadow ROCm tree using the llvm stage's
-#            libLLVM
+#   toolchain  ROCm dev image + cmake/ninja/g++-14, FFmpeg and a shadow ROCm tree whose clang uses
+#            the llvm stage's libLLVM; everything before the source, so CI can prebuild it
+#   build    configures, builds and installs to /stage, with device code compiled by the
+#            toolchain's clang
 #   test     docker/llvm-check.sh, then the host-only ctest suites
 #   rootfs   the stripped install tree plus every library its binaries and plugins load (resolved
 #            by ldd), copied into one directory and checked from inside a chroot
@@ -131,8 +132,8 @@ RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
     mkdir -p /out; cp /build-llvm/lib/$so /out/; \
     rm -rf /build-llvm /llvm-project
 
-# ------------------------------------------------------------------------------------------ build
-FROM docker.io/rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS build
+# -------------------------------------------------------------------------------------- toolchain
+FROM docker.io/rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS toolchain
 
 # g++-14 rather than the default 13: hipcc compiles device-side translation units against its
 # libstdc++, which is also the runtime image's. gawk: tools/ops_doc_check.sh uses gensub, which
@@ -180,6 +181,9 @@ RUN set -e; R=/opt/rocm; D=/opt/rocm-repeatable; L=lib/llvm; \
       else ln -s $e $D/$L/lib/$n; fi; \
     done; \
     rm -rf /tmp/llvm-out
+
+# ------------------------------------------------------------------------------------------ build
+FROM toolchain AS build
 
 WORKDIR /src
 COPY . .
