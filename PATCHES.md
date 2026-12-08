@@ -36,5 +36,5 @@ unchanged. Standard APIs and upstream's designs come before fork-only ones.
 
 | Branch | State | Needed before `patch/engine-*` |
 |---|---|---|
-| `maxexcloo/kandinsky-video-sr` | Header-only NABLA block, attention, head and KVAE pieces on 2.5.0, exercised only by parity tests and fixtures; the matched-input second residual still diverges | Issue [#985](https://codeberg.org/StillDeadcode/radiance/issues/985) (NABLA) |
+| `maxexcloo/kandinsky-video-sr` | Header-only NABLA block, attention, head and KVAE pieces on 2.5.0, exercised only by parity tests and fixtures; the matched-input second residual still diverges | An arch plugin entry point (`rad_arch_declare`, `rad_declare_restoration` with clip support, `rad_arch_step`), a build target behind `RAD_BUILD_KANDINSKY_VSR`, a converter, and a passing full-stack comparison |
 | `maxexcloo/flashvsr-native` | Header-only Turbo LQ projection, sliding-window attention, KV retention and Tiny Decoder pieces in `core/gen` on 2.5.0, exercised only by replay tests; blocks 11–29 and the head are unported | The remaining blocks and head, a streaming driver or plugin entry point on the restoration-video path behind `RAD_BUILD_FLASHVSR`, a converter, and a passing comparison |
