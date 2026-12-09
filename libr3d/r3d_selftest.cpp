@@ -8076,10 +8076,15 @@ static void check_gemm_nt_bias_numerics() {
             const float u = 0.7978845608028654f * (t + 0.044715f * t * t * t);
             return 0.5f * t * (1.0f + std::tanh(u));
         }
+        if (act == 3) return t < 0.0f ? 0.2f * t : t;
+        if (act == 4) return t * std::tanh(t > 20.0f ? t : std::log1p(std::exp(t)));
+        if (act == 5) return 1.0f / (1.0f + std::exp(-t));
+        if (act == 6) return t < 0.0f ? 0.01f * t : t;
         return t;
     };
-    const struct { const char* act; int code; } acts[3] = { { "none", 0 }, { "gelu", 1 },
-                                                           { "gelu_tanh", 2 } };
+    const struct { const char* act; int code; } acts[7] = {
+        { "none", 0 }, { "gelu", 1 }, { "gelu_tanh", 2 }, { "lrelu", 3 }, { "mish", 4 },
+        { "sigmoid", 5 }, { "lrelu001", 6 } };
     const long long geom[3][3] = { { 3, 64, 64 }, { 17, 130, 200 }, { 130, 257, 72 } };
     for (int gi = 0; gi < 3; ++gi) {
         const long long M = geom[gi][0], N = geom[gi][1], K = geom[gi][2];
@@ -8093,7 +8098,7 @@ static void check_gemm_nt_bias_numerics() {
             biasb[(size_t)n] = rnd(1.0f);
             biasf[(size_t)n] = bf16_to_f32(biasb[(size_t)n]) * 0.5f;
         }
-        for (int ai = 0; ai < 3; ++ai)
+        for (int ai = 0; ai < 7; ++ai)
             for (int b32 = 0; b32 < 2; ++b32)
                 for (int with_res = 0; with_res < 2; ++with_res)
                     for (int inplace = 0; inplace < (with_res ? 2 : 1); ++inplace) {
@@ -8144,7 +8149,25 @@ static void check_gemm_nt_bias_numerics() {
                                     if (ga >= 0x7f80) ++nan; else ++worse;
                                     continue;
                                 }
-                                const int d = std::abs(ga - ra);
+                                int d = std::abs(ga - ra);
+                                /* The accumulator's order may put the pre-activation one bf16 ulp
+                                 * from the mirror's. An activation whose slope is not a power of
+                                 * two near zero (lrelu's 0.2, mish's ~0.6) carries that ulp into a
+                                 * lower binade as two, so a code within one ulp of the activation
+                                 * of a neighbouring pre-activation counts as one ulp. */
+                                if (d > 1 && acts[ai].code && !with_res) {
+                                    const float bv2 = b32 ? biasf[(size_t)n]
+                                                          : bf16_to_f32(biasb[(size_t)n]);
+                                    const uint16_t pre = f32_to_bf16((float)acc + bv2);
+                                    for (int dl = -1; dl <= 1 && d > 1; dl += 2) {
+                                        const uint16_t nb = (uint16_t)(pre + dl);
+                                        const uint16_t r2 = f32_to_bf16(
+                                            actf(acts[ai].code, bf16_to_f32(nb)));
+                                        if ((r2 >> 15) == (got >> 15) &&
+                                            std::abs(ga - (int)(r2 & 0x7fffu)) <= 1)
+                                            d = 1;
+                                    }
+                                }
                                 if (d == 1) ++off1; else if (d > 1) ++worse;
                             }
                         if (nan == 0 && worse == 0 && off1 * 1000 <= M * N)
