@@ -10,16 +10,17 @@ unchanged. Standard APIs and upstream's designs come before fork-only ones.
 
 | Branch | Purpose | Needs | Upstream |
 |---|---|---|---|
-| `patch/cold-cards` | The capabilities cache keys an entry on the engine's version (the rest of #978 is in 2.8.0) | — | [#1053](https://codeberg.org/StillDeadcode/radiance/pulls/1053) |
-| `patch/image-cards` | Image cards state `image_max_batch` (the rest of #981 is in 2.8.0) | — | [#1054](https://codeberg.org/StillDeadcode/radiance/pulls/1054) |
+| `patch/cold-cards` | The capabilities cache keys an entry on the engine's version (the rest of #978 is in 2.8.0) | — | [#1053](https://codeberg.org/StillDeadcode/radiance/pulls/1053) (being merged manually) |
+| `patch/image-cards` | Image cards state `image_max_batch` (the rest of #981 is in 2.8.0) | — | [#1054](https://codeberg.org/StillDeadcode/radiance/pulls/1054) (being merged manually) |
 | `patch/image-refs-context` | An image model's reference count bounded by what `--max-model-len` holds | — | [#993](https://codeberg.org/StillDeadcode/radiance/pulls/993) (being merged manually) |
 | `patch/fleet-pool-placement` | Pools route by fit, priority, free cards and `pool-spill`, alongside `balance:`; pool cards list `pool` and state its widest member limits | — | [#994](https://codeberg.org/StillDeadcode/radiance/pulls/994) (being merged manually; closes #984) |
 | `patch/device-hole-bufs` | A device miss whose op's buffers are on the card is a hole, so such a model refuses to start instead of aborting at its first request | — | [#1014](https://codeberg.org/StillDeadcode/radiance/pulls/1014) (being merged manually; closes #1013; #1057 duplicates it) |
 | `patch/filter-gen-kernels` | libgeneric kernels for the #909 image filters' ops, bf16 `gemm_nt_bias` for any K, and the filters' activations on libr4d and libhalo/libr3d `gemm_nt_bias` (LazySaintDaniel's gfx11 fix), so the upscalers run on RDNA | — | [#1016](https://codeberg.org/StillDeadcode/radiance/pulls/1016) (being merged manually; closes #1015) |
-| `patch/load-progress` | A loading model's `/admin/fleet` row and card report `load_progress` (phase, bytes read of total) | — | [#1058](https://codeberg.org/StillDeadcode/radiance/pulls/1058) |
-| `patch/restoration` | An upscale may name its `size` and runs the smallest served scale reaching it; native restoration engines served as #909 image filters through `/v1/images/edits` | — | [#1059](https://codeberg.org/StillDeadcode/radiance/pulls/1059) (size), [#1060](https://codeberg.org/StillDeadcode/radiance/pulls/1060) |
-| `patch/restoration-video` | Upscaling clips as `/v1/videos` jobs (`input_reference`) in overlapping windows with progress, clip card keys and AAC passthrough | `patch/restoration` | [#1061](https://codeberg.org/StillDeadcode/radiance/pulls/1061) |
-| `patch/engine-seedvr2` | SeedVR2 3B still and clip engine, gfx1201 kernels, `tools/seedvr2_prep.py`, `RAD_BUILD_SEEDVR2` | `patch/restoration-video` | [#1062](https://codeberg.org/StillDeadcode/radiance/pulls/1062) |
+| `patch/load-progress` | A loading model's `/admin/fleet` row and card report `load_progress` (phase, bytes read of total) | — | [#1058](https://codeberg.org/StillDeadcode/radiance/pulls/1058) (being merged manually) |
+| `patch/restoration` | An upscale may name its `size` and runs the smallest served scale reaching it; native restoration engines served as #909 image filters through `/v1/images/edits` | — | [#1059](https://codeberg.org/StillDeadcode/radiance/pulls/1059) (size), [#1060](https://codeberg.org/StillDeadcode/radiance/pulls/1060) (both being merged manually) |
+| `patch/restoration-video` | Upscaling clips as `/v1/videos` jobs (`input_reference`) in overlapping windows with progress, clip card keys and AAC passthrough | `patch/restoration` | [#1061](https://codeberg.org/StillDeadcode/radiance/pulls/1061) (being merged manually) |
+| `patch/engine-seedvr2` | SeedVR2 3B still and clip engine, gfx1201 kernels, `tools/seedvr2_prep.py`, `RAD_BUILD_SEEDVR2` | `patch/restoration-video` | [#1062](https://codeberg.org/StillDeadcode/radiance/pulls/1062) (declined: wants native rad-convert FP8, shared transient buffers, standard kernels, unit tests and parity) |
+| `patch/stream-waits` | A refusal during a load wait streams as the endpoint's own error event; streams waiting in a model's queue or for an adapter slot get `: waiting` keepalives | — | [#1072](https://codeberg.org/StillDeadcode/radiance/pulls/1072) (being merged manually) |
 
 On 2.8.0, upstream holds the former `fault-report-reused-va` (#975), `image-response-model` (#976), `fleet-config-check` (#977), `cold-loras` (#979), `operator-metadata` (#980), `image-capacity-error` (#982, in upstream's form), `request-priority` (#983) and `job-id-routing` (#986).
 
