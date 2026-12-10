@@ -1018,6 +1018,7 @@ int Checkpoint::open_diffusers() {
         return RAD_E_NOTFOUND;
     }
     if (meta_.arch == "kandinskyimagesr") RAD_TRY(finish_kandinsky_sr());
+    if (meta_.arch == "kandinsky6sr") RAD_TRY(finish_kandinsky6_sr());
     if (meta_.arch == "ideogram46") RAD_TRY(finish_ideogram46());
     meta_.finish();
     return RAD_OK;
@@ -1260,6 +1261,220 @@ int Checkpoint::finish_kandinsky_sr() {
     RAD_INFO("%s: Kandinsky ImageSR, %lld blocks of %lld, %lld baked timesteps, tiles of %lld "
              "latents", dir_.c_str(), (long long)geti("transformer.num_visual_blocks", 50),
              (long long)D, (long long)n_baked, (long long)lat);
+    return RAD_OK;
+}
+
+/* Kandinsky 6.0 Video SR (Kandinsky6SRPipeline), its distilled PiFlow checkpoints: `scheduler.nfe`
+ * transformer evaluations at fixed timesteps, each followed by a policy rollout that is linear in
+ * the sample and the n_grid predictions. The pipeline's constants that are weights here, in f32:
+ *
+ *   transformer.visual_transformer_blocks.N.visual_modulation.table  [nfe, 6 D]: each step's
+ *       block modulation, Linear(SiLU(temb)) in bf16 as the pipeline runs it (only `modulation`
+ *       components are kept in f32, so `visual_modulation` is not), its values bf16
+ *   transformer.out_layer.modulation.table  [nfe, 2 D]: the output layer's [shift | scale], f32
+ *   transformer.piflow.S.weight / .bias  [C, D] / [C]: step S's rollout folded into the output
+ *       linear. Every substep interpolates the grid's clean estimates x - sigma d_g with weights
+ *       that sum to one, so the rollout leaves the sample's own coefficient at one and the step is
+ *       x + sum_g B_g d_g = x + (sum_g B_g W_g) z + sum_g B_g b_g, z the modulated output norm
+ *
+ * temb is the time embedding of sigma 1000 plus the pooled-text bias, in f32. The schedule is
+ * PiflowScheduler.set_timesteps(nfe) and its rollout, in f32 as torch computes them. */
+int Checkpoint::finish_kandinsky6_sr() {
+    auto find_t = [&](const std::string& n) -> SrcTensor* {
+        auto it = index_.find(n);
+        return it == index_.end() ? nullptr : &tensors_[it->second];
+    };
+    auto f32 = [](const SrcTensor* t) {
+        std::vector<float> v((size_t)t->numel());
+        for (size_t i = 0; i < v.size(); ++i)
+            v[i] = rad_load_f32((const uint8_t*)t->data, t->rad_dtype, (int64_t)i);
+        return v;
+    };
+    auto geti = [&](const char* k) {
+        const char* v = meta_.get(k);
+        return v ? std::atoll(v) : 0LL;
+    };
+    auto getf = [&](const char* k) {
+        const char* v = meta_.get(k);
+        return v ? std::atof(v) : 0.0;
+    };
+    auto bf16 = [](double x) { return rad_bf16_to_f32(rad_f32_to_bf16((float)x)); };
+    const int64_t D = geti("transformer.model_dim"), td = geti("transformer.time_dim");
+    const int64_t C = geti("transformer.in_visual_dim"), blocks = geti("transformer.num_visual_blocks");
+    const int64_t n_grid = geti("scheduler.n_grid"), nfe = geti("scheduler.nfe");
+    const int64_t substeps = geti("scheduler.num_policy_substeps");
+    const float shift = (float)getf("scheduler.shift"), eps = (float)getf("scheduler.eps");
+    const double final_scale = getf("scheduler.final_step_size_scale");
+    SrcTensor* l1w = find_t("transformer.time_embeddings.timestep_embedder.linear_1.weight");
+    SrcTensor* l1b = find_t("transformer.time_embeddings.timestep_embedder.linear_1.bias");
+    SrcTensor* l2w = find_t("transformer.time_embeddings.timestep_embedder.linear_2.weight");
+    SrcTensor* l2b = find_t("transformer.time_embeddings.timestep_embedder.linear_2.bias");
+    SrcTensor* pooled = find_t("transformer.pooled_bias");
+    SrcTensor* omw = find_t("transformer.out_layer.modulation.out_layer.weight");
+    SrcTensor* omb = find_t("transformer.out_layer.modulation.out_layer.bias");
+    SrcTensor* ow = find_t("transformer.out_layer.out_layer.weight");
+    SrcTensor* ob = find_t("transformer.out_layer.out_layer.bias");
+    if (D <= 0 || D % 2 || td <= 0 || C <= 0 || blocks <= 0 || n_grid < 2 || nfe < 1 || substeps < 1 ||
+        !(shift > 0) || !(eps > 0) || !(final_scale > 0 && final_scale <= 1) || !l1w || !l1b ||
+        !l2w || !l2b || !pooled || !omw || !omb || !ow || !ob || l1w->numel() != td * D ||
+        l2w->numel() != td * td || pooled->numel() != td || omw->numel() != 2 * D * td ||
+        ow->numel() != n_grid * C * D || ob->numel() != n_grid * C ||
+        geti("transformer.out_visual_dim") != n_grid * C) {
+        RAD_ERR("%s: not a distilled Kandinsky 6 Video SR bundle (a PiFlow transformer with "
+                "n_grid x in_visual_dim outputs and a scheduler that names its nfe)", dir_.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
+
+    /* set_timesteps and the rollout, in torch's f32 arithmetic. */
+    auto warp = [&](float t) { return shift * t / (1.0f + (shift - 1.0f) * t); };
+    const double segment = 1.0 / ((double)nfe - (1.0 - final_scale));
+    std::vector<float> raw((size_t)nfe), sigma((size_t)nfe);
+    for (int64_t s = 0; s < nfe; ++s) {
+        raw[(size_t)s] = 1.0f - (float)s * (float)segment;
+        sigma[(size_t)s] = warp(raw[(size_t)s]);
+    }
+    std::vector<std::vector<double>> B((size_t)nfe, std::vector<double>((size_t)n_grid, 0.0));
+    for (int64_t s = 0; s < nfe; ++s) {
+        const float src = raw[(size_t)s], dst = s + 1 < nfe ? raw[(size_t)s + 1] : eps;
+        const float seg = std::max(src - dst, 1e-4f), delta = src - dst;
+        const int64_t n = std::max<int64_t>(1, (int64_t)std::nearbyint((double)delta * substeps));
+        const float step = delta / (float)n;
+        float t = src, sg = sigma[(size_t)s];
+        auto& b = B[(size_t)s];
+        for (int64_t k = 0; k < n; ++k) {
+            const float u = std::min(std::max((t - dst) / seg, 0.0f), 1.0f) * (float)(n_grid - 1);
+            const int64_t g0 = std::min<int64_t>(std::max<int64_t>((int64_t)std::floor(u), 0), n_grid - 2);
+            const float t_next = std::max(t - step, 0.0f), sg_next = warp(t_next);
+            const double r = ((double)sg_next - sg) / std::max(sg, eps);
+            for (double& v : b) v *= 1.0 + r;
+            b[(size_t)g0] += r * sigma[(size_t)s] * ((double)(g0 + 1) - u);
+            b[(size_t)g0 + 1] += r * sigma[(size_t)s] * ((double)u - g0);
+            t = t_next;
+            sg = sg_next;
+        }
+    }
+
+    /* temb per step: Timesteps(D, flip_sin_to_cos) then linear_1, SiLU, linear_2, plus the bias. */
+    std::vector<std::vector<double>> temb((size_t)nfe);
+    {
+        const std::vector<float> W1 = f32(l1w), b1 = f32(l1b), W2 = f32(l2w), b2 = f32(l2b);
+        const std::vector<float> pb = f32(pooled);
+        const int64_t half = D / 2;
+        for (int64_t s = 0; s < nfe; ++s) {
+            const float ts = sigma[(size_t)s] * 1000.0f;
+            std::vector<float> e((size_t)D);
+            for (int64_t i = 0; i < half; ++i) {
+                const float f = std::exp(-(float)std::log(10000.0) * (float)i / (float)half);
+                const float a = ts * f;
+                e[(size_t)i] = std::cos(a);
+                e[(size_t)(half + i)] = std::sin(a);
+            }
+            std::vector<double> h((size_t)td);
+            for (int64_t o = 0; o < td; ++o) {
+                double acc = b1[(size_t)o];
+                for (int64_t k = 0; k < D; ++k) acc += (double)W1[(size_t)(o * D + k)] * e[(size_t)k];
+                h[(size_t)o] = acc / (1.0 + std::exp(-acc));
+            }
+            auto& out = temb[(size_t)s];
+            out.resize((size_t)td);
+            for (int64_t o = 0; o < td; ++o) {
+                double acc = b2[(size_t)o];
+                for (int64_t k = 0; k < td; ++k) acc += (double)W2[(size_t)(o * td + k)] * h[(size_t)k];
+                out[(size_t)o] = (float)acc + pb[(size_t)o];
+            }
+        }
+    }
+
+    std::vector<SrcTensor> add;
+    auto owned = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float> d) {
+        SrcTensor v;
+        v.name = name;
+        v.rad_dtype = RAD_F32;
+        v.shape = std::move(shape);
+        v.owned = std::move(d);
+        v.bytes = (int64_t)v.owned.size() * 4;
+        add.push_back(std::move(v));
+    };
+    /* Modulation(temb): `round` holds the input, weights and output at bf16, as a bf16 Linear. */
+    auto modulation = [&](const SrcTensor* w, const SrcTensor* bias, int64_t n, bool round) {
+        const std::vector<float> W = f32(w), b = f32(bias);
+        std::vector<float> T((size_t)(nfe * n));
+        for (int64_t s = 0; s < nfe; ++s) {
+            std::vector<double> x((size_t)td);
+            for (int64_t k = 0; k < td; ++k) {
+                const double v = round ? bf16(temb[(size_t)s][(size_t)k]) : temb[(size_t)s][(size_t)k];
+                x[(size_t)k] = round ? bf16(v / (1.0 + std::exp(-v))) : v / (1.0 + std::exp(-v));
+            }
+            for (int64_t o = 0; o < n; ++o) {
+                double acc = round ? bf16(b[(size_t)o]) : b[(size_t)o];
+                for (int64_t k = 0; k < td; ++k) {
+                    const double wv = W[(size_t)(o * td + k)];
+                    acc += (round ? bf16(wv) : wv) * x[(size_t)k];
+                }
+                T[(size_t)(s * n + o)] = round ? bf16(acc) : (float)acc;
+            }
+        }
+        return T;
+    };
+    for (int64_t l = 0; l < blocks; ++l) {
+        const std::string pre = "transformer.visual_transformer_blocks." + std::to_string(l) +
+                                ".visual_modulation.";
+        SrcTensor* w = find_t(pre + "out_layer.weight");
+        SrcTensor* b = find_t(pre + "out_layer.bias");
+        if (!w || !b || w->numel() != 6 * D * td || b->numel() != 6 * D) {
+            RAD_ERR("%s: block %lld's visual modulation is missing or not [6 x %lld, %lld]",
+                    dir_.c_str(), (long long)l, (long long)D, (long long)td);
+            return RAD_E_UNSUPPORTED;
+        }
+        owned(pre + "table", { nfe, 6 * D }, modulation(w, b, 6 * D, true));
+    }
+    owned("transformer.out_layer.modulation.table", { nfe, 2 * D }, modulation(omw, omb, 2 * D, false));
+    {
+        const std::vector<float> W = f32(ow), b = f32(ob);
+        for (int64_t s = 0; s < nfe; ++s) {
+            std::vector<float> Wf((size_t)(C * D)), bf((size_t)C);
+            for (int64_t c = 0; c < C; ++c) {
+                double acc = 0.0;
+                for (int64_t g = 0; g < n_grid; ++g) acc += B[(size_t)s][(size_t)g] * b[(size_t)(g * C + c)];
+                bf[(size_t)c] = (float)acc;
+                for (int64_t k = 0; k < D; ++k) {
+                    double w = 0.0;
+                    for (int64_t g = 0; g < n_grid; ++g)
+                        w += B[(size_t)s][(size_t)g] * W[(size_t)((g * C + c) * D + k)];
+                    Wf[(size_t)(c * D + k)] = (float)w;
+                }
+            }
+            const std::string pre = "transformer.piflow." + std::to_string(s) + ".";
+            owned(pre + "weight", { C, D }, std::move(Wf));
+            owned(pre + "bias", { C }, std::move(bf));
+        }
+    }
+    for (SrcTensor& v : add) {
+        auto it = index_.find(v.name);
+        if (it != index_.end()) {
+            tensors_[it->second] = std::move(v);
+        } else {
+            index_.emplace(v.name, tensors_.size());
+            tensors_.push_back(std::move(v));
+        }
+    }
+    for (SrcTensor& v : tensors_)
+        if (!v.owned.empty()) v.data = v.owned.data();
+    meta_.set("radiance.text", "none");
+    {
+        RadModelMeta& m = meta_.m;
+        m.n_layers = blocks;
+        m.n_embd = D;
+        m.head_dim = 64;
+        m.n_head = m.n_head_kv = D / 64;
+        m.n_ff = geti("transformer.ff_dim");
+        m.n_vocab = 1;
+        m.rms_eps = 1e-5f;
+        m.rope_theta = 10000.0f;
+        m.rope_scale = 1.0f;
+    }
+    RAD_INFO("%s: Kandinsky 6 Video SR, %lld blocks of %lld, %lld PiFlow steps of %lld substeps a "
+             "unit", dir_.c_str(), (long long)blocks, (long long)D, (long long)nfe, (long long)substeps);
     return RAD_OK;
 }
 
