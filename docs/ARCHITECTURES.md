@@ -67,6 +67,7 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/minimaxh3` | `/v1/videos` | MiniMax-H3 & FastH3 (int8/W4A8 DiT, stereo audio, optional 2x latent upscaler, ComfyUI node in `integrations/`) |
 | `arch/ltx2` | `/v1/videos` | LTX-2.5 base & distilled (IQ8R, video + stereo audio, LoRA support) |
 | `arch/wan` | `/v1/videos` | Wan 2.2 TI2V-5B (text-to-video & first-frame I2V, 24 fps MP4, UniPC BH2) |
+| `arch/flashvsr` | `/v1/videos`, `/v1/images/edits` | FlashVSR+ turbo (BF16, streaming one-step video super-resolution; built with `-DRAD_BUILD_FLASHVSR=ON`) |
 | `arch/breeze` | `/v1/audio/speech`, WS | Breeze-TTS-2 (BF16, 24 kHz mono, streaming + live `/v1/audio/speech/stream`) |
 | `arch/fishomni` | `/v1/audio/speech` | Fish Audio drama-3 (int8, 44.1 kHz mono, speaker tags & voice cloning) |
 | `arch/ming3tts` | `/v1/audio/speech` | Ming-3.0-TTS 0.5B (BF16, 44.1 kHz mono, streaming; preset, IP and designed voices, `instructions`, `language`, zero-shot cloning from `references`; long inputs read 24 words a piece) |
@@ -112,6 +113,9 @@ Convert the diffusers pipeline directory with `rad-convert <Ideogram-4.6-dev> --
 
 ### Wan 2.2 TI2V-5B (`wan`)
 Convert with `rad-convert <Wan2.2-TI2V-5B-Diffusers> --recipe data/recipes/wan-2.2-ti2v-5b-bf16.recipe -o wan-2.2-ti2v-5b-bf16.rad`. Serve with `tp: 1` and `max-num-batched-tokens: 32768`. Emits 24 fps MP4 (`4 * chunks - 3` frames, up to 31 chunks, max 1280x704, sides divisible by 32); pass `input_reference` for first-frame I2V.
+
+### FlashVSR+ (`flashvsr`)
+Build with `-DRAD_BUILD_FLASHVSR=ON`. Put the release's `turbo/dit.safetensors`, `turbo/lq_proj_in.safetensors` and `TCDecoder.ckpt` beside the FlashVSR_plus repository's `prompt_tensor/posi_prompt.pth` in one directory and convert it with `rad-convert <dir> --recipe data/recipes/flashvsr-plus-bf16.recipe -o flashvsr-plus-bf16.rad`. A clip on `/v1/videos` runs in windows of 16 frames, each reading the 5 frames before it and carrying the attention cache and decoder state into the next, so the windows join without cross-fades; frames are padded to multiples of 128 px, up to `flashvsr.tile_side` (1024) a side. A picture on `/v1/images/edits` runs as a one-frame clip a tile at a time.
 
 ### EXL3-V3 Plugins (`qwen35_exl3`, `gemma4_exl3`, out-of-tree)
 Target RDNA4 (`exl3i`, `^gfx12`) with the `mad` codebook. The EXL3-V3 kernel, quantiser and architecture plugins (`exl3i`, `exl3quant`, `qwen35_exl3`, `gemma4_exl3`) are maintained out of tree and built against an installed radiance prefix (see [`docs/PLUGIN.md`](PLUGIN.md)).
