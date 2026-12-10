@@ -2598,6 +2598,11 @@ static const RadConstraint cVsa[] = {
     C_EQ("head_dim", 128), C_EQ("tile_t", 4), C_EQ("tile_h", 4), C_EQ("tile_w", 4),
     C_GE("patch", 1),
 };
+/* Kandinsky's NABLA: the top-CDF selection and the attention over its padded rows. */
+static const RadConstraint cVsaNabla[] = {
+    C_EQ("head_dim", 64), C_EQ("tile_t", 1), C_EQ("tile_h", 8), C_EQ("tile_w", 8),
+    C_GE("patch", 1),
+};
 /* A thread quantises eight columns: one 16-byte load and one 8-byte store a row. */
 static const RadConstraint cQuantCols[] = { C_DIV("n", 8), C_IN("dtype", "bf16") };
 
@@ -5414,6 +5419,18 @@ ROW_DEV_NOTUNE("attn_vsa_h128_bf16", "attn_vsa", "attn",
     "head_dim 128, 4 x 4 x 4 tiles, a workgroup two query tiles of one head walking the merge of their key tiles, each tile's rows computed from the geometry; the int8 Q.K form (k_i8 / k_scale)",
     "bf16 q / k / v / coarse / gate / out, i32 segs / geom / sel; bf16 operands, fp32 accumulate; or i8 Q.K codes, i32 accumulate; or E4M3 V codes and P, fp32 accumulate",
     R4D_PRIO_ONLY, cVsa, r4d_rad_attn_vsa),
+
+ROW_DEV_NOTUNE("vsa_select_cdf_h64_bf16", "vsa_select", "attn",
+    "NABLA's top-CDF tile selection: bf16-rounded tile means, scores and softmax, the keys sorted in LDS and cut on the f32 running sum, unioned with the sliding-tile window, rows padded with -1",
+    "head_dim 64, 1 x 8 x 8 tiles, at most 4096 tiles; the q and k means of a group of heads in scratch, a workgroup a query tile of one head",
+    "bf16 q / k, i32 segs / geom / sel; bf16-rounded means, scores and probabilities, f32 sums",
+    R4D_PRIO_ONLY, cVsaNabla, r4d_rad_vsa_select, r4d_rad_vsa_select_scratch),
+
+ROW_DEV_NOTUNE("attn_vsa_h64_bf16", "attn_vsa", "attn",
+    "block-sparse attention over the selected 64-row tiles, rows of any length ended by -1",
+    "head_dim 64, 1 x 8 x 8 tiles, a workgroup two query tiles of one head walking the merge of their key tiles, each tile's rows computed from the geometry",
+    "bf16 q / k / v / out, i32 segs / geom / sel; bf16 operands, fp32 accumulate",
+    R4D_PRIO_ONLY, cVsaNabla, r4d_rad_attn_vsa),
 
 /* ------------------------------------------------------------------- a video latent upscaler */
 ROW_DEV_NOTUNE("conv3d_ndhwc_bf16", "conv3d_ndhwc", "conv",

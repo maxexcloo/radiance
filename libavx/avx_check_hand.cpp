@@ -2760,6 +2760,28 @@ std::vector<float> vsa_selection(int64_t nh, int64_t cap, int64_t kc, int64_t P,
     return s;
 }
 
+/* attn_vsa's padded `sel` (no `sparsity`), [nh, cap, kc]: per head and video query tile, between
+ * 0 and N - P distinct video tiles in ascending order, then -1 to the row's end; `fill` in the
+ * prefix tiles' rows and the spare ones. */
+std::vector<float> vsa_padded(int64_t nh, int64_t cap, int64_t kc, int64_t P, int64_t N,
+                              uint64_t seed, float fill) {
+    std::vector<float> s((size_t)(nh * cap * kc), fill);
+    std::vector<int64_t> pool;
+    uint64_t x = seed;
+    for (int64_t h = 0; h < nh; ++h)
+        for (int64_t i = P; i < N; ++i) {
+            const int64_t n = (int64_t)(hsplitmix(x) % (uint64_t)(N - P + 1));
+            pool.clear();
+            for (int64_t j = P; j < N; ++j) pool.push_back(j);
+            for (int64_t a = 0; a < n; ++a)
+                std::swap(pool[(size_t)a], pool[(size_t)(a + (int64_t)(hsplitmix(x) % (uint64_t)(N - P - a)))]);
+            std::sort(pool.begin(), pool.begin() + n);
+            for (int64_t a = 0; a < kc; ++a)
+                s[(size_t)((h * cap + i) * kc + a)] = a < n ? (float)pool[(size_t)a] : -1.0f;
+        }
+    return s;
+}
+
 void vsa_cases(std::vector<Hand>& hs) {
     const int64_t R = 237, NH = 2, HD = 64, W = 4 * NH * HD, WO = NH * HD + 24;
     const auto sentinel = [](int64_t) { return -7.0f; };
@@ -2842,6 +2864,38 @@ void vsa_cases(std::vector<Hand>& hs) {
                         .ps("pv", "fp8");
                 }
             }
+    }
+
+    /* ---- the top-CDF form and padded rows ---------------------------------------------------- */
+    for (const uint32_t dt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
+        const char* dn = dt == RAD_F32 ? "f32" : "bf16";
+        const double att_tol = dt == RAD_F32 ? 1e-4 : 2e-2;
+        for (const Geo& g : kGeo) {
+            const int64_t N = g.P + g.V;
+            for (const bool sta : { false, true }) {
+                char what[128];
+                std::snprintf(what, sizeof what, "top-CDF 0.8%s, 13 | 14 then 6 x 5 x 7, %s, %s",
+                              sta ? " and a 3 x 3 x 3 window" : "", g.what, dn);
+                Hand& h = add(hs, what, "vsa_select", 0.0);
+                h.vp(dt, R, NH * HD, W, 520, 4.0f).vp(dt, R, NH * HD, W, 521, 4.0f).none()
+                 .idx({ 0, 13, 27, R }).dense(RAD_I32, { RAD_VGEOM_N }, geom)
+                 .dense(RAD_I32, { NH, N + 1, g.V + 2 }, sentinel, true).none()
+                 .pi("M", R).pi("head_dim", HD).pi("tile_t", g.tt).pi("tile_h", g.tt)
+                 .pi("tile_w", g.tt).pi("patch", 2).pf("cdf", 0.8);
+                if (sta) h.pi("sta_t", 3).pi("sta_h", 3).pi("sta_w", 3);
+            }
+            const std::vector<float> sv = vsa_padded(NH, N + 1, g.V + 1, g.P, N, 522, -9.0f);
+            char what[128];
+            std::snprintf(what, sizeof what, "padded rows of 0 to V tiles, 13 | 14 then 6 x 5 x 7, %s, %s",
+                          g.what, dn);
+            add(hs, what, "attn_vsa", att_tol)
+                .vp(dt, R, NH * HD, W, 523).vp(dt, R, NH * HD, W, 524).vp(dt, R, NH * HD, W, 525, 2.0f)
+                .idx({ 0, 13, 27, R }).dense(RAD_I32, { RAD_VGEOM_N }, geom)
+                .dense(RAD_I32, { NH, N + 1, g.V + 1 }, [sv](int64_t i) { return sv[(size_t)i]; })
+                .none(2).view(dt, { R, NH * HD }, { WO, 1 }, R * WO, sentinel, true)
+                .pi("M", R).pi("head_dim", HD).pi("tile_t", g.tt).pi("tile_h", g.tt)
+                .pi("tile_w", g.tt).pi("patch", 2);
+        }
     }
 
     /* ---- refusals: nothing written --------------------------------------------------------- */
