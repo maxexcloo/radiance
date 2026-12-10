@@ -61,7 +61,8 @@ jobs:
   build:
     needs: toolchain
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    # A release's first compile starts from a cold ccache: about four hours on this runner.
+    timeout-minutes: 330
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
