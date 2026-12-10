@@ -1,7 +1,7 @@
 # Radiance Downstream
 
 This branch is upstream [Radiance](https://codeberg.org/StillDeadcode/radiance)
-with the fork's `patch/*` branches merged; `main` mirrors upstream. Each push
+with the patch branches in [`PATCHES.md`](PATCHES.md) merged; `main` mirrors upstream. Each push
 to `build` publishes a gfx1201 image as
 `ghcr.io/maxexcloo/radiance:sha-<commit>`. The instructions below describe
 upstream Radiance.

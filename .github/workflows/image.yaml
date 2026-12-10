@@ -105,7 +105,6 @@ jobs:
             BUILD_IMAGESR=ON
             BUILD_FLASHVSR=ON
             BUILD_KANDINSKY_VSR=ON
-            BUILD_SEEDVR2=ON
             JOBS=4
             VERSION=${{ steps.version.outputs.version }}
             REVISION=${{ steps.version.outputs.revision }}
