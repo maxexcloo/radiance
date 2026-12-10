@@ -152,9 +152,9 @@ public:
      * borrows the target's embedding and head, so it goes into the target's container with its
      * tensors and config.json keys under `draft.`. */
     int add_draft(const std::string& dir, const std::string& prefix);
-    /* Merge one more safetensors file, its tensor names kept: a release that ships its networks
-     * as separate single files (ComfyUI's split_files: a diffusion model, a text encoder and a
-     * VAE). A name already present is refused. */
+    /* Merge one more safetensors or torch.save file (.pt, .pth), its tensor names kept: a release
+     * that ships its networks as separate single files (ComfyUI's split_files: a diffusion model,
+     * a text encoder and a VAE). A name already present is refused. */
     int add_file(const std::string& path);
     /* Every tensor whose name starts with `from` renamed to start with `to` instead: a release
      * saved from the bare model (transformers' Qwen3_5Model writes `language_model.*`) read under
@@ -295,6 +295,7 @@ private:
     int open_dat(bool torch);
     int add_companions();
     int add_torch_files();
+    int add_torch(std::unique_ptr<TorchZipFile> tz, const std::string& prefix);
     int add_onnx_files();
     int open_gguf(const std::string& path);
     void detect_import();

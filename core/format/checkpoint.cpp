@@ -2403,26 +2403,30 @@ int Checkpoint::add_torch_files() {
                      path.c_str(), why.c_str());
             continue;
         }
-        const std::string prefix = f.substr(0, f.size() - 4) + ".";
-        for (const TorchTensor& t : tz->tensors()) {
-            if (index_.count(prefix + t.name)) {
-                RAD_ERR("%s: '%s%s' is already in the checkpoint", path.c_str(), prefix.c_str(),
-                        t.name.c_str());
-                return RAD_E_FORMAT;
-            }
-            SrcTensor s;
-            s.name      = prefix + t.name;
-            s.rad_dtype = t.dtype;
-            s.shape     = t.shape;
-            s.data      = t.data;
-            s.bytes     = (int64_t)t.bytes;
-            index_.emplace(s.name, tensors_.size());
-            tensors_.push_back(std::move(s));
-        }
-        RAD_INFO("%s: %zu tensors under '%s', read from the pickle as data", path.c_str(),
-                 tz->tensors().size(), prefix.c_str());
-        torch_.push_back(std::move(tz));
+        RAD_TRY(add_torch(std::move(tz), f.substr(0, f.size() - 4) + "."));
     }
+    return RAD_OK;
+}
+
+int Checkpoint::add_torch(std::unique_ptr<TorchZipFile> tz, const std::string& prefix) {
+    for (const TorchTensor& t : tz->tensors()) {
+        if (index_.count(prefix + t.name)) {
+            RAD_ERR("%s: '%s%s' is already in the checkpoint", tz->path().c_str(), prefix.c_str(),
+                    t.name.c_str());
+            return RAD_E_FORMAT;
+        }
+        SrcTensor s;
+        s.name      = prefix + t.name;
+        s.rad_dtype = t.dtype;
+        s.shape     = t.shape;
+        s.data      = t.data;
+        s.bytes     = (int64_t)t.bytes;
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    }
+    RAD_INFO("%s: %zu tensors under '%s', read from the pickle as data", tz->path().c_str(),
+             tz->tensors().size(), prefix.c_str());
+    torch_.push_back(std::move(tz));
     return RAD_OK;
 }
 
@@ -3871,7 +3875,17 @@ int Checkpoint::add_file(const std::string& path) {
                 path.c_str(), path_.c_str());
         return RAD_E_UNSUPPORTED;
     }
-    RAD_TRY(add_shard(path));
+    if (path.ends_with(".pt") || path.ends_with(".pth")) {
+        auto tz = std::make_unique<TorchZipFile>();
+        std::string why;
+        if (tz->open(path, &why) < 0) {
+            RAD_ERR("%s: %s", path.c_str(), why.c_str());
+            return RAD_E_FORMAT;
+        }
+        RAD_TRY(add_torch(std::move(tz), ""));
+    } else {
+        RAD_TRY(add_shard(path));
+    }
     meta_.finish();
     return RAD_OK;
 }
