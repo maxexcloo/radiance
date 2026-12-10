@@ -286,6 +286,7 @@ private:
     int open_safetensors(const std::string& path);
     int open_diffusers();
     int finish_kandinsky_sr();
+    int finish_kandinsky6_sr();
     int finish_ideogram46();
     int open_flashvsr();
     int open_sgm();
