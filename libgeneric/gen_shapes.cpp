@@ -731,6 +731,10 @@ extern "C" int gen_shape_gather_rows_u8(const RadParam* p, int n_p, int operand,
     return shape_gather_rows(p, n_p, operand, out, kU8);
 }
 
+extern "C" int gen_shape_gather_rows_f32(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    return shape_gather_rows(p, n_p, operand, out, kF32);
+}
+
 extern "C" int gen_shape_gemm_nt_f32(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = PI("M"), N = PI("N"), K = PI("K");
     const char* wd = PS("w_dtype", "f32");
