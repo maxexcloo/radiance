@@ -2190,6 +2190,244 @@ int Checkpoint::open_dat(bool torch) {
     return RAD_OK;
 }
 
+/* SeedVR2 (ByteDance-Seed's one-step restorer) as ComfyUI-SeedVR2 ships its DiT: one safetensors of
+ * E4M3 values without scales (seedvr2_ema_3b_fp8_e4m3fn.safetensors), the VAE
+ * (ema_vae_fp16.safetensors) and the fixed positive prompt (pos_emb.pt) added beside it with
+ * --add. The runner's constants become weights here, so the plugin issues no gather or schedule to
+ * undo them:
+ *
+ *   blocks.N.ada.S.{attn,mlp}_{shift,scale,gate} and vid_out_ada.out_{shift,scale}: plus the
+ *       timestep embedding at the one step served, t = 1000 (emb_in over [sin | cos] of the
+ *       sinusoid), as AdaSingle adds them, each step rounded to bf16 as the runner's bf16 model
+ *       computes it; f32 holding bf16 values.
+ *   rope.table: [128, 2 F + 2] f32, (cos, sin) of each of the F frequencies at positions 0..127
+ *       (the runner's spatial cap), the angle rounded to bf16 as rotary-embedding-torch forms it
+ *       at the model's dtype, pairs interleaved as wan_rope reads them, then (1, 0): the pair a
+ *       head's unrotated tail reads. Every block holds the same frequencies, so one table serves
+ *       them.
+ *   vid_in.proj.weight: the patch's (dy, dx, c) columns moved to s2d3d's (c, dy, dx), and the
+ *       last channel, the restoration condition's mask (always 1), folded into vid_in.proj.bias:
+ *       K = 4 (2 C + 1) becomes 4 2 C.
+ *   vid_out.proj.weight and bias: rows moved from (dy, dx, c) to d2s3d's (c, dy, dx) and negated,
+ *       so the plugin adds the head's output to x_t (x0 = x_t - v).
+ *
+ * Each is an f32 tensor the recipe stores (data/recipes/seedvr2-3b-*.recipe).
+ */
+static bool seedvr2_names(const std::vector<std::string>& names) {
+    bool a = false, b = false, c = false;
+    for (const std::string& n : names) {
+        a = a || n == "vid_in.proj.weight";
+        b = b || n == "emb_in.proj_out.weight";
+        c = c || n == "blocks.0.attn.rope.rope.freqs";
+    }
+    return a && b && c;
+}
+
+int Checkpoint::open_seedvr2() {
+    RAD_TRY(load_single_file(false));
+    auto find_t = [&](const std::string& n) -> SrcTensor* {
+        auto it = index_.find(n);
+        return it == index_.end() ? nullptr : &tensors_[it->second];
+    };
+    auto f32 = [](const SrcTensor* t) {
+        std::vector<float> v((size_t)t->numel());
+        for (size_t i = 0; i < v.size(); ++i)
+            v[i] = rad_load_f32((const uint8_t*)t->data, t->rad_dtype, (int64_t)i);
+        return v;
+    };
+    auto bf = [](double v) { return (double)rad_bf16_to_f32(rad_f32_to_bf16((float)v)); };
+    SrcTensor* w_in  = find_t("vid_in.proj.weight");
+    SrcTensor* b_in  = find_t("vid_in.proj.bias");
+    SrcTensor* w_out = find_t("vid_out.proj.weight");
+    SrcTensor* b_out = find_t("vid_out.proj.bias");
+    SrcTensor* t_in  = find_t("emb_in.proj_in.weight");
+    SrcTensor* freqs = find_t("blocks.0.attn.rope.rope.freqs");
+    int64_t blocks = 0;
+    while (find_t("blocks." + std::to_string(blocks) + ".attn.rope.rope.freqs")) ++blocks;
+    const bool have = w_in && b_in && w_out && b_out && t_in && freqs &&
+                      find_t("emb_in.proj_hid.weight") && find_t("emb_in.proj_out.weight") &&
+                      find_t("vid_out_ada.out_shift") && find_t("vid_out_ada.out_scale");
+    if (!have || w_in->shape.size() != 2 || w_out->shape.size() != 2 ||
+        t_in->shape.size() != 2) {
+        RAD_ERR("%s: not the SeedVR2 DiT served here (vid_in, vid_out, emb_in, vid_out_ada and "
+                "the blocks' rotary frequencies)", path_.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
+    const int64_t D = w_in->shape[0], P = w_in->shape[1] / 4, C = P / 2, td = t_in->shape[1];
+    const int64_t F = freqs->numel();
+    if (w_in->shape[1] != 4 * P || P != 2 * C + 1 || b_in->numel() != D ||
+        w_out->shape[0] != 4 * C || w_out->shape[1] != D || b_out->numel() != 4 * C ||
+        t_in->shape[0] != D || td % 2 || D % 128) {
+        RAD_ERR("%s: SeedVR2's tensors do not agree on their widths (hidden %lld, patch input "
+                "%lld, output %lld)", path_.c_str(), (long long)D, (long long)w_in->shape[1],
+                (long long)w_out->shape[0]);
+        return RAD_E_FORMAT;
+    }
+    for (int64_t i = 1; i < blocks; ++i) {
+        const SrcTensor* f = find_t("blocks." + std::to_string(i) + ".attn.rope.rope.freqs");
+        if (f->rad_dtype != freqs->rad_dtype || f->bytes != freqs->bytes ||
+            std::memcmp(f->data, freqs->data, (size_t)f->bytes) != 0) {
+            RAD_ERR("%s: block %lld's rotary frequencies differ from block 0's; one table serves "
+                    "every block", path_.c_str(), (long long)i);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+
+    /* The timestep embedding at t = 1000: [sin | cos] of exp(-ln(10^4) i / half), then
+     * proj_in, silu, proj_hid, silu and proj_out, laid out (channel, layer, mode). */
+    std::vector<double> x((size_t)td);
+    for (int64_t i = 0; i < td / 2; ++i) {
+        const float a = 1000.0f * std::exp(-(float)std::log(10000.0) * (float)i / (float)(td / 2));
+        x[(size_t)i] = bf(std::sin(a));
+        x[(size_t)(i + td / 2)] = bf(std::cos(a));
+    }
+    auto linear = [&](const char* name, const std::vector<double>& in, bool silu) {
+        const SrcTensor* w = find_t(std::string(name) + ".weight");
+        const SrcTensor* b = find_t(std::string(name) + ".bias");
+        std::vector<double> out;
+        const int64_t K = (int64_t)in.size(), N = w ? w->shape[0] : 0;
+        if (!w || !b || w->shape.size() != 2 || w->shape[1] != K || b->numel() != N) return out;
+        out.resize((size_t)N);
+        const std::vector<float> W = f32(w), B = f32(b);
+        for (int64_t o = 0; o < N; ++o) {
+            double acc = B[(size_t)o];
+            for (int64_t k = 0; k < K; ++k) acc += (double)W[(size_t)(o * K + k)] * in[(size_t)k];
+            const double y = bf(acc);
+            out[(size_t)o] = silu ? bf(y / (1.0 + std::exp(-y))) : y;
+        }
+        return out;
+    };
+    const std::vector<double> emb =
+        linear("emb_in.proj_out",
+               linear("emb_in.proj_hid", linear("emb_in.proj_in", x, true), true), false);
+    if ((int64_t)emb.size() != 6 * D) {
+        RAD_ERR("%s: SeedVR2's emb_in does not map a %lld-wide sinusoid to six %lld-wide "
+                "modulations", path_.c_str(), (long long)td, (long long)D);
+        return RAD_E_FORMAT;
+    }
+
+    std::vector<SrcTensor> add;
+    auto owned = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float> d) {
+        SrcTensor v;
+        v.name = name;
+        v.rad_dtype = RAD_F32;
+        v.shape = std::move(shape);
+        v.owned = std::move(d);
+        v.bytes = (int64_t)v.owned.size() * 4;
+        add.push_back(std::move(v));
+    };
+    /* A modulation: the parameter plus the embedding's (layer, mode) column. */
+    auto modulate = [&](const std::string& name, int layer, int mode) {
+        const SrcTensor* t = find_t(name);
+        if (!t || t->numel() != D) return false;
+        const std::vector<float> p = f32(t);
+        std::vector<float> v((size_t)D);
+        for (int64_t c = 0; c < D; ++c)
+            v[(size_t)c] = (float)bf((double)p[(size_t)c] + emb[(size_t)(c * 6 + layer * 3 + mode)]);
+        owned(name, { D }, std::move(v));
+        return true;
+    };
+    static const char* const kLayers[] = { "attn", "mlp" };
+    static const char* const kModes[] = { "shift", "scale", "gate" };
+    for (int64_t i = 0; i < blocks; ++i) {
+        const std::string pre = "blocks." + std::to_string(i) + ".ada.";
+        const bool split = find_t(pre + "vid.attn_shift") != nullptr;
+        for (const char* s : split ? std::vector<const char*>{ "vid", "txt" }
+                                   : std::vector<const char*>{ "all" })
+            for (int l = 0; l < 2; ++l)
+                for (int m = 0; m < 3; ++m) {
+                    const std::string n = pre + s + "." + kLayers[l] + "_" + kModes[m];
+                    if (!modulate(n, l, m)) {
+                        RAD_ERR("%s: '%s' is missing or not %lld wide", path_.c_str(), n.c_str(),
+                                (long long)D);
+                        return RAD_E_FORMAT;
+                    }
+                }
+    }
+    if (!modulate("vid_out_ada.out_shift", 0, 0) || !modulate("vid_out_ada.out_scale", 0, 1)) {
+        RAD_ERR("%s: vid_out_ada is not %lld wide", path_.c_str(), (long long)D);
+        return RAD_E_FORMAT;
+    }
+    {
+        const std::vector<float> f = f32(freqs);
+        const int64_t W = 2 * F + 2;
+        std::vector<float> table((size_t)(128 * W));
+        for (int64_t p = 0; p < 128; ++p) {
+            for (int64_t j = 0; j < F; ++j) {
+                const double a = bf(bf((double)p) * f[(size_t)j]);
+                table[(size_t)(p * W + 2 * j)] = (float)std::cos(a);
+                table[(size_t)(p * W + 2 * j + 1)] = (float)std::sin(a);
+            }
+            table[(size_t)(p * W + 2 * F)] = 1.0f;
+        }
+        owned("rope.table", { 128, W }, std::move(table));
+    }
+    {
+        /* The mask's four columns, summed into the bias; column p P + c moved to c 4 + p. */
+        const std::vector<float> B = f32(b_in), W = f32(w_in);
+        std::vector<float> bias((size_t)D);
+        for (int64_t o = 0; o < D; ++o) {
+            double acc = B[(size_t)o];
+            for (int64_t p = 0; p < 4; ++p) acc += W[(size_t)(o * 4 * P + p * P + 2 * C)];
+            bias[(size_t)o] = (float)acc;
+        }
+        std::vector<float> w((size_t)(D * 8 * C));
+        for (int64_t o = 0; o < D; ++o)
+            for (int64_t c = 0; c < 2 * C; ++c)
+                for (int64_t p = 0; p < 4; ++p)
+                    w[(size_t)(o * 8 * C + c * 4 + p)] = W[(size_t)(o * 4 * P + p * P + c)];
+        owned("vid_in.proj.weight", { D, 8 * C }, std::move(w));
+        owned("vid_in.proj.bias", { D }, std::move(bias));
+    }
+    {
+        /* Row p C + c moved to c 4 + p, negated. */
+        const std::vector<float> W = f32(w_out), B = f32(b_out);
+        std::vector<float> w((size_t)(4 * C * D)), b((size_t)(4 * C));
+        for (int64_t c = 0; c < C; ++c)
+            for (int64_t p = 0; p < 4; ++p) {
+                b[(size_t)(c * 4 + p)] = -B[(size_t)(p * C + c)];
+                for (int64_t k = 0; k < D; ++k)
+                    w[(size_t)((c * 4 + p) * D + k)] = -W[(size_t)((p * C + c) * D + k)];
+            }
+        owned("vid_out.proj.weight", { 4 * C, D }, std::move(w));
+        owned("vid_out.proj.bias", { 4 * C }, std::move(b));
+    }
+    for (SrcTensor& v : add) {
+        auto it = index_.find(v.name);
+        if (it != index_.end()) {
+            tensors_[it->second] = std::move(v);
+        } else {
+            index_.emplace(v.name, tensors_.size());
+            tensors_.push_back(std::move(v));
+        }
+    }
+    for (SrcTensor& v : tensors_)
+        if (!v.owned.empty()) v.data = v.owned.data();
+
+    meta_.arch = "seedvr2";
+    meta_.set("radiance.text", "none");
+    const size_t slash = path_.find_last_of('/');
+    meta_.name = slash == std::string::npos ? path_ : path_.substr(slash + 1);
+    {
+        const SrcTensor* ff = find_t("blocks.0.mlp.vid.proj_in.weight");
+        RadModelMeta& m = meta_.m;
+        m.n_layers = blocks;
+        m.n_embd = D;
+        m.head_dim = 128;
+        m.n_head = m.n_head_kv = D / 128;
+        m.n_ff = ff ? ff->shape[0] : 0;
+        m.n_vocab = 1;
+        m.n_ctx_train = 128 * 128;
+        m.rms_eps = 1e-5f;
+        m.rope_theta = 10000.0f;
+        m.rope_scale = 1.0f;
+    }
+    meta_.finish();
+    RAD_INFO("%s: SeedVR2, %lld blocks of %lld, the timestep embedding at t = 1000 folded into "
+             "the modulations", path_.c_str(), (long long)blocks, (long long)D);
+    return RAD_OK;
+}
+
 int Checkpoint::open_safetensors(const std::string& path) {
     kind_ = SafeT;
     /* One shard, an index, or the directory holding either, as one namespace. */
@@ -2230,6 +2468,7 @@ int Checkpoint::open_safetensors(const std::string& path) {
             std::vector<std::string> names;
             for (const auto& t : probe.tensors()) names.push_back(t.name);
             if (dat_names(names)) return open_dat(false);
+            if (seedvr2_names(names)) return open_seedvr2();
             if (esrgan_names(names)) return open_esrgan(false);
             if (realplksr_names(names)) return open_realplksr(false);
         }

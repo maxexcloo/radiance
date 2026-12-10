@@ -293,6 +293,7 @@ private:
     int open_esrgan(bool torch);
     int open_realplksr(bool torch);
     int open_dat(bool torch);
+    int open_seedvr2();
     int add_companions();
     int add_torch_files();
     int add_torch(std::unique_ptr<TorchZipFile> tz, const std::string& prefix);
