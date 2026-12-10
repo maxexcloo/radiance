@@ -48,7 +48,7 @@ rad-convert <input> -o <model.rad> [options]
 - `--expert-stats FILE` — Ranks the model's experts for `rank:` recipe rules (below) from a `radiance-expert-stats` JSON (the file `--expert-stats` serves at runtime): its `decode` counts summed per expert over layers, rank 1 the busiest. Required when any rule names a rank.
 - `--list-quantizers` — Print all loaded quantisers and their options.
 - `--draft-model DIR` — Bundle a separate drafter repo (e.g. DFlash2) under `draft.`.
-- `--add FILE` — Merge additional `.safetensors` files (e.g. separate VAE / text encoder).
+- `--add FILE` — Merge additional `.safetensors` or torch.save (`.pt`, `.pth`) files (e.g. separate VAE / text encoder).
 - `--tokenizer F` / `--tokenizer2 F` / `--chat-template F` — Bake tokenizer(s) or override chat template.
 - `--imatrix F` — Apply llama.cpp importance matrix for weighting and expert popularity profile.
 - `--set K=V` — Set metadata key seen by declare and written into container (repeatable).

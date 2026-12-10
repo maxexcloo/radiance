@@ -902,12 +902,16 @@ static int gelu_mul_emit(long gu, long y, int M, int n, int gu_ld, int y_ld, lon
 // mrope, 3 imrope, 4 axial, `sec[0..n_sec)` the sections and `plane` the component pitch of `pos`;
 // plane 0 is the one-component rotary.
 
-/* bf16 is the only activation width these kernels read. */
+/* bf16 is the activation width these kernels read; f32 rows are copied as bytes. */
 static inline int dt_bf16(const RadTensor* t) {
     return (t && t->dtype == RAD_BF16) ? RAD_OK : RAD_E_DTYPE;
 }
 static inline int dt_i32(const RadTensor* t) {
     return (t && (t->dtype == RAD_I32 || t->dtype == RAD_U32)) ? RAD_OK : RAD_E_DTYPE;
+}
+
+static inline int dt_f32(const RadTensor* t) {
+    return (t && t->dtype == RAD_F32) ? RAD_OK : RAD_E_DTYPE;
 }
 
 /* Opaque bytes: KV tier traffic, whose contents are whatever the attention kernel wrote. */
@@ -1039,6 +1043,17 @@ extern "C" int gen_rad_gather_rows_u8(const RadArgs* a, RadStream stream) {
     GEN_NEED(rad_idx_rows(a, idx, y, x, &M, &src, &n, &y_ld, &x_ld));
     return rows_u8_emit<false>(gen_addr(x), gen_addr(idx), gen_addr(y), (int)M, (int)n, (int)src,
                                (int)x_ld, (int)y_ld, stream) == 0 ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int gen_rad_gather_rows_f32(const RadArgs* a, RadStream stream) {
+    const RadTensor* x = gen_opt(a, GR_X), *idx = gen_opt(a, GR_IDX), *y = gen_opt(a, GR_Y);
+    if (!x || !idx || !y) return GEN_NO(RAD_E_INVAL);
+    GEN_NEED(dt_f32(x)); GEN_NEED(dt_i32(idx)); GEN_NEED(dt_f32(y));
+    long long M, src, n, y_ld, x_ld;
+    GEN_NEED(rad_idx_rows(a, idx, y, x, &M, &src, &n, &y_ld, &x_ld));
+    return rows_u8_emit<false>(gen_addr(x), gen_addr(idx), gen_addr(y), (int)M, (int)(4 * n),
+                               (int)src, (int)(4 * x_ld), (int)(4 * y_ld), stream) == 0
+               ? RAD_OK : RAD_E_DEVICE;
 }
 
 extern "C" int gen_rad_scatter_rows_u8(const RadArgs* a, RadStream stream) {

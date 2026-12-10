@@ -64,6 +64,7 @@ A readout container's `layer_types` is read as its layer schedule as written, so
 | `arch/sdxl` | `/v1/images/*` | Stable Diffusion XL & single-file finetunes (Illustrious, NoobAI, Pony) |
 | `arch/anima` | `/v1/images/*` | Anima (BF16) |
 | `arch/esrgan`, `realplksr`, `dat`, `kandinskyimagesr` | `/v1/images/edits` | Image filter upscalers: ESRGAN, RealPLKSR, DAT (BF16) and Kandinsky ImageSR 2.0 (BF16 / IQ8R, multi-scale & creativity levels) |
+| `arch/seedvr2` | `/v1/images/edits`, `/v1/videos` | SeedVR2 3B one-step restoration of pictures and clips (BF16 / block FP8) |
 | `arch/minimaxh3` | `/v1/videos` | MiniMax-H3 & FastH3 (int8/W4A8 DiT, stereo audio, optional 2x latent upscaler, ComfyUI node in `integrations/`) |
 | `arch/ltx2` | `/v1/videos` | LTX-2.5 base & distilled (IQ8R, video + stereo audio, LoRA support) |
 | `arch/wan` | `/v1/videos` | Wan 2.2 TI2V-5B (text-to-video & first-frame I2V, 24 fps MP4, UniPC BH2) |
@@ -112,6 +113,9 @@ Convert the diffusers pipeline directory with `rad-convert <Ideogram-4.6-dev> --
 
 ### Wan 2.2 TI2V-5B (`wan`)
 Convert with `rad-convert <Wan2.2-TI2V-5B-Diffusers> --recipe data/recipes/wan-2.2-ti2v-5b-bf16.recipe -o wan-2.2-ti2v-5b-bf16.rad`. Serve with `tp: 1` and `max-num-batched-tokens: 32768`. Emits 24 fps MP4 (`4 * chunks - 3` frames, up to 31 chunks, max 1280x704, sides divisible by 32); pass `input_reference` for first-frame I2V.
+
+### SeedVR2 3B (`seedvr2`)
+Convert ComfyUI-SeedVR2's release as shipped: `rad-convert seedvr2_ema_3b_fp8_e4m3fn.safetensors --add ema_vae_fp16.safetensors --add pos_emb.pt --recipe data/recipes/seedvr2-3b-fp8.recipe --set seedvr2.tile_side=1024 --max-tok 4096 -o seedvr2-3b-fp8.rad` (or `seedvr2-3b-bf16.recipe`). `seedvr2.seed` fixes a still's noise. `--set restoration.clip_frames=N` also restores clips of up to N frames, with `--max-tok` at `58 + rows * (1 + (N + 2) / 4)` for `rows = (tile_side / 16)^2`.
 
 ### EXL3-V3 Plugins (`qwen35_exl3`, `gemma4_exl3`, out-of-tree)
 Target RDNA4 (`exl3i`, `^gfx12`) with the `mad` codebook. The EXL3-V3 kernel, quantiser and architecture plugins (`exl3i`, `exl3quant`, `qwen35_exl3`, `gemma4_exl3`) are maintained out of tree and built against an installed radiance prefix (see [`docs/PLUGIN.md`](PLUGIN.md)).
