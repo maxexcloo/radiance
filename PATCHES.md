@@ -22,6 +22,7 @@ unchanged. Standard APIs and upstream's designs come before fork-only ones.
 | `patch/engine-seedvr2` | SeedVR2 3B still and clip engine, gfx1201 kernels, `tools/seedvr2_prep.py`, `RAD_BUILD_SEEDVR2` | `patch/restoration-video` | [#1062](https://codeberg.org/StillDeadcode/radiance/pulls/1062) (declined: wants native rad-convert FP8, shared transient buffers, standard kernels, unit tests and parity) |
 | `patch/stream-waits` | A refusal during a load wait streams as the endpoint's own error event; streams waiting in a model's queue or for an adapter slot get `: waiting` keepalives | — | [#1072](https://codeberg.org/StillDeadcode/radiance/pulls/1072) (being merged manually) |
 | `patch/seedvr2-native` | SeedVR2 3B rebuilt for upstream's review: native rad-convert of the E4M3 checkpoint, standard libgeneric kernels, shared transient buffers, host tests (`seedvr2` arch; replaces `patch/engine-seedvr2` once a GPU parity run passes) | `patch/restoration-video` | to reopen #1062 after GPU parity |
+| `patch/kandinsky-vsr` | Kandinsky 6.0 Video SR 2.0 (`kandinsky6sr`): native rad-convert with baked PiFlow steps, VSA top-CDF selection, standard ops, shared transient buffers, host parity on a tiny clip; `RAD_BUILD_KANDINSKY_VSR` | `patch/restoration-video` | after GPU parity |
 
 On 2.8.0, upstream holds the former `fault-report-reused-va` (#975), `image-response-model` (#976), `fleet-config-check` (#977), `cold-loras` (#979), `operator-metadata` (#980), `image-capacity-error` (#982, in upstream's form), `request-priority` (#983) and `job-id-routing` (#986).
 
