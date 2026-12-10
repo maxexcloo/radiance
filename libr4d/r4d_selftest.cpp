@@ -38727,6 +38727,10 @@ static void device_phase(const Plugin& pl) {
                  { 2050, 600, 40, 2, false, true }, { 200, 300, 136, 2, true, false },
                  { 1521, 1024, 592, 0, false, false }, { 1521, 1024, 592, 0, false, false, true },
                  { 169, 5120, 9216, 0, false, false },
+                 { 1100, 1001, 200, 3, true, false }, { 200, 300, 136, 3, false, true },
+                 { 1100, 1001, 200, 4, false, true }, { 200, 300, 136, 4, true, false },
+                 { 1100, 1001, 200, 5, true, true }, { 200, 300, 136, 5, false, false },
+                 { 1100, 1001, 200, 6, false, false }, { 200, 300, 136, 6, true, true },
              })
             bias_gemm_numeric(pl, "gemm_bf16_nt_bias_tiled", s.M, s.N, s.K, s.act, s.bias, s.pitch,
                               s.f32);

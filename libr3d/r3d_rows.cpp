@@ -136,7 +136,8 @@ static const RadParamSpec pRouterGemmTopkScatter[] = {
  * positionally. */
 
 /* gemm_nt_bias: gemm_nt with a per-column bias, an optional activation ("none", "gelu",
- * "gelu_tanh") and an optional residual (absent as a null operand). */
+ * "gelu_tanh", "lrelu", "lrelu001", "mish", "sigmoid") and an optional residual (absent as a null
+ * operand). */
 static const RadParamSpec pGemmBias[] = { P_INT("M"), P_INT("N"), P_INT("K"), P_STR("dtype"),
                                           P_STRO("act") };
 static const RadOperandSpec oGemmBias[] = { { "a", RAD_OPD_IN, 0 },
