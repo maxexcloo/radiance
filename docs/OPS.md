@@ -280,7 +280,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 
 ## Video generation
 
-3D VAE, tiled encoding, latent upscaler and video sparse attention ops.
+3D VAE, tiled encoding, latent upscaler, video sparse attention and FlashVSR's block-sparse attention ops.
 
 | op | params | operands |
 |---|---|---|
@@ -297,6 +297,8 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `vtile_join` | `M`(range) `tile` `overlap` `n` `dtype` | `x`, `geom` → `y` |
 | `grid_pos3` | `M`(range) `T` `H` `W` `period` `scale`:f64 | → `y` |
 | `vsa_select` | `M`(range) `head_dim` `tile_t` `tile_h` `tile_w` `patch` `sparsity`:f64 `scale`:f64/opt | `q`, `k`, `v`?, `segs`, `geom` → `sel`, `coarse`? |
+| `attn_block_select` | `M`(range) `heads` `head_dim` `grid_h` `grid_w` `radius` `topk` | `q`, `k` → `p`, `mask` |
+| `attn_block_sparse` | `M`(range) `heads` `head_dim` `block` `dtype` | `q`, `k`, `v`, `mask`? → `out` |
 | `attn_vsa` | `M`(range) `head_dim` `tile_t` `tile_h` `tile_w` `patch` `sparsity`:f64 `scale`:f64/opt `qk`/opt `pv`/opt | `q`, `k`, `v`, `segs`, `geom`, `sel`, `coarse`?, `gate`? → `out`, `k_i8`?, `k_scale`?, `v_scale`? |
 | `conv3d_ndhwc` | `M`(range) `cin` `cout` `k` `kt` `dtype` `stride`/opt `stride_t`/opt `causal`/opt `pad`/opt `reflect`/opt `tpad`/opt `tpre`/opt | `x`, `w`w, `b`w, `geom`, `res`? → `y` |
 | `group_norm` | `M`(range) `n` `groups` `eps`:f64 `act` `dtype` | `x`, `w`w, `b`w, `mod`?, `stats`:inout → `y` |
