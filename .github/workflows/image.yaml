@@ -103,6 +103,7 @@ jobs:
           build-args: &build-args |
             GPU_TARGETS=gfx1201
             BUILD_IMAGESR=ON
+            BUILD_KANDINSKY_VSR=ON
             BUILD_SEEDVR2=ON
             JOBS=4
             VERSION=${{ steps.version.outputs.version }}
