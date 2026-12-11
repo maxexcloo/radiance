@@ -3,6 +3,7 @@
 #include "arch_fakes.h"
 #include "../arch/seedvr2/dit.h"
 
+#include <cstring>
 #include <set>
 
 namespace {
@@ -38,15 +39,15 @@ struct Fixture {
 TEST(seedvr2_shares_its_activations_across_blocks) {
     Fixture f;
     REQUIRE_OK(f.declare(rad_enc_plain(RAD_BF16)));
-    /* Only the host's window layout and the latent grid persist, all i32; every activation is a
-     * transient the planner may alias. */
+    /* Only the host's window layout and the latent and patch grids persist, all i32; every
+     * activation is a transient the planner may alias. */
     int persist = 0;
     for (const auto& buf : f.b.bufs) {
         if (buf.name.rfind("dit.", 0) != 0 || buf.d.kind != RAD_BUF_PERSIST) continue;
         ++persist;
         CHECK_EQ(buf.d.dtype, (uint32_t)RAD_I32);
     }
-    CHECK_EQ(persist, 2 * 7 + 1);
+    CHECK_EQ(persist, 2 * 7 + 2);
     std::set<std::string> names;
     for (const auto& buf : f.b.bufs) CHECK(names.insert(buf.name).second);
 
@@ -103,8 +104,23 @@ TEST(seedvr2_runs_a_pass_with_the_last_blocks_text_left_out) {
         RadCtx run{};
         run.b = &f.b;
         run.batch = &batch;
+        run.capture_copies = true;
         REQUIRE_OK(f.dit.step(&run, { 2, 4, 4 }));
         REQUIRE(run.step_fail.empty());
+        /* The patchify reads the latent grid and the unpatchify the patch grid. */
+        auto grid_of = [&](const char* name) {
+            std::vector<int32_t> g;
+            for (const auto& issue : run.issues)
+                if (f.b.op_of(issue.op)->op == name)
+                    for (const auto& copy : run.copy_data)
+                        if (copy.buf == issue.opd[1].handle && copy.data.size() == 3 * sizeof(int32_t)) {
+                            g.resize(3);
+                            std::memcpy(g.data(), copy.data.data(), copy.data.size());
+                        }
+            return g;
+        };
+        CHECK(grid_of("s2d3d") == (std::vector<int32_t>{ 2, 8, 8 }));
+        CHECK(grid_of("d2s3d") == (std::vector<int32_t>{ 2, 4, 4 }));
         const int64_t rows = 32;
         int attention = 0;
         const RecIssue* last_act = nullptr;

@@ -15,6 +15,7 @@
 #include <arch/rad_dit_common.h>
 #include <arch/rad_linear.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -61,11 +62,11 @@ struct Dit {
     std::array<Block, kBlocks> blocks;
     rad_weight vid_in_w = 0, vid_in_b = 0, txt_in_w = 0, txt_in_b = 0, positive = 0, rope = 0;
     rad_weight out_norm = 0, out_scale = 0, out_shift = 0, out_w = 0, out_b = 0;
-    rad_buf latent = 0, patches = 0, packed = 0, velocity = 0, grid = 0;
+    rad_buf latent = 0, patches = 0, packed = 0, velocity = 0, grid = 0, patch_grid = 0;
     rad_op copy_noise = 0, copy_lq = 0, pack = 0, vid_in = 0, txt_in = 0;
     rad_op head_norm = 0, head_gain = 0, head_mul = 0, head_add = 0, head = 0, unpack = 0;
     rad_op endpoint = 0;
-    int32_t host_grid[3] = {};
+    int32_t host_grid[3] = {}, host_patch_grid[3] = {};
 
     /* `cap` visual rows, at most `frames` latent frames of `side` patches square. `x_t` and `lq`
      * are the noise and the encoded tile ([4 cap, 16] each), `denoised` the clean latent. */
@@ -119,10 +120,13 @@ struct Dit {
                 l.host.max_seqlen > max_seqlen)
                 return rad_step_fail(c, "SeedVR2: the patch grid's windows exceed the declared layout");
         }
+        // s2d3d reads the latent grid it splits, d2s3d the patch grid it expands.
         host_grid[0] = grid_thw[0];
         host_grid[1] = 2 * grid_thw[1];
         host_grid[2] = 2 * grid_thw[2];
+        std::copy(grid_thw.begin(), grid_thw.end(), host_patch_grid);
         RAD_ARCH_TRY(upload(c, grid, host_grid, 3));
+        RAD_ARCH_TRY(upload(c, patch_grid, host_patch_grid, 3));
         for (Layout& l : layouts) {
             for (int a = 0; a < 3; ++a)
                 RAD_ARCH_TRY(upload(c, l.pos[a], l.host.pos[a].data(), l.host.pos[a].size()));
@@ -233,12 +237,13 @@ private:
         latent = decl_b(b, "dit.latent", RAD_BF16, {4 * cap, 2 * kLatent});
         patches = decl_b(b, "dit.patches", RAD_BF16, {cap, kPatch});
         grid = decl_b(b, "dit.latent_grid", RAD_I32, {3}, RAD_BUF_PERSIST);
+        patch_grid = decl_b(b, "dit.patch_grid", RAD_I32, {3}, RAD_BUF_PERSIST);
         vid_in_w = weight(b, "dit.vid_in.weight", "vid_in.proj.weight", RAD_BF16, {kWidth, kPatch}, group);
         vid_in_b = weight(b, "dit.vid_in.bias", "vid_in.proj.bias", RAD_BF16, {kWidth}, group);
         txt_in_w = weight(b, "dit.txt_in.weight", "txt_in.weight", RAD_BF16, {kWidth, kTextWidth}, group);
         txt_in_b = weight(b, "dit.txt_in.bias", "txt_in.bias", RAD_BF16, {kWidth}, group);
         positive = weight(b, "dit.positive", "pos_emb", RAD_BF16, {kText, kTextWidth}, group);
-        if (!latent || !patches || !grid || !vid_in_w || !vid_in_b || !txt_in_w || !txt_in_b || !positive)
+        if (!latent || !patches || !grid || !patch_grid || !vid_in_w || !vid_in_b || !txt_in_w || !txt_in_b || !positive)
             return RAD_E_INVAL;
         copy_noise = cast_op(b, 4 * cap, kLatent, "bf16", "bf16", x_t, latent);
         copy_lq = cast_op(b, 4 * cap, kLatent, "bf16", "bf16", lq, latent);
@@ -369,7 +374,7 @@ private:
         head = gemm_bias_op(b, cap, 4 * kLatent, kWidth, out_w, out_b, a_h.x, packed);
         unpack = rw(b, RAD_OP(b, "d2s3d", RAD_PARAMS(RAD_RANGE("M", 1, cap), RAD_INT("C", kLatent),
                     RAD_INT("st", 1), RAD_INT("sh", 2), RAD_INT("sw", 2), RAD_STR("dtype", "bf16")),
-                    RAD_NOWEIGHTS), {packed, grid}, {velocity});
+                    RAD_NOWEIGHTS), {packed, patch_grid}, {velocity});
         // The converter negated the head, so Euler's clean endpoint x_t - v is a sum.
         endpoint = add_op(b, 4 * cap, kLatent, x_t, velocity, denoised);
         return head_norm && head_gain && head_mul && head_add && head && unpack && endpoint
@@ -467,7 +472,7 @@ private:
         RAD_ISSUE_N(c, head_mul, rows, h, RAD_W(out_scale), h);
         RAD_ISSUE_N(c, head_add, rows, h, RAD_W(out_shift), h);
         RAD_ISSUE_N(c, head, rows, h, RAD_W(out_w), RAD_W(out_b), RAD_NONE, brows(packed, rows));
-        RAD_ISSUE_N(c, unpack, rows, brows(packed, rows), RAD_B(grid), brows(velocity, 4 * rows));
+        RAD_ISSUE_N(c, unpack, rows, brows(packed, rows), RAD_B(patch_grid), brows(velocity, 4 * rows));
         RAD_ISSUE_N(c, endpoint, 4 * rows, brows(input_x_t, 4 * rows), brows(velocity, 4 * rows),
                     brows(output, 4 * rows));
         return RAD_OK;
