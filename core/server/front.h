@@ -129,6 +129,7 @@ public:
     struct Ask {
         int64_t width = 0, height = 0;   /* the output picture or frame */
         int64_t refs = 0;                /* pictures sent with it */
+        int64_t n = 0;                   /* images asked for */
         double  seconds = 0;             /* a video's length */
         bool    loras = false;
         bool    low = false;             /* `priority` below 0 */
