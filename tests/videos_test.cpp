@@ -306,6 +306,22 @@ TEST(video_cards_distinguish_first_frame_inputs_from_keyframes) {
     }
 }
 
+/* The card states the num_inference_steps a request may give: a default and a most, or the one
+ * count a trained schedule takes. */
+TEST(a_video_card_states_the_steps_a_request_may_give) {
+    Videos v;
+    const auto caps = [&] { return json::parse(v.f->get("/v1/models").body)["data"][0]["capabilities"]; };
+    json c = caps();
+    CHECK_EQ(c.value("video_default_steps", -1), 50);
+    CHECK_EQ(c.value("video_max_steps", -1), 65);
+    CHECK(!c.contains("video_fixed_steps"));
+    v.gen.inf.fixed_steps = true;
+    v.gen.inf.max_steps = 9;
+    c = caps();
+    CHECK_EQ(c.value("video_fixed_steps", -1), 9);
+    CHECK(!c.contains("video_default_steps") && !c.contains("video_max_steps"));
+}
+
 TEST(a_short_first_chunk_is_counted_in_the_video_api_duration) {
     Videos v;
     auto& d = v.gen.inf;

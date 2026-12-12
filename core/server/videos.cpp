@@ -255,7 +255,7 @@ int validate_refs(std::vector<gen::VideoRefMedia>& refs, const VideoGenInfo& inf
 
 /* A video model's capabilities on /v1/models and /server_info: the counts validate_refs applies,
  * its frame limits and cadence, image and keyframe inputs, whether it takes a song guide, the
- * samplers and the shifts. */
+ * steps num_inference_steps takes, the samplers and the shifts. */
 void Server::video_caps(json& caps, const IVideoGen* gen) {
     const VideoGenInfo& info = gen->info();
     caps["video_min_frames"]     = frame_count(info, info.min_chunks);
@@ -270,6 +270,12 @@ void Server::video_caps(json& caps, const IVideoGen* gen) {
     caps["video_max_ref_videos"] = std::min(kMaxRefVideos, (int32_t)info.max_ref_videos);
     caps["video_max_ref_audios"] = std::min(kMaxRefAudios, (int32_t)info.max_ref_audios);
     caps["video_guide_audio"]    = info.max_enc_samples > 0;
+    if (info.fixed_steps) {
+        caps["video_fixed_steps"] = info.max_steps;
+    } else {
+        caps["video_default_steps"] = info.default_steps;
+        caps["video_max_steps"] = info.max_steps;
+    }
     caps["video_samplers"] = info.unipc_only ? json::array({"unipc"}) : json::array({ "euler", "res_multistep" });
     caps["video_shift"]       = info.shift_video;
     if (info.channels > 0) caps["video_audio_shift"] = info.shift_audio;
