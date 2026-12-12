@@ -632,7 +632,7 @@ Front::Ask Front::read_ask(const HttpRequest& q) {
             if (p.name == "image" || p.name == "image[]") {
                 ++a.refs;
             } else if (p.name == "size" || p.name == "width" || p.name == "height" ||
-                       p.name == "seconds" || p.name == "priority" || p.name == "loras" ||
+                       p.name == "seconds" || p.name == "priority" || p.name == "loras" || p.name == "n" ||
                        p.name == "lora" || p.name == "prompt") {
                 b[p.name] = std::string(p.data.begin(), p.data.end());
             }
@@ -654,7 +654,7 @@ Front::Ask Front::read_ask(const HttpRequest& q) {
         else return;
         if (std::isfinite(v)) *out = v;
     };
-    double w = 0, h = 0, pri = 0;
+    double w = 0, h = 0, pri = 0, n = 0;
     if (const auto it = b.find("size"); it != b.end() && it->is_string()) {
         double sw = 0, sh = 0;
         if (std::sscanf(it->get<std::string>().c_str(), "%lfx%lf", &sw, &sh) == 2 &&
@@ -667,9 +667,11 @@ Front::Ask Front::read_ask(const HttpRequest& q) {
     number("height", &h);
     number("seconds", &a.seconds);
     number("priority", &pri);
+    number("n", &n);
     a.width = (w > 0 && w <= 1e9) ? (int64_t)w : 0;
     a.height = (h > 0 && h <= 1e9) ? (int64_t)h : 0;
     if (!std::isfinite(a.seconds) || a.seconds < 0) a.seconds = 0;
+    a.n = (n > 0 && n <= 1e9) ? (int64_t)n : 0;
     a.low = pri < 0;
     for (const char* k : { "loras", "lora" })
         if (const auto it = b.find(k); it != b.end() && !it->is_null() && !it->empty() &&
@@ -691,6 +693,8 @@ std::string Front::misfit(const std::string& caps, const Ask& a) {
     if (a.width > 0 && a.height > 0 && limit("image_max_output_pixels") >= 0 &&
         (double)a.width * (double)a.height > limit("image_max_output_pixels"))
         return "makes at most " + num(limit("image_max_output_pixels")) + " pixels an image";
+    if (a.n > 0 && limit("image_max_batch") >= 0 && (double)a.n > limit("image_max_batch"))
+        return "makes at most " + num(limit("image_max_batch")) + " images a request";
     if (a.refs > 0 && c.value("image_generation", false)) {
         if (!c.value("image_edit", true)) return "edits no pictures";
         if (limit("image_max_ref_images") >= 0 && (double)a.refs > limit("image_max_ref_images"))
@@ -716,12 +720,12 @@ std::string Front::pool_caps(const std::string& routed, const std::vector<std::s
     }
     /* The limits fit() reads become the widest a known member states; one that states none
      * takes anything, so the pool does too. */
-    if (c.contains("image_max_output_pixels") && c["image_max_output_pixels"].is_number()) {
+    for (const char* k : { "image_max_batch", "image_max_output_pixels" }) {
+        if (!c.contains(k) || !c[k].is_number()) continue;
         for (const json& j : known) {
-            const auto it = j.find("image_max_output_pixels");
-            if (it == j.end() || !it->is_number()) { c.erase("image_max_output_pixels"); break; }
-            if (it->get<double>() > c["image_max_output_pixels"].get<double>())
-                c["image_max_output_pixels"] = *it;
+            const auto it = j.find(k);
+            if (it == j.end() || !it->is_number()) { c.erase(k); break; }
+            if (it->get<double>() > c[k].get<double>()) c[k] = *it;
         }
     }
     const bool had_edit = c.value("image_edit", true);

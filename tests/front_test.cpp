@@ -997,11 +997,12 @@ TEST(a_busy_pool_member_spills_to_a_member_with_room) {
  * does not state takes anything. */
 TEST(a_pool_request_fits_by_the_member_card) {
     HttpRequest q;
-    q.body = R"({"model":"v","size":"2048x2048","images":["a","b","c","d"],"loras":[{"name":"x"}],"priority":-3})";
+    q.body = R"({"model":"v","size":"2048x2048","images":["a","b","c","d"],"loras":[{"name":"x"}],"priority":-3,"n":3})";
     const Front::Ask a = Front::read_ask(q);
     CHECK_EQ(a.width, 2048);
     CHECK_EQ(a.height, 2048);
     CHECK_EQ(a.refs, 4);
+    CHECK_EQ(a.n, 3);
     CHECK(a.loras);
     CHECK(a.low);
     HttpRequest form;
@@ -1020,6 +1021,8 @@ TEST(a_pool_request_fits_by_the_member_card) {
     CHECK(Front::fits(large, a));
     CHECK(!Front::fits(R"({"image_generation":true,"image_edit":false})", a));
     CHECK(!Front::fits(R"({"loras":false})", a));
+    CHECK(!Front::fits(R"({"image_max_batch":2})", a));
+    CHECK(Front::fits(R"({"image_max_batch":4})", a));
     const std::string video = R"({"video_max_frames":121,"video_fps_num":24,"video_fps_den":1})";
     CHECK(!Front::fits(video, f));
     Front::Ask shorter = f;
@@ -1030,6 +1033,7 @@ TEST(a_pool_request_fits_by_the_member_card) {
     const json pool = json::parse(Front::pool_caps(small, {small, large, ""}));
     CHECK_EQ(pool.value("image_max_ref_images", 0), 4);
     CHECK_EQ(pool.value("image_max_output_pixels", 0), 4194304);
+    CHECK_EQ(json::parse(Front::pool_caps(R"({"image_max_batch":2})", {R"({"image_max_batch":2})", R"({"image_max_batch":4})"})).value("image_max_batch", 0), 4);
     CHECK(!json::parse(Front::pool_caps(small, {small, R"({"image_generation":true})"})).contains("image_max_ref_images"));
     Front::Ask five = a;
     five.refs = 5;
