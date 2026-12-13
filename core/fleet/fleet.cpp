@@ -386,6 +386,7 @@ public:
 private:
     friend struct FleetConfigCheckTestAccess;
     friend struct FleetHostFillTestAccess;
+    friend struct FleetLoadRetryTestAccess;
     friend struct FleetMemoryTestAccess;
     friend struct FleetReloadTestAccess;
     friend struct FleetSwapHoldTestAccess;
@@ -446,6 +447,9 @@ private:
          * the start ends, and the load is asked for again once they are in. */
         std::atomic<bool>                  room_retry{ false };
         int                                room_retries = 0;
+        /* Its load ended to start again: asked for once its op is idle, since the loop passes
+         * over a demand for a model that is loading. */
+        bool                               load_again = false;
         std::thread                        worker;
         uint64_t                           seq = 0;
         /* Under mu_ (HTTP threads read them). */
@@ -2399,6 +2403,7 @@ bool Fleet::start_op(Model& m, int op) {
         else if (op == kFill) fill_op(m);
         else if (op == kYield) yield_op(m);
         m.op.store(kIdle);
+        if (std::exchange(m.load_again, false)) demand(m.entry.name);
         std::lock_guard<std::mutex> lk(mu_);
         cv_.notify_all();
     });
@@ -2802,7 +2807,7 @@ void Fleet::load_op(Model& m) {
             RAD_INFO("model %s: its room is held by loads that start after it; it starts again once "
                      "they are in", name.c_str());
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            demand(name);
+            m.load_again = true;
             return;
         }
         fail(m, std::string("startup failed with ") + rad_strerror(s) + " (see the log)");

@@ -128,6 +128,25 @@ struct FleetHostFillTestAccess {
     }
 };
 
+struct FleetLoadRetryTestAccess {
+    /* The loop passes over a demand for a model that is loading, so a load that ends to start
+     * again is asked for only once its op is idle. */
+    static void asks_again_once_idle() {
+        FleetConfig config;
+        REQUIRE_EQ(parse("models:\n  q:\n    model: /m/q.rad\n", "load-retry.yaml", &config), RAD_OK);
+        Fleet fleet(config);
+        Fleet::Model* m = fleet.find("q");
+        REQUIRE(m != nullptr);
+        m->load_again = true;
+        REQUIRE(fleet.start_op(*m, Fleet::kFill));
+        m->worker.join();
+        CHECK_EQ(m->op.load(), (int)Fleet::kIdle);
+        CHECK(!m->load_again);
+        REQUIRE_EQ(fleet.demands_.size(), 1u);
+        CHECK_EQ(fleet.demands_[0], std::string("q"));
+    }
+};
+
 struct FleetMemoryTestAccess {
     static void exercise() {
         const std::string original = "models:\n  primary:\n    model: /m/primary.rad\n  secondary:\n    model: /m/secondary.rad\n";
@@ -602,6 +621,9 @@ TEST(check_validates_candidate_text_without_touching_file_or_fleet) {
 }
 TEST(automatic_host_fill_waits_for_active_responses_then_resumes_when_idle) {
     rad::fleet::FleetHostFillTestAccess::fill_waits_for_serving();
+}
+TEST(load_that_starts_again_is_asked_for_once_idle) {
+    rad::fleet::FleetLoadRetryTestAccess::asks_again_once_idle();
 }
 TEST(refused_unload_preserves_fleet_ownership_and_reload_configuration) {
     rad::fleet::FleetMemoryTestAccess::exercise();
