@@ -472,7 +472,9 @@ json Server::capabilities() const {
     caps["audio_generation"] = deps_.audio != nullptr;
     caps["video_generation"] = deps_.videos != nullptr;
     caps["shape_generation"] = deps_.shapes != nullptr;
-    caps["image_upscale"]    = deps_.filter != nullptr;
+    const bool mask = deps_.filter && deps_.filter->info().mask();
+    caps["image_upscale"]    = deps_.filter != nullptr && !mask;
+    caps["image_mask"]       = mask;
     /* A restoration model that declares clips upscales them on /v1/videos, which a build that
      * cannot decode and encode H.264 refuses. */
     const bool clips = deps_.restoration && mm::h264_roundtrip_available();
@@ -483,7 +485,7 @@ json Server::capabilities() const {
     /* What a video request may carry. */
     if (deps_.videos) video_caps(caps, deps_.videos);
     if (deps_.shapes) shape_caps(caps, deps_.shapes);
-    if (deps_.filter) {
+    if (deps_.filter && !mask) {
         /* What an upscale request may carry: the scales and strength levels the model serves. */
         const gen::FilterInfo& fi = deps_.filter->info();
         json sc = json::array();

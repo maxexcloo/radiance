@@ -478,6 +478,7 @@ private:
     /* ------------------------------------------------------------------ images.cpp */
     HttpResponse handle_images(const HttpRequest& req, bool edit);
     HttpResponse handle_filter(const HttpRequest& req, bool edit);
+    HttpResponse handle_mask(const HttpRequest& req);
 
     /* ------------------------------------------------------------------ audio_gen.cpp */
     HttpResponse handle_speech(const HttpRequest& req);

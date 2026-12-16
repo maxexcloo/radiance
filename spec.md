@@ -1635,7 +1635,9 @@ sequence classifiers), `/v1/images/generations` and `/v1/images/edits`, `/v1/aud
 `/generate`, `/send` and `/status/:uid` serve 3D shape generation (Hunyuan3D-2). A restoration
 model (`rad_declare_restoration`) is served as an image filter (`rad_declare_image_filter`):
 `/v1/images/edits` answers with the picture upscaled, and one that declares clips answers
-`/v1/videos` with the clip in `input_reference` upscaled, as a video job. A Prometheus
+`/v1/videos` with the clip in `input_reference` upscaled, as a video job. An image filter that
+declares a mask output (`RAD_FILTER_OUTPUT_MASK*`) answers `/v1/images/mask` instead, with its
+subject's mask. A Prometheus
 `/metrics` endpoint uses vLLM's metric names, so existing dashboards work.
 
 Other clients' APIs are translated onto the same chat request rather than served by a second path:
