@@ -749,7 +749,7 @@ void Front::fill_defaults(HttpRequest* q, const std::string& path, const std::st
                         b["prompt"].get<std::string>().find("<lora:") != std::string::npos;
     json add = json::object();
     for (const auto& [k, v] : d.items()) {
-        if (given(k.c_str())) continue;
+        if (given(k.c_str()) || k.starts_with("recommended_")) continue;
         if (k == "rebalance" && video) continue;
         if ((k == "latent_upscale" || k == "upscale_refine_steps") && !video) continue;
         if (k == "size" && (edit || given("width") || given("height") || target_sized)) continue;
@@ -781,13 +781,17 @@ static void show_defaults(json* card, const std::string& defaults) {
     if (defaults.empty()) return;
     const json d = json::parse(defaults, nullptr, false);
     if (!d.is_object()) return;
-    (*card)["request_defaults"] = d;
+    json fields = d;
+    fields.erase("recommended_steps");
+    fields.erase("recommended_guidance");
+    if (!fields.empty()) (*card)["request_defaults"] = std::move(fields);
     const auto c = card->find("capabilities");
     if (c == card->end() || !c->is_object()) return;
     json& caps = *c;
     static const char* const kShown[][2] = {
         { "num_inference_steps", "image_default_steps" }, { "num_inference_steps", "video_default_steps" },
         { "size", "image_default_size" },                 { "size", "video_default_size" },
+        { "upscale_refine_steps", "video_upscale_refine_steps" },
     };
     for (const auto& [field, k] : kShown)
         if (d.contains(field) && caps.contains(k)) caps[k] = d[field];
@@ -799,6 +803,11 @@ static void show_defaults(json* card, const std::string& defaults) {
         if (guided) caps["image_default_guidance"] = g;
         else caps.erase("image_default_guidance");
     }
+    for (const char* kind : { "image", "video" })
+        if (caps.value(std::string(kind) + "_generation", false))
+            for (const char* r : { "steps", "guidance" })
+                if (d.contains(std::string("recommended_") + r))
+                    caps[std::string(kind) + "_recommended_" + r] = d[std::string("recommended_") + r];
 }
 
 std::string Front::pool_caps(const std::string& routed, const std::vector<std::string>& members) {

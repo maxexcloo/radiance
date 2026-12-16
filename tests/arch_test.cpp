@@ -14733,6 +14733,12 @@ TEST(qwenimage21_declares_a_generator_with_one_shared_modulation) {
     CHECK_EQ(bt.generator_name, std::string("qwen-image-2.1-turbo"));
     CHECK_EQ(bt.generator.n_sigmas, 8);
     CHECK_EQ(bt.generator.default_steps, 8);
+    /* Recommended: Turbo its own eight steps, the base a range; neither a guidance range. */
+    CHECK_EQ(bt.rec_steps[0], 8);
+    CHECK_EQ(bt.rec_steps[1], 8);
+    CHECK(bt.rec_cfg[0] < 0);
+    CHECK_EQ(b.rec_steps[0], 30);
+    CHECK_EQ(b.rec_steps[1], 50);
 }
 
 /* Every collective follows --tp-wire: exact unless the lossy wire was accepted, and the floor
@@ -15074,6 +15080,10 @@ TEST(anima_declares_a_two_tokenizer_generator_under_the_checkpoints_prefix) {
     CHECK_EQ(bt.generator_name, std::string("anima-turbo"));
     CHECK_EQ(bt.generator.default_steps, (int64_t)10);
     CHECK_EQ(bt.generator.default_cfg, 1.0);
+    CHECK_EQ(bt.rec_steps[0], 10);
+    CHECK_EQ(bt.rec_steps[1], 10);
+    CHECK_EQ(bt.rec_cfg[0], 1.0);
+    CHECK_EQ(bt.rec_cfg[1], 1.0);
 
     MetaKV base = anima_meta("base");
     RadBuilder bb;
@@ -17556,6 +17566,10 @@ TEST(krea2_reduces_the_denoiser_and_output_buffers_for_a_pixel_limit) {
     CHECK_EQ(b.generator.max_refs, 0);
     REQUIRE(b.generator.image_out > 0);
     CHECK_EQ(b.bufs[b.generator.image_out - 1].d.shape[0], 512 * 512 * 3);
+    CHECK_EQ(b.rec_steps[0], 20);
+    CHECK_EQ(b.rec_steps[1], 40);
+    CHECK_EQ(b.rec_cfg[0], 3.5);
+    CHECK_EQ(b.rec_cfg[1], 5.5);
 }
 
 TEST(krea2_target_buffers_cover_multiple_bounded_images) {

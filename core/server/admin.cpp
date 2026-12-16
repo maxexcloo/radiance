@@ -418,6 +418,12 @@ HttpResponse Server::handle_tokenizer_info(const HttpRequest& req) {
 /* ================================================================== capabilities */
 std::string Server::capabilities_json() const { return capabilities().dump(); }
 
+void Server::recommended_caps(json& caps, const char* kind, const Program::GenRecommended& r) {
+    const std::string k(kind);
+    if (r.min_steps > 0) caps[k + "_recommended_steps"] = { r.min_steps, r.max_steps };
+    if (r.min_cfg >= 0) caps[k + "_recommended_guidance"] = { r.min_cfg, r.max_cfg };
+}
+
 json Server::capabilities() const {
     json caps;
     const bool rerank = is_reranker(deps_.embed);
@@ -471,6 +477,14 @@ json Server::capabilities() const {
         } else {
             caps["image_default_steps"] = info.default_steps;
             caps["image_max_steps"] = ImageGenInfo::max_steps;
+        }
+        recommended_caps(caps, "image", info.recommended);
+        /* The values `rebalance` takes, where the model has it. */
+        if (info.cond_opts & RAD_GEN_COND_REBALANCE) {
+            json rb = { false, true, kRebalancePresets[0] };
+            if (info.cond_opts & RAD_GEN_COND_REBALANCE_PRESET)
+                for (size_t i = 1; i < std::size(kRebalancePresets); ++i) rb.push_back(kRebalancePresets[i]);
+            caps["image_rebalance"] = rb;
         }
     }
     caps["audio_generation"] = deps_.audio != nullptr;

@@ -2936,6 +2936,8 @@ static int declare_image(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         d.cond_rows = img_cond_rows(refs);
         d.rope_hw_scale = 1.0;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+        /* Its fixed schedule; it runs without guidance. */
+        RAD_ARCH_TRY(rad_gen_recommend(b, d.default_steps, d.default_steps, -1.0, -1.0));
     }
     rad_note(b, "rank %d/%d: MiniMax-H3-Image -- text encoder %lld layers, refiner 2 and DiT %lld "
                 "blocks, %lld steps of their own heads, %lld reference pictures, image decoder "
@@ -3207,6 +3209,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         if (m.venc || m.aenc) d.max_mod_cells = kMaxSegs;
         RAD_ARCH_TRY(rad_declare_video_generator(b, &d));
+        /* A distilled release at its trained steps, the base around its 50; guidance-distilled,
+         * so neither takes guidance. */
+        if (!m.rungs.empty()) RAD_ARCH_TRY(rad_gen_recommend(b, d.default_steps, d.default_steps, -1.0, -1.0));
+        else RAD_ARCH_TRY(rad_gen_recommend(b, 30, 50, -1.0, -1.0));
     }
 
     rad_note(b, "rank %d/%d: MiniMax-H3 t2va -- text encoder %lld layers (%lld heads a rank), "

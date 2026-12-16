@@ -71,9 +71,11 @@ const char* const kModelFleetKeys[] = { "aliases", "capabilities", "pool", "bala
                                         "pin", "preload", "ttl", "flex", "park", "cards",
                                         "metadata", "request-defaults", "plugin-options" };
 
-/* The request fields `request-defaults:` may hold, under the image and video APIs' names. */
+/* The request fields `request-defaults:` may hold, under the image and video APIs' names, and the
+ * recommended ranges its card states in place of the model's own. */
 const char* const kRequestDefaults[] = { "num_inference_steps", "guidance_scale", "size", "loras",
-                                         "rebalance", "latent_upscale", "upscale_refine_steps" };
+                                         "rebalance", "latent_upscale", "upscale_refine_steps",
+                                         "recommended_steps", "recommended_guidance" };
 
 const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models",
                                  "groups", "plugin-options" };
@@ -716,6 +718,30 @@ int Reader::read_request_defaults(const Item& it, std::string* out) {
             else if (v == "false" || v == "False" || v == "FALSE") j[k] = false;
             else return fail(f.node, f.path + " takes true, false, legacy, balanced, detail or "
                                               "subtle, not '" + v + "'");
+        } else if (k == "recommended_steps" || k == "recommended_guidance") {
+            const bool steps = k == "recommended_steps";
+            if (!f.node.is_seq() || f.node.num_children() != 2)
+                return fail(f.node, f.path + " takes [lowest, highest]");
+            Json range = Json::array();
+            double prev = 0;
+            for (Node c : f.node.children()) {
+                const Item one{ c, f.path, k };
+                double d = 0;
+                if (steps) {
+                    int64_t n = 0;
+                    if (int s = integer(one, 1, 1000, &n); s < 0) return s;
+                    range.push_back(n);
+                    d = (double)n;
+                } else {
+                    if (int s = number(one, &d); s < 0) return s;
+                    if (!(d >= 0 && d <= 100)) return fail(c, f.path + " must be in [0, 100]");
+                    range.push_back(d);
+                }
+                if (range.size() == 2 && d < prev)
+                    return fail(f.node, f.path + ": the lowest is above the highest");
+                prev = d;
+            }
+            j[k] = std::move(range);
         } else if (k == "loras") {
             if (!f.node.is_seq()) return fail(f.node, f.path + " takes a list of {name, weight}");
             Json list = Json::array();
@@ -1353,7 +1379,9 @@ void print_reference(FILE* to) {
         "    request-defaults: {FIELD: VALUE}   image and video request fields a request that\n"
         "                                       leaves them out gets: num_inference_steps,\n"
         "                                       guidance_scale, size, loras: [{name, weight}],\n"
-        "                                       rebalance, latent_upscale, upscale_refine_steps\n"
+        "                                       rebalance, latent_upscale, upscale_refine_steps;\n"
+        "                                       recommended_steps and recommended_guidance\n"
+        "                                       ([lowest, highest]) replace the card's own\n"
         "    pool: [ID, ...]                    no model file: a virtual id. A request naming it\n"
         "                                       goes to whichever listed model is resident;\n"
         "                                       when none is, the list is a preference order\n"

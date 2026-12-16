@@ -150,7 +150,8 @@ public:
      * the id, then from the member that serves it, so the id's fields win. Fields the endpoint
      * does not take are skipped: size on an edit, which keeps its picture's size, and each API's
      * own; a request that names its size, guidance or adapters in another of its fields keeps
-     * them (`width`, `true_cfg_scale`, `target`, <lora:...> tags), and `loras: []` asks for none. */
+     * them (`width`, `true_cfg_scale`, `target`, <lora:...> tags), and `loras: []` asks for none.
+     * The recommended ranges are the card's alone. */
     static void fill_defaults(HttpRequest* q, const std::string& path, const std::string& defaults);
     /* Forgets a model (hot reload removed it): requests for it are 404 from now on. Waits for its
      * leases like detach(). */
