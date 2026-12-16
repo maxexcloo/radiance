@@ -141,6 +141,7 @@ public:
     int         declare_generator(const RadGeneratorDecl* d);
     int         declare_restoration(const RadRestorationDecl* d);
     int         declare_audio_generator(const RadAudioGenDecl* d);
+    int         audio_kind(int32_t kind);
     int         declare_video_generator(const RadVideoGenDecl* d);
     int         gen_recommend(int64_t min_steps, int64_t max_steps, double min_cfg, double max_cfg);
     int         declare_shape_generator(const RadShapeGenDecl* d);
