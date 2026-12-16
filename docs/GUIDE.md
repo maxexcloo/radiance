@@ -325,7 +325,7 @@ curl -s localhost:8000/v1/images/edits -F model=imagesr -F image=@in.png -F scal
   | python3 -c 'import sys,json,base64; open("out.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
 ```
 
-**Subject masks:** a mask model (U^2-Net) answers `/v1/images/mask` with a grey PNG of the
+**Subject masks:** a mask model (U^2-Net or IS-Net) answers `/v1/images/mask` with a grey PNG of the
 picture's size, white where its subject is; `background=transparent` returns the picture with the
 mask as its alpha instead. The picture is sent as for an edit; `output_format` is png (default) or
 webp, and jpeg for a plain mask. Its card states `image_mask`.

@@ -1,4 +1,5 @@
-# u2net-bf16.recipe -- a U^2-Net subject mask (u2netp, u2net and their retrainings) at bf16.
+# u2net-bf16.recipe -- a U^2-Net or IS-Net subject mask (u2netp, u2net, isnet-general-use and their
+# retrainings) at bf16.
 #
 #   rad-convert u2netp.pth|.safetensors --recipe data/recipes/u2net-bf16.recipe -o u2netp.rad
 #

@@ -2410,19 +2410,22 @@ int Checkpoint::open_dat(bool torch) {
     return RAD_OK;
 }
 
-/* U^2-Net (xuebinqin/U-2-Net's u2net.pth, u2netp.pth and their retrainings) as one torch.save or
- * safetensors file, the module names kept under u2net. Every REBNCONV's BatchNorm is folded into its
- * convolution here, in f32 (u2net.<stage>.<rebnconv>.weight [out, in * 9] and .bias); side1..6
- * and outconv are kept as they are, flattened the same way. A `module.` prefix (a DataParallel
- * save) is dropped. The stages' middle and output channels go to u2net.<stage>.mid / .out, and
- * u2net.side, the side the picture is resized to, is 320 as the model was trained (--set
- * u2net.side=N to change it). */
+/* U^2-Net (xuebinqin/U-2-Net's u2net.pth, u2netp.pth and their retrainings) or IS-Net
+ * (xuebinqin/DIS's isnet.pth, isnet-general-use.pth: the same stages behind a stride-2 conv_in,
+ * the mask read from side1 alone) as one torch.save or safetensors file, the module names kept
+ * under u2net. Every REBNCONV's BatchNorm is folded into its convolution here, in f32
+ * (u2net.<stage>.<rebnconv>.weight [out, in * 9] and .bias); side1..6, outconv and conv_in are kept
+ * as they are, flattened the same way (IS-Net's side2..6 are training-only and dropped). A
+ * `module.` prefix (a DataParallel save) is dropped. The stages' middle and output channels go to
+ * u2net.<stage>.mid / .out, an IS-Net's conv_in width to u2net.conv_in (0 for U^2-Net), and
+ * u2net.side, the side the picture is resized to, is the side the model was trained at: 320 for
+ * U^2-Net, 1024 for IS-Net (--set u2net.side=N to change it). */
 static bool u2net_names(const std::vector<std::string>& names) {
     bool a = false, b = false;
     for (std::string n : names) {
         if (n.starts_with("module.")) n = n.substr(7);
         a = a || n == "stage1.rebnconvin.conv_s1.weight";
-        b = b || n == "outconv.weight";
+        b = b || n == "outconv.weight" || n == "conv_in.weight";
     }
     return a && b;
 }
@@ -2502,17 +2505,23 @@ int Checkpoint::open_u2net(bool torch) {
         kv.emplace_back("u2net." + s + ".out",
                         std::to_string(get(s + ".rebnconvin.conv_s1.weight")->shape[0]));
     }
-    for (int i = 1; i <= 6; ++i) {
+    const bool isnet = get("conv_in.weight") != nullptr;
+    for (int i = 1; i <= (isnet ? 1 : 6); ++i) {
         const std::string side = "side" + std::to_string(i);
         RAD_TRY(conv(side, side, nullptr));
     }
-    RAD_TRY(conv("outconv", "outconv", nullptr));
+    RAD_TRY(isnet ? conv("conv_in", "conv_in", nullptr) : conv("outconv", "outconv", nullptr));
     /* Read before tensors_ is rebuilt below (src and its pointers die with it). */
-    const int64_t in_ch = get("stage1.rebnconvin.conv_s1.weight")->shape[1];
+    const SrcTensor* first = get(isnet ? "conv_in.weight" : "stage1.rebnconvin.conv_s1.weight");
+    const int64_t in_ch = first->shape[1];
     const int64_t out1 = get("stage1.rebnconvin.conv_s1.weight")->shape[0];
     const int64_t mid1 = get("stage1.rebnconv1.conv_s1.weight")->shape[0];
-    const SrcTensor* oc = get("outconv.weight");
-    if (in_ch != 3 || oc->shape[0] != 1 || oc->shape[1] != 6) {
+    const SrcTensor* oc = get(isnet ? "side1.weight" : "outconv.weight");
+    const bool one_out = oc->shape[0] == 1 && (isnet || oc->shape[1] == 6);
+    const bool conv_in_ok = !isnet || (first->shape[2] == 3 && first->shape[3] == 3 &&
+                                       first->shape[0] ==
+                                           get("stage1.rebnconvin.conv_s1.weight")->shape[1]);
+    if (in_ch != 3 || !one_out || !conv_in_ok) {
         RAD_ERR("%s: a U^2-Net of %lld input channels and %lld outputs; served are RGB in and one "
                 "mask out", path_.c_str(), (long long)in_ch, (long long)oc->shape[0]);
         return RAD_E_UNSUPPORTED;
@@ -2530,7 +2539,8 @@ int Checkpoint::open_u2net(bool torch) {
     const size_t slash = path_.find_last_of('/');
     meta_.name = slash == std::string::npos ? path_ : path_.substr(slash + 1);
     meta_.kv("u2net.in", "3");
-    meta_.kv("u2net.side", "320");
+    meta_.kv("u2net.conv_in", isnet ? std::to_string(first->shape[0]) : "0");
+    meta_.kv("u2net.side", isnet ? "1024" : "320");
     for (const auto& [k, v] : kv) meta_.kv(k, v);
     {
         RadModelMeta& m = meta_.m;
