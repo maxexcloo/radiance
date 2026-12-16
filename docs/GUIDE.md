@@ -340,6 +340,13 @@ as one), each generated in turn and returned or streamed as one response; a voic
 `instructions` is held across the pieces. `"split_granularity"` overrides the cut per request:
 `"none"` keeps the input whole, `"sentence"` or `"clause"` picks where it may be cut.
 
+An audio model's card states what a request may carry: `audio_kind` (`"speech"`, or `"music"`
+whose `input` is the lyrics), `audio_max_seconds` (the longest `duration`, a piece's on a model
+that cuts its input; without one the model ends the audio itself), `audio_instructions` and
+`audio_instructions_required`, `audio_voice` (a `voice` names one of the model's own),
+`audio_voice_library` (`GET /v1/audio/voices` lists voices for it), `audio_max_references` and
+`audio_response_formats`.
+
 **Voice library:** a model that clones a voice can serve one from `voice-dir`. The layout is
 audio.cpp's, so one folder serves both:
 
