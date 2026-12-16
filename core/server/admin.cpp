@@ -458,10 +458,14 @@ json Server::capabilities() const {
         caps["image_size_multiple"] = info.size_multiple;
         caps["image_transparent"] = info.pixel_channels >= 4;
         /* A negative prompt counts only under guidance: true when the model runs guided by
-         * default (its card's scale past the off value). A request may still raise the scale. */
+         * default (its card's scale past the off value, image_guidance_off). A request may still
+         * raise the scale. */
         const bool guided = info.default_cfg > info.cfg_off();
         caps["image_negative_prompt"] = guided;
         if (guided) caps["image_default_guidance"] = info.default_cfg;
+        caps["image_guidance_off"] = info.cfg_off();
+        caps["image_default_size"] = std::to_string(info.default_width) + "x" +
+                                     std::to_string(info.default_height);
         if (info.fixed_schedule) {
             caps["image_fixed_steps"] = info.fixed_steps;
         } else {

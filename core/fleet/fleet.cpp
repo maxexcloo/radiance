@@ -3791,7 +3791,7 @@ std::string Fleet::reload() {
              * same lock hold that registers it -- no request can see it registered but unrouted. */
             front_.add(e.name, e.aliases, nf.load_timeout_ms, required, {},
                        e.cfg.control_vector_slots > 0, e.cfg.max_ctx, false, e.capabilities,
-                       e.cfg.lora, e.metadata);
+                       e.cfg.lora, e.metadata, e.request_defaults);
             front_.seed_caps(e.name, caps_cache_.recall(e));
             RAD_INFO("model %s: added", e.name.c_str());
             continue;
@@ -3814,13 +3814,13 @@ std::string Fleet::reload() {
         if (live_eng) live_eng->set_front_aliases(e.aliases);
         front_.update(e.name, e.aliases, nf.load_timeout_ms, required,
                       e.cfg.control_vector_slots > 0, e.cfg.max_ctx, e.capabilities, reconfigured,
-                      e.cfg.lora, e.metadata);
+                      e.cfg.lora, e.metadata, e.request_defaults);
         front_.seed_caps(e.name, caps_cache_.recall(e));
     }
     /* Virtual ids follow the file: (re)register the ones it names, drop the ones it does not. */
     for (const VirtualEntry& v : nf.virtuals) {
         front_.add(v.name, v.aliases, nf.load_timeout_ms, false, v.members, false, 0, v.balance,
-                   {}, {}, v.metadata);
+                   {}, {}, v.metadata, v.request_defaults);
         front_.set_spill(v.name, v.spill);
     }
     for (const VirtualEntry& v : fc_.virtuals)
@@ -4686,7 +4686,7 @@ int Fleet::run() {
         const bool required = e.preloads(fc_.models.size());
         front_.add(e.name, e.aliases, fc_.load_timeout_ms, required, {},
                    e.cfg.control_vector_slots > 0, e.cfg.max_ctx, false, e.capabilities,
-                   e.cfg.lora, e.metadata);
+                   e.cfg.lora, e.metadata, e.request_defaults);
         front_.seed_caps(e.name, caps_cache_.recall(e));
         if (required) preload.push_back(e.name);
     }
@@ -4694,7 +4694,7 @@ int Fleet::run() {
      * too, and a virtual name of its own loads nothing until a request routes through it. */
     for (const VirtualEntry& v : fc_.virtuals) {
         front_.add(v.name, v.aliases, fc_.load_timeout_ms, false, v.members, false, 0, v.balance,
-                   {}, {}, v.metadata);
+                   {}, {}, v.metadata, v.request_defaults);
         front_.set_spill(v.name, v.spill);
     }
     front_.set_demand([this](const std::string& n) { demand(n); });
