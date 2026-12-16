@@ -1999,4 +1999,37 @@ TEST(cards_show_the_request_defaults) {
     CHECK_EQ((*plain)["capabilities"], caps);
 }
 
+/* The recommended ranges in request defaults replace the card's own and are no request field;
+ * a video's default refine steps follow its defaults too. */
+TEST(request_defaults_replace_the_recommended_ranges_on_the_card) {
+    LoopbackFront lf;
+    Front& front = lf.front;
+    const json image = {{"image_generation", true}, {"image_recommended_steps", {30, 50}},
+                        {"image_recommended_guidance", {2.5, 4.0}}};
+    const json video = {{"video_generation", true}, {"video_upscale_refine_steps", 3},
+                        {"video_latent_upscale_max", 2.0}};
+    front.add("img", {}, 100, false, {}, false, 0, false, image.dump(), {}, {},
+              R"({"recommended_steps":[4,8],"recommended_guidance":[1.0,1.0]})");
+    front.add("vid", {}, 100, false, {}, false, 0, false, video.dump(), {}, {},
+              R"({"latent_upscale":2.0,"upscale_refine_steps":5})");
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+    const auto img = client.Get("/v1/models/img");
+    REQUIRE(img && img->status == 200);
+    const json i = json::parse(img->body);
+    CHECK(!i.contains("request_defaults"));
+    CHECK_EQ(i["capabilities"]["image_recommended_steps"], json::array({ 4, 8 }));
+    CHECK_EQ(i["capabilities"]["image_recommended_guidance"], json::array({ 1.0, 1.0 }));
+    const auto vid = client.Get("/v1/models/vid");
+    REQUIRE(vid && vid->status == 200);
+    CHECK_EQ(json::parse(vid->body)["capabilities"].value("video_upscale_refine_steps", 0), 5);
+
+    HttpRequest q;
+    q.method = "POST";
+    q.path = "/v1/images/generations";
+    q.body = R"({"prompt":"x"})";
+    Front::fill_defaults(&q, q.path, R"({"recommended_steps":[4,8]})");
+    CHECK_EQ(q.body, R"({"prompt":"x"})");
+}
+
 RAD_TEST_MAIN()

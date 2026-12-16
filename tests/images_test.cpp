@@ -341,6 +341,26 @@ TEST(a_prompt_past_the_models_token_limit_is_cut_before_the_length_check) {
     CHECK(s.last().pos.tokens == std::vector<int32_t>({ '<', 's', '>', 'a' }));
 }
 
+/* An image card states the recommended ranges the plugin gave, and the values `rebalance` takes
+ * where the model has it: the presets only on a model that declares them. */
+TEST(an_image_card_states_its_recommendations_and_rebalance_values) {
+    Images s;
+    const auto caps = [&] { return json::parse(s.f->get("/v1/models").body)["data"][0]["capabilities"]; };
+    json c = caps();
+    CHECK(!c.contains("image_recommended_steps"));
+    CHECK(!c.contains("image_recommended_guidance"));
+    CHECK(!c.contains("image_rebalance"));
+    s.img.inf.recommended = { 20, 40, 3.5, 5.5 };
+    s.img.inf.cond_opts = RAD_GEN_COND_REBALANCE;
+    c = caps();
+    CHECK_EQ(c["image_recommended_steps"], json::array({ 20, 40 }));
+    CHECK_EQ(c["image_recommended_guidance"], json::array({ 3.5, 5.5 }));
+    CHECK_EQ(c["image_rebalance"], json::array({ false, true, "legacy" }));
+    s.img.inf.cond_opts = RAD_GEN_COND_REBALANCE | RAD_GEN_COND_REBALANCE_PRESET;
+    CHECK_EQ(caps()["image_rebalance"],
+             json::array({ false, true, "legacy", "balanced", "detail", "subtle" }));
+}
+
 /* `rebalance` is a boolean, JSON or form ("true", "1", "false", "0"). `true` reaches the generator
  * as RAD_GEN_COND_REBALANCE only on a model that declares it, and is a 400 naming the field on
  * one that does not; `false` is accepted by every model. */

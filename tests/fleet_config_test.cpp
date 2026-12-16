@@ -461,6 +461,16 @@ TEST(request_defaults_are_checked_and_carried_as_json) {
     CHECK(refused(m + "{loras: [{weight: 1}]}}\n"));
     CHECK(refused(m + "{loras: [{name: a, strength: 1}]}}\n"));
     CHECK(refused(m + "[4]}\n"));
+    CHECK(refused(m + "{recommended_steps: [8, 4]}}\n"));
+    CHECK(refused(m + "{recommended_steps: [4]}}\n"));
+    CHECK(refused(m + "{recommended_steps: [0, 4]}}\n"));
+    CHECK(refused(m + "{recommended_guidance: [1, 200]}}\n"));
+
+    fleet::FleetConfig r;
+    CHECK_EQ(yload("models:\n  q: {model: /m/q.rad, request-defaults: {recommended_steps: [4, 8], "
+                   "recommended_guidance: [1, 1.5]}}\n", &r), RAD_OK);
+    CHECK_EQ(r.models[0].request_defaults,
+             "{\"recommended_steps\":[4,8],\"recommended_guidance\":[1.0,1.5]}");
     CHECK(refused("defaults: {request-defaults: {num_inference_steps: 4}}\nmodels:\n  q: {model: /m/q.rad}\n"));
 }
 

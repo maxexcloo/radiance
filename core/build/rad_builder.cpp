@@ -2502,6 +2502,24 @@ int Builder::drafter_shared_kv(int pos_offset) {
     return RAD_OK;
 }
 
+int Builder::gen_recommend(int64_t min_steps, int64_t max_steps, double min_cfg, double max_cfg) {
+    if (finished_) { err(RAD_E_STATE, "gen_recommend after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_generator() && !prog_.is_video_generator()) {
+        err(RAD_E_STATE, "gen_recommend before an image or video generator is declared");
+        return RAD_E_STATE;
+    }
+    const bool unguided = min_cfg < 0 && max_cfg < 0;
+    if (min_steps < 1 || max_steps < min_steps ||
+        !(unguided || (min_cfg >= 0 && max_cfg >= min_cfg && std::isfinite(max_cfg)))) {
+        err(RAD_E_INVAL, "gen_recommend: steps %lld..%lld and guidance %g..%g are not ranges",
+            (long long)min_steps, (long long)max_steps, min_cfg, max_cfg);
+        return RAD_E_INVAL;
+    }
+    prog_.gen_recommended = { min_steps, max_steps, unguided ? -1.0 : min_cfg,
+                              unguided ? -1.0 : max_cfg };
+    return RAD_OK;
+}
+
 int Builder::lora_root(const char* native, const char* spellings) {
     if (finished_) {
         err(RAD_E_STATE, "lora_root after declare finished");
@@ -3369,6 +3387,12 @@ int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d) {
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_video_generator(d);
+}
+
+int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,
+                      double max_cfg) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->gen_recommend(min_steps, max_steps, min_cfg, max_cfg);
 }
 
 int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d) {

@@ -442,12 +442,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
      * (RAD_GEN_COND_REBALANCE_PRESET). `false` is accepted everywhere. */
     if (body.contains("rebalance") && !body["rebalance"].is_null()) {
         const json& rb = body["rebalance"];
-        static const char* const kPresets[] = { "legacy", "balanced", "detail", "subtle" };
         bool ok = rb.is_boolean();
         if (ok) r.rebalance = rb.get<bool>() ? RAD_GEN_COND_REBALANCE : 0;
         else if (rb.is_string())
-            for (int i = 0; i < 4; ++i)
-                if (rb.get<std::string>() == kPresets[i]) {
+            for (int i = 0; i < (int)std::size(kRebalancePresets); ++i)
+                if (rb.get<std::string>() == kRebalancePresets[i]) {
                     r.rebalance = RAD_GEN_COND_REBALANCE | (i << RAD_GEN_COND_REBALANCE_PRESET_SHIFT);
                     ok = true;
                 }

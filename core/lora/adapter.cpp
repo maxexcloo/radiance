@@ -397,6 +397,29 @@ const char* AdapterFile::kind_name() const {
 }
 
 /* ================================================================== deltas */
+int64_t rank_bound(const FileModule& m) {
+    /* A tensor as the matrix as_matrix reads: its first axis by the rest. */
+    auto rows = [](const StTensor* t) { return t && !t->shape.empty() ? t->shape[0] : (int64_t)0; };
+    auto cols = [](const StTensor* t) {
+        if (!t || t->shape.size() < 2) return (int64_t)0;
+        int64_t n = 1;
+        for (size_t i = 1; i < t->shape.size(); ++i) n *= t->shape[i];
+        return n;
+    };
+    switch (m.kind) {
+    case FileModule::LORA: return rows(m.t[0]);
+    case FileModule::LOHA: return cols(m.t[0]) * cols(m.t[2]);
+    case FileModule::LOKR: {
+        const int64_t a = m.t[0] ? rows(m.t[0]) : rows(m.t[1]), b = m.t[0] ? cols(m.t[0]) : cols(m.t[2]);
+        const int64_t c = m.t[3] ? rows(m.t[3]) : rows(m.t[4]), e = m.t[3] ? cols(m.t[3]) : cols(m.t[5]);
+        const int64_t r2 = m.t[3] ? 0 : cols(m.t[4]);
+        return std::min(a, b) * (r2 ? r2 : std::min(c, e));
+    }
+    case FileModule::FULL: return std::min(rows(m.t[0]), cols(m.t[0]));
+    }
+    return 0;
+}
+
 int module_delta(const FileModule& m, double w, Delta* out, std::string* err) {
     *out = Delta{};
     double alpha = 0.0;

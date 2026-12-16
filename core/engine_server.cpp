@@ -1121,6 +1121,7 @@ int Engine::run_server() {
         in.fixed_steps = (int64_t)pg.gen_str.sigmas.size();
         in.default_cfg = gd.default_cfg;
         in.cfg_original = gd.cfg_original != 0;
+        in.recommended = pg.gen_recommended;
         in.has_default_negative = pg.gen_str.has_default_negative;
         in.default_negative = pg.gen_str.default_negative;
         in.min_tokens = gd.min_tokens;
@@ -1319,6 +1320,7 @@ int Engine::run_server() {
         in.shift_audio = vd.shift_audio;
         in.upscale_max = vd.upscale_max;
         in.upscale_refine = vd.upscale_refine;
+        in.recommended = pg.gen_recommended;
         in.step_evals = vd.sched_kind != 0;
         in.unipc_only = vd.sched_kind == RAD_VIDEO_SCHEDULE_UNIPC;
         in.guidance_cfg_only = vd.guidance == RAD_VIDEO_GUIDANCE_CFG;

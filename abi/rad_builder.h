@@ -1887,6 +1887,16 @@ typedef struct RadVideoGenDecl {
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d);
 
+/* The step and guidance ranges the model's authors recommend for the image or video generator
+ * this program declares, which its card states (image_recommended_steps and
+ * image_recommended_guidance, or the video_ pair) for a client to offer: `min_steps` to
+ * `max_steps` denoising steps, and guidance in the card's terms from `min_cfg` to `max_cfg`, both
+ * negative to state none (a model that runs unguided). A request may still name anything the
+ * model takes. Optional, after the generator's declaration. Additive export; RAD_ABI_VERSION does
+ * not move. */
+int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,
+                      double max_cfg);
+
 /* ================================================================== the shape generator */
 /* A program that makes a 3-D shape from one picture: an image encoder reads the picture, a
  * denoiser steps a set of latent rows by flow matching, guided against an unconditioned branch,

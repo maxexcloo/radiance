@@ -653,6 +653,11 @@ struct SpeechFormat {
  * and sizes, and its request queue. The server turns an OpenAI images request into a gen::Request
  * (prompt rendered and tokenised, reference pictures resized for both of the model's readers) and
  * reads the pictures back off its ticket. */
+/* The presets `rebalance` names beside true and false, in the order of RadGenBatch::cond_opts'
+ * RAD_GEN_COND_REBALANCE_PRESET row: "legacy" is the plugin's default gains, the rest need a model
+ * that declares presets. */
+inline constexpr const char* kRebalancePresets[] = { "legacy", "balanced", "detail", "subtle" };
+
 struct ImageGenInfo {
     std::string name, tmpl_text, tmpl_edit, tmpl_image, tmpl_image_sep, drop_prefix,
                 drop_prefix_edit, tmpl_transparent;
@@ -706,6 +711,8 @@ struct ImageGenInfo {
     int32_t  chunk_tokens = 0, chunk_bos = 0, chunk_eos = 0, chunk_pad = 0;
     /* The conditioning options a request may ask for (RadGeneratorDecl::cond_opts, RAD_GEN_COND_*). */
     uint32_t cond_opts = 0;
+    /* The ranges the model's authors recommend (rad_gen_recommend). */
+    Program::GenRecommended recommended;
 
     /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
     int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
@@ -795,6 +802,8 @@ struct VideoGenInfo {
     /* A latent upscaler: the largest factor (0: none) and the full-size evaluations by default. */
     double  upscale_max = 0.0;
     int64_t upscale_refine = 0;
+    /* The ranges the model's authors recommend (rad_gen_recommend). */
+    Program::GenRecommended recommended;
     /* Reference conditioning (RadVideoGenDecl): the reference pictures, videos and soundtracks a
      * request may carry (a video's own soundtrack counts with the video), and the encoders' bounds
      * the server fits media to; `max_enc_side` 0 means no video encoder, so no keyframes either. */
