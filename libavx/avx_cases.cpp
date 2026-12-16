@@ -1102,6 +1102,11 @@ std::vector<Case> build_cases() {
                                  HI("stride", v.stride), HS("pad", v.pad), HI("up", v.up),
                                  HS("dtype", dt) });
         }
+        /* U^2-Net's pools: 2 x 2 at stride 2, at its channel counts. */
+        for (int64_t cin : { 16, 64 })
+            for (int64_t M : { 1, 40, 400 })
+                add("max_pool_nhwc", { HI("M", M), HI("cin", cin), HI("k", 2), HI("stride", 2),
+                                       HS("dtype", dt) });
         for (int ft : { 1, 2 }) {
             add("d2s_add",     { HI("M", 64), HI("cin", 24), HI("cout", 24), HI("ft", ft),
                                  HS("dtype", dt) });
