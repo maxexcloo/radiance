@@ -225,7 +225,8 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `kd_step` | `M`(range) `n` `stride` `pred` `dtype` | `out`, `sigma`, `sigma_next`, `sigma_prev`, `cfg`, `pair`, `lane`, `flags`, `seed`, `sampler`, `step`, `cu_seqlens`, `state`:inout, `hist`:inout, `preview`:inout? |
 | `chan_affine` | `M`(range) `n` `mul` `add` `mode` `dtype` `round`/opt | `x` → `y` |
 | `conv2d_nhwc` | `M`(range) `cin` `cout` `k` `stride` `pad` `up` `dtype` | `x`, `w`w, `b`w → `y` |
-| `im2col_nhwc` | `M`(range) `cin` `k` `stride` `pad` `up` `dtype` | `x` → `y` |
+| `im2col_nhwc` | `M`(range) `cin` `k` `stride` `pad` `up` `dtype` `dil`/opt | `x` → `y` |
+| `max_pool_nhwc` | `M`(range) `cin` `k` `stride` `dtype` | `x` → `y` (torch's ceil-mode max pool, no padding) |
 | `pixel_unshuffle` | `M`(range) `C` `r` `dtype` | `x` → `y` |
 | `pixel_shuffle` | `M`(range) `C` `r` `dtype` | `x`, `res`? → `y` |
 | `conv2d_dw` | `M`(range) `n` `width` `k` `act` `dtype` | `x`, `w`w, `b`w?, `g`? → `y` (depthwise k x k over row-held pixels, then act and gate) |

@@ -826,6 +826,8 @@ SIMPLE("ref_conv2d_nhwc", "conv2d_nhwc", "elem", "an image convolution, channels
        DT_FLOAT, ref_conv2d_nhwc),
 SIMPLE("ref_im2col_nhwc", "im2col_nhwc", "elem", "a convolution's receptive fields as rows",
        DT_FLOAT, ref_im2col_nhwc),
+SIMPLE("ref_max_pool_nhwc", "max_pool_nhwc", "elem", "an image's k x k window maxima, ceil mode",
+       DT_FLOAT, ref_max_pool_nhwc),
 SIMPLE("ref_l2norm_chan", "l2norm_chan", "norm", "unit-L2 channel norm, scaled, optional silu",
        DT_FLOAT, ref_l2norm_chan),
 SIMPLE("ref_d2s_add", "d2s_add", "elem", "an upsampling shortcut added in", DT_FLOAT,

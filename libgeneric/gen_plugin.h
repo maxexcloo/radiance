@@ -382,6 +382,7 @@ int gen_rad_patch_fold(const RadArgs* a, RadStream s);
 int gen_rad_flow_renoise(const RadArgs* a, RadStream s);
 int gen_rad_cond_aug(const RadArgs* a, RadStream s);
 int gen_rad_add_scaled(const RadArgs* a, RadStream s);
+int gen_rad_max_pool_nhwc(const RadArgs* a, RadStream s);
 int gen_rad_pixel_unshuffle(const RadArgs* a, RadStream s);
 int gen_rad_pixel_shuffle(const RadArgs* a, RadStream s);
 int gen_rad_pool_rows_wide(const RadArgs* a, RadStream s);

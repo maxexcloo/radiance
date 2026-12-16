@@ -2736,6 +2736,8 @@ TEST(op_vocabulary) {
         "attn_xca_apply", "gate_mix",
         /* SeedVR2's colour fix (arch/seedvr2). */
         "wavelet_blur",
+        /* U^2-Net's pooling (arch/u2net). */
+        "max_pool_nhwc",
         /* The music generator's (arch/minimaxmusic3): the codec's convolutions and activation, the
          * guided frame sampler and the frame embeddings, the window states of the latent
          * denoiser, and the index helpers that feed them. */
@@ -10560,6 +10562,44 @@ TEST(im2col_nhwc_times_the_weight_is_the_convolution) {
     CHECK_EQ(run("im2col_nhwc", a), RAD_E_SHAPE);
 }
 
+/* im2col_nhwc at a dilation: the taps `dil` apart, the padding dil * (k / 2) a side, so the output
+ * keeps the input's size. */
+TEST(im2col_nhwc_dilates_its_taps) {
+    T x(RAD_F32, {5, 5});
+    std::vector<float> xv(25);
+    for (int i = 0; i < 25; ++i) xv[(size_t)i] = (float)(i + 1);
+    x.f(xv);
+    T u(RAD_F32, {25, 9});
+    CHECK_OK(run("im2col_nhwc", A().t(x).t(u).i("M", 25).i("cin", 1).i("k", 3).i("stride", 1)
+                                     .s("pad", "same").i("up", 1).i("dil", 2).s("dtype", "f32")));
+    /* The centre pixel (2, 2): rows 0, 2, 4 and columns 0, 2, 4. */
+    const float centre[9] = { 1, 3, 5, 11, 13, 15, 21, 23, 25 };
+    for (int t = 0; t < 9; ++t) CHECK_EQ(u.at(12 * 9 + t), centre[t]);
+    /* Pixel (0, 1): the row above and column -1 fall outside. */
+    const float edge[9] = { 0, 0, 0, 0, 2, 4, 0, 12, 14 };
+    for (int t = 0; t < 9; ++t) CHECK_EQ(u.at(1 * 9 + t), edge[t]);
+}
+
+/* max_pool_nhwc: 2 x 2 windows at stride 2 in ceil mode, so an odd side's last window is clipped
+ * to the one row or column left; each channel its own maximum. */
+TEST(max_pool_nhwc_takes_ceil_mode_window_maxima) {
+    T x(RAD_F32, {3, 3 * 2});
+    std::vector<float> xv(18);
+    for (int p = 0; p < 9; ++p) {
+        xv[(size_t)(2 * p)] = (float)p;
+        xv[(size_t)(2 * p + 1)] = (float)(-p);
+    }
+    x.f(xv);
+    T y(RAD_F32, {4, 2});
+    CHECK_OK(run("max_pool_nhwc", A().t(x).t(y).i("M", 4).i("cin", 2).i("k", 2).i("stride", 2)
+                                       .s("dtype", "f32")));
+    const float want[8] = { 4, 0, 5, -2, 7, -6, 8, -8 };
+    for (int i = 0; i < 8; ++i) CHECK_EQ(y.at(i), want[i]);
+    T short_y(RAD_F32, {3, 2});
+    CHECK_EQ(run("max_pool_nhwc", A().t(x).t(short_y).i("M", 3).i("cin", 2).i("k", 2)
+                                       .i("stride", 2).s("dtype", "f32")), RAD_E_SHAPE);
+}
+
 /* l2norm_chan: each pixel to unit L2, times sqrt(n), times gamma, then the optional silu; an
  * all-zero pixel stays zero (the 1e-12 floor). */
 TEST(l2norm_chan_normalises_each_pixel) {
@@ -14544,6 +14584,10 @@ std::vector<Geo> geometries() {
                                   .s("pad", "same").i("up", 1).s("dtype", "bf16")),
         G("im2col_nhwc", "M", 16, a.i("M", R).i("cin", 2).i("k", 3).i("stride", 1)
                                   .s("pad", "same").i("up", 1).s("dtype", "bf16")),
+        G("im2col_nhwc", "M", 16, a.i("M", R).i("cin", 2).i("k", 3).i("stride", 1)
+                                  .s("pad", "same").i("up", 1).i("dil", 2).s("dtype", "bf16")),
+        G("max_pool_nhwc", "M", 16, a.i("M", R).i("cin", 3).i("k", 2).i("stride", 2)
+                                    .s("dtype", "bf16")),
         G("l2norm_chan", "M", 3, a.i("M", R).i("n", 8).s("act", "silu").s("dtype", "f32")),
         G("d2s_add", "M", 16, a.i("M", R).i("cin", 4).i("cout", 2).i("ft", 1).s("dtype", "bf16")),
         G("s2d_avg_add", "M", 16, a.i("M", R).i("cin", 2).i("cout", 4).i("ft", 1).s("dtype", "bf16")),
