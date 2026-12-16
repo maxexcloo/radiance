@@ -1280,9 +1280,13 @@ int Engine::run_server() {
             o.model_id = in.name;
             decide("--served-model-name", o.model_id, "an image filter: its own name");
         }
-        RAD_INFO("filter: '%s', a picture to %dx its size in tiles of %d pixels (%d of halo), up "
-                 "to %lld pixels", in.name.c_str(), (int)in.scale, (int)in.tile, (int)in.halo,
-                 (long long)in.max_pixels);
+        if (in.mask())
+            RAD_INFO("filter: '%s', a picture's subject masked at %dx%d, up to %lld pixels",
+                     in.name.c_str(), (int)in.tile, (int)in.tile, (long long)in.max_pixels);
+        else
+            RAD_INFO("filter: '%s', a picture to %dx its size in tiles of %d pixels (%d of halo), "
+                     "up to %lld pixels", in.name.c_str(), (int)in.scale, (int)in.tile,
+                     (int)in.halo, (long long)in.max_pixels);
     }
     struct VideoBridge final : server::IVideoGen {
         gen::VideoDriver*    drv = nullptr;
@@ -1477,6 +1481,9 @@ int Engine::run_server() {
     else if (vid_gen_)
         RAD_INFO("model %s serves  (/v1/videos; completions and chat are 501%s)",
                  cfg_.served_model_name.c_str(), keyed);
+    else if (flt_gen_ && flt_gen_->info().mask())
+        RAD_INFO("model %s serves  (/v1/images/mask, one picture's subject masked; completions "
+                 "and chat are 501%s)", cfg_.served_model_name.c_str(), keyed);
     else if (flt_gen_ || restoration_)
         RAD_INFO("model %s serves  (/v1/images/edits, one picture upscaled; completions and chat "
                  "are 501%s)", cfg_.served_model_name.c_str(), keyed);

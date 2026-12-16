@@ -4476,6 +4476,251 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     CHECK(has(s5.log, "1 entries the container lacks"));
 }
 
+/* ================================================================== subject masks */
+
+namespace {
+
+/* A feature map in double, channels innermost. */
+struct Map {
+    int64_t h = 0, w = 0, c = 0;
+    std::vector<double> v;
+    Map() = default;
+    Map(int64_t h_, int64_t w_, int64_t c_) : h(h_), w(w_), c(c_), v((size_t)(h_ * w_ * c_)) {}
+    double& at(int64_t y, int64_t x, int64_t ch) { return v[(size_t)((y * w + x) * c + ch)]; }
+    double at(int64_t y, int64_t x, int64_t ch) const { return v[(size_t)((y * w + x) * c + ch)]; }
+};
+
+/* A tiny U^2-Net in u2netp's layout (8 middle and 16 output channels a stage) and its forward in
+ * double as xuebinqin/U-2-Net's u2net.py runs it, BatchNorm unfolded. */
+struct TinyU2Net {
+    std::vector<tiny::Tensor> ts;
+    std::map<std::string, std::vector<double>> w;
+    tiny::Rng r{ 11 };
+    static constexpr int64_t kMid = 8, kOut = 16;
+
+    void put(const std::string& n, std::vector<int64_t> shape, float amp, float center = 0.0f) {
+        tiny::Tensor t = tiny::noise(n, std::move(shape), r, amp, center, "F32");
+        std::vector<double>& d = w[n];
+        for (int64_t i = 0; i < tiny::numel(t.shape); ++i)
+            d.push_back(rad_load_f32(t.bytes.data(), RAD_F32, i));
+        ts.push_back(std::move(t));
+    }
+    void conv_w(const std::string& p, int64_t in, int64_t out, int64_t k) {
+        put(p + ".weight", { out, in, k, k }, std::sqrt(6.0f / (float)(in * k * k)));
+        put(p + ".bias", { out }, 0.1f);
+    }
+    void rebn_w(const std::string& p, int64_t in, int64_t out) {
+        conv_w(p + ".conv_s1", in, out, 3);
+        put(p + ".bn_s1.weight", { out }, 0.2f, 1.0f);
+        put(p + ".bn_s1.bias", { out }, 0.1f);
+        put(p + ".bn_s1.running_mean", { out }, 0.1f);
+        put(p + ".bn_s1.running_var", { out }, 0.3f, 1.0f);
+    }
+    void rsu_w(const std::string& s, int depth, int64_t in) {
+        rebn_w(s + ".rebnconvin", in, kOut);
+        rebn_w(s + ".rebnconv1", kOut, kMid);
+        for (int k = 2; k <= depth; ++k) rebn_w(s + ".rebnconv" + std::to_string(k), kMid, kMid);
+        for (int k = depth - 1; k >= 1; --k)
+            rebn_w(s + ".rebnconv" + std::to_string(k) + "d", 2 * kMid, k == 1 ? kOut : kMid);
+    }
+    TinyU2Net() {
+        const int depth[6] = { 7, 6, 5, 4, 4, 4 };
+        for (int i = 0; i < 6; ++i)
+            rsu_w("stage" + std::to_string(i + 1), depth[i], i == 0 ? 3 : kOut);
+        for (int i = 4; i >= 0; --i)
+            rsu_w("stage" + std::to_string(i + 1) + "d", depth[i], 2 * kOut);
+        for (int i = 1; i <= 6; ++i) conv_w("side" + std::to_string(i), kOut, 1, 3);
+        conv_w("outconv", 6, 1, 1);
+    }
+
+    Map conv(const Map& x, const std::string& p, int64_t k, int64_t dil) const {
+        const std::vector<double>& W = w.at(p + ".weight");
+        const std::vector<double>& B = w.at(p + ".bias");
+        const int64_t co = (int64_t)B.size(), pad = dil * (k / 2);
+        Map y(x.h, x.w, co);
+        for (int64_t oy = 0; oy < x.h; ++oy)
+            for (int64_t ox = 0; ox < x.w; ++ox)
+                for (int64_t o = 0; o < co; ++o) {
+                    double acc = B[(size_t)o];
+                    for (int64_t ci = 0; ci < x.c; ++ci)
+                        for (int64_t i = 0; i < k; ++i)
+                            for (int64_t j = 0; j < k; ++j) {
+                                const int64_t iy = oy + i * dil - pad, ix = ox + j * dil - pad;
+                                if (iy < 0 || iy >= x.h || ix < 0 || ix >= x.w) continue;
+                                acc += W[(size_t)(((o * x.c + ci) * k + i) * k + j)] *
+                                       x.at(iy, ix, ci);
+                            }
+                    y.at(oy, ox, o) = acc;
+                }
+        return y;
+    }
+    Map rebn(const Map& x, const std::string& p, int64_t dil) const {
+        Map y = conv(x, p + ".conv_s1", 3, dil);
+        const auto &g = w.at(p + ".bn_s1.weight"), &b = w.at(p + ".bn_s1.bias");
+        const auto &mu = w.at(p + ".bn_s1.running_mean"), &var = w.at(p + ".bn_s1.running_var");
+        for (size_t i = 0; i < y.v.size(); ++i) {
+            const size_t c = i % (size_t)y.c;
+            y.v[i] = std::max(0.0, (y.v[i] - mu[c]) / std::sqrt(var[c] + 1e-5) * g[c] + b[c]);
+        }
+        return y;
+    }
+    static Map pool(const Map& x) {
+        Map y((x.h + 1) / 2, (x.w + 1) / 2, x.c);
+        for (int64_t oy = 0; oy < y.h; ++oy)
+            for (int64_t ox = 0; ox < y.w; ++ox)
+                for (int64_t c = 0; c < x.c; ++c) {
+                    double m = -INFINITY;
+                    for (int64_t iy = 2 * oy; iy < std::min(2 * oy + 2, x.h); ++iy)
+                        for (int64_t ix = 2 * ox; ix < std::min(2 * ox + 2, x.w); ++ix)
+                            m = std::max(m, x.at(iy, ix, c));
+                    y.at(oy, ox, c) = m;
+                }
+        return y;
+    }
+    /* torch's bilinear at a size, align_corners False. */
+    static Map up(const Map& x, int64_t H, int64_t W) {
+        Map y(H, W, x.c);
+        auto src = [](int64_t i, int64_t in, int64_t out, int64_t* i0, int64_t* i1, double* f) {
+            const double s = std::max(((double)i + 0.5) * (double)in / (double)out - 0.5, 0.0);
+            *i0 = std::min((int64_t)s, in - 1);
+            *i1 = std::min(*i0 + 1, in - 1);
+            *f = s - (double)*i0;
+        };
+        for (int64_t oy = 0; oy < H; ++oy)
+            for (int64_t ox = 0; ox < W; ++ox) {
+                int64_t y0, y1, x0, x1;
+                double fy, fx;
+                src(oy, x.h, H, &y0, &y1, &fy);
+                src(ox, x.w, W, &x0, &x1, &fx);
+                for (int64_t c = 0; c < x.c; ++c)
+                    y.at(oy, ox, c) = (1 - fy) * ((1 - fx) * x.at(y0, x0, c) + fx * x.at(y0, x1, c)) +
+                                      fy * ((1 - fx) * x.at(y1, x0, c) + fx * x.at(y1, x1, c));
+            }
+        return y;
+    }
+    static Map cat(const Map& a, const Map& b) {
+        Map y(a.h, a.w, a.c + b.c);
+        for (int64_t p = 0; p < a.h * a.w; ++p) {
+            for (int64_t c = 0; c < a.c; ++c) y.v[(size_t)(p * y.c + c)] = a.v[(size_t)(p * a.c + c)];
+            for (int64_t c = 0; c < b.c; ++c)
+                y.v[(size_t)(p * y.c + a.c + c)] = b.v[(size_t)(p * b.c + c)];
+        }
+        return y;
+    }
+    Map rsu(const std::string& s, int depth, const Map& x) const {
+        const bool flat = depth == 4 && (s == "stage5" || s == "stage6" || s == "stage5d");
+        const Map hxin = rebn(x, s + ".rebnconvin", 1);
+        std::vector<Map> hx((size_t)depth + 1);
+        hx[1] = rebn(hxin, s + ".rebnconv1", 1);
+        for (int k = 2; k < depth; ++k)
+            hx[(size_t)k] = rebn(flat ? hx[(size_t)k - 1] : pool(hx[(size_t)k - 1]),
+                                 s + ".rebnconv" + std::to_string(k), flat ? 1 << (k - 1) : 1);
+        hx[(size_t)depth] = rebn(hx[(size_t)depth - 1], s + ".rebnconv" + std::to_string(depth),
+                                 flat ? 1 << (depth - 1) : 2);
+        Map d = hx[(size_t)depth];
+        for (int k = depth - 1; k >= 1; --k) {
+            d = rebn(cat(d, hx[(size_t)k]), s + ".rebnconv" + std::to_string(k) + "d",
+                     flat ? 1 << (k - 1) : 1);
+            if (k > 1 && !flat) d = up(d, hx[(size_t)k - 1].h, hx[(size_t)k - 1].w);
+        }
+        for (size_t i = 0; i < d.v.size(); ++i) d.v[i] += hxin.v[i];
+        return d;
+    }
+    /* sigmoid(d0) of an RGB picture in [0, 1], normalised as the reference's loader does. */
+    Map forward(const Map& rgb) const {
+        const double mean[3] = { 0.485, 0.456, 0.406 }, sd[3] = { 0.229, 0.224, 0.225 };
+        Map x = rgb;
+        for (size_t i = 0; i < x.v.size(); ++i) x.v[i] = (x.v[i] - mean[i % 3]) / sd[i % 3];
+        const int depth[6] = { 7, 6, 5, 4, 4, 4 };
+        std::vector<Map> hx(6);
+        for (int i = 0; i < 6; ++i)
+            hx[(size_t)i] = rsu("stage" + std::to_string(i + 1), depth[i],
+                                i == 0 ? x : pool(hx[(size_t)i - 1]));
+        std::vector<Map> hd(6);
+        hd[5] = hx[5];
+        for (int i = 4; i >= 0; --i)
+            hd[(size_t)i] = rsu("stage" + std::to_string(i + 1) + "d", depth[i],
+                                cat(up(hd[(size_t)i + 1], hx[(size_t)i].h, hx[(size_t)i].w),
+                                    hx[(size_t)i]));
+        Map sides;
+        for (int i = 0; i < 6; ++i) {
+            Map d = conv(hd[(size_t)i], "side" + std::to_string(i + 1), 3, 1);
+            if (i) d = up(d, x.h, x.w);
+            sides = i ? cat(sides, d) : d;
+        }
+        Map d0 = conv(sides, "outconv", 1, 1);
+        for (double& v : d0.v) v = 1.0 / (1.0 + std::exp(-v));
+        return d0;
+    }
+};
+
+}  /* namespace */
+
+/* A U^2-Net checkpoint through rad-convert's importer (BatchNorm folded) and the bf16 recipe, then
+ * /v1/images/mask on libref: the mask is the reference forward's, stretched to 0..255 as the core
+ * stretches it, within bf16's rounding over the network's ~80 convolutions. The picture is the
+ * network's side, so the core's resizes are the identity. */
+TEST(a_subject_mask_is_what_u2net_computes) {
+    tiny::TempDir dir("e2e_u2net", std::getenv("RAD_E2E_KEEP") != nullptr);
+    REQUIRE(dir.ok());
+    const TinyU2Net net;
+    const std::string st = dir / "u2netp.safetensors", rad = dir / "u2netp.rad";
+    REQUIRE(tiny::write_safetensors(st, net.ts));
+    std::string log;
+    const int rc = tiny::run({ RAD_E2E_CONVERT, st, "--recipe", RAD_E2E_RECIPES "/u2net-bf16.recipe",
+                               "--set", "u2net.side=64", "-o", rad },
+                             engine_env(), &log);
+    if (rc != 0) fprintf(stderr, "    rad-convert exited %d:\n%s\n", rc, tail(log).c_str());
+    REQUIRE_EQ(rc, 0);
+
+    constexpr int64_t S = 64;
+    std::vector<uint8_t> rgb((size_t)(S * S * 3)), png;
+    for (int64_t y = 0; y < S; ++y)
+        for (int64_t x = 0; x < S; ++x) {
+            const bool inside = (x - 30) * (x - 30) + (y - 34) * (y - 34) < 18 * 18;
+            for (int64_t c = 0; c < 3; ++c)
+                rgb[(size_t)((y * S + x) * 3 + c)] =
+                    (uint8_t)(inside ? 200 - 40 * c + (x + y) % 16 : 30 + 20 * c + (x * y) % 23);
+        }
+    std::string why;
+    REQUIRE_EQ(rad::mm::encode_image(rgb.data(), S, S, 3, "png", 0, &png, &why), RAD_OK);
+
+    Server s;
+    REQUIRE(s.start(rad, {}, device_env(2048)));
+    int status = 0;
+    const json r = post(s.port, "/v1/images/mask",
+                        { { "image", "data:image/png;base64," +
+                                         rad::server::base64_encode(png.data(), png.size()) } },
+                        &status, &why);
+    s.stop();
+    if (status != 200) fprintf(stderr, "    status %d %s\n%s\n", status, why.c_str(),
+                               tail(s.output(), 20).c_str());
+    REQUIRE_EQ(status, 200);
+    std::vector<uint8_t> bytes;
+    REQUIRE(rad::server::base64_decode(r["data"][0].value("b64_json", std::string()), &bytes));
+    rad::mm::FrameRGBA got;
+    REQUIRE_EQ(rad::mm::decode_image_rgba(bytes.data(), bytes.size(), 1 << 20, &got, &why), RAD_OK);
+    REQUIRE_EQ(got.w, (int)S);
+    REQUIRE_EQ(got.h, (int)S);
+
+    Map in(S, S, 3);
+    for (size_t i = 0; i < in.v.size(); ++i) in.v[i] = rgb[i] / 255.0;
+    const Map want = net.forward(in);
+    const auto [lo, hi] = std::minmax_element(want.v.begin(), want.v.end());
+    REQUIRE(*hi > *lo);
+    double sum = 0, worst = 0;
+    for (int64_t i = 0; i < S * S; ++i) {
+        const double e = std::fabs(got.rgba[(size_t)i * 4] -
+                                   255.0 * (want.v[(size_t)i] - *lo) / (*hi - *lo));
+        sum += e;
+        worst = std::max(worst, e);
+    }
+    fprintf(stderr, "    mask: mean |error| %.3f, worst %.1f (of 255); reference sigmoid %.4f..%.4f\n",
+            sum / (double)(S * S), worst, *lo, *hi);
+    CHECK(sum / (double)(S * S) < 1.0);
+    CHECK(worst < 16.0);
+}
+
 /* ================================================================== E2E streaming, cancel, TP4, corrupt load */
 
 /* Real end-to-end SSE streaming (`stream: true`) against a live radiance subprocess with

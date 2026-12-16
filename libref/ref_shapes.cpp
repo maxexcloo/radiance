@@ -2988,17 +2988,18 @@ static int64_t cols_for(int64_t M, int64_t mult) {
 
 static bool nhwc_geom(const RadParam* p, int n_p, int64_t* cin, int64_t* k, int64_t* Ho,
                       int64_t* Wo, int64_t* Hi, int64_t* Wi) {
-    const int64_t M = G("M"), stride = GD("stride", 1), up = GD("up", 1);
+    const int64_t M = G("M"), stride = GD("stride", 1), up = GD("up", 1), dil = GD("dil", 1);
     *cin = G("cin"); *k = G("k");
     const char* pad = gs(p, n_p, "pad");
-    if (M <= 0 || *cin <= 0 || *k <= 0 || stride <= 0 || up <= 0) return false;
-    const int64_t pads = (pad && !std::strcmp(pad, "down")) ? 1 : 2 * (*k / 2);
+    if (M <= 0 || *cin <= 0 || *k <= 0 || stride <= 0 || up <= 0 || dil <= 0) return false;
+    const int64_t ke = dil * (*k - 1) + 1;
+    const int64_t pads = (pad && !std::strcmp(pad, "down")) ? 1 : 2 * dil * (*k / 2);
     *Wo = cols_for(M, 1);
     *Ho = *Wo ? M / *Wo : 0;
     if (!*Wo) return false;
-    const int64_t Hv = (*Ho - 1) * stride + *k - pads, Wv = (*Wo - 1) * stride + *k - pads;
+    const int64_t Hv = (*Ho - 1) * stride + ke - pads, Wv = (*Wo - 1) * stride + ke - pads;
     if (Hv <= 0 || Wv <= 0 || Hv % up || Wv % up ||
-        (Hv + pads - *k) / stride + 1 != *Ho || (Wv + pads - *k) / stride + 1 != *Wo)
+        (Hv + pads - ke) / stride + 1 != *Ho || (Wv + pads - ke) / stride + 1 != *Wo)
         return false;
     *Hi = Hv / up; *Wi = Wv / up;
     return true;
@@ -3021,6 +3022,17 @@ SHAPE_FN(im2col_nhwc) {
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { Hi, Wi * cin }).t(D, { Ho * Wo, cin * k * k })
         .finish("im2col_nhwc", operand, out);
+}
+
+/* M output pixels, eight a row where M allows, from the input whose ceil-mode windows give them. */
+SHAPE_FN(max_pool_nhwc) {
+    const int64_t M = G("M"), cin = G("cin"), k = G("k"), st = G("stride");
+    if (M <= 0 || cin <= 0 || k <= 0 || st <= 0) return RAD_E_UNSUPPORTED;
+    const int64_t Wo = cols_for(M, 1), Ho = Wo ? M / Wo : 0;
+    if (!Wo) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { (Ho - 1) * st + k, ((Wo - 1) * st + k) * cin }).t(D, { M, cin })
+        .finish("max_pool_nhwc", operand, out);
 }
 
 SHAPE_FN(d2s_add) {

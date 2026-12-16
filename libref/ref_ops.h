@@ -332,6 +332,7 @@ REF_OP_DECL(ref_sub_i32);
 REF_OP_DECL(ref_chan_affine);
 REF_OP_DECL(ref_conv2d_nhwc);
 REF_OP_DECL(ref_im2col_nhwc);
+REF_OP_DECL(ref_max_pool_nhwc);
 REF_OP_DECL(ref_l2norm_chan);
 REF_OP_DECL(ref_d2s_add);
 REF_OP_DECL(ref_s2d_avg_add);

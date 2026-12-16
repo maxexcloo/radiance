@@ -846,6 +846,7 @@
 { "RadImageFilterDecl", "overlap", 48, 4 },
 { "RadImageFilterDecl", "levels", 52, 4 },
 { "RadImageFilterDecl", "default_level", 56, 4 },
+{ "RadImageFilterDecl", "output", 60, 4 },
 { "RadShapeGenBatch", "", 0, 112 },
 { "RadShapeGenBatch", "lane", 0, 4 },
 { "RadShapeGenBatch", "patches", 8, 8 },

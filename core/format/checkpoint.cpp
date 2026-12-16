@@ -2410,6 +2410,147 @@ int Checkpoint::open_dat(bool torch) {
     return RAD_OK;
 }
 
+/* U^2-Net (xuebinqin/U-2-Net's u2net.pth, u2netp.pth and their retrainings) as one torch.save or
+ * safetensors file, the module names kept under u2net. Every REBNCONV's BatchNorm is folded into its
+ * convolution here, in f32 (u2net.<stage>.<rebnconv>.weight [out, in * 9] and .bias); side1..6
+ * and outconv are kept as they are, flattened the same way. A `module.` prefix (a DataParallel
+ * save) is dropped. The stages' middle and output channels go to u2net.<stage>.mid / .out, and
+ * u2net.side, the side the picture is resized to, is 320 as the model was trained (--set
+ * u2net.side=N to change it). */
+static bool u2net_names(const std::vector<std::string>& names) {
+    bool a = false, b = false;
+    for (std::string n : names) {
+        if (n.starts_with("module.")) n = n.substr(7);
+        a = a || n == "stage1.rebnconvin.conv_s1.weight";
+        b = b || n == "outconv.weight";
+    }
+    return a && b;
+}
+
+int Checkpoint::open_u2net(bool torch) {
+    RAD_TRY(load_single_file(torch));
+    std::unordered_map<std::string, const SrcTensor*> src;
+    for (const SrcTensor& t : tensors_)
+        src[t.name.starts_with("module.") ? t.name.substr(7) : t.name] = &t;
+    auto get = [&](const std::string& n) -> const SrcTensor* {
+        auto it = src.find(n);
+        return it == src.end() ? nullptr : it->second;
+    };
+    auto f32 = [](const SrcTensor* t) {
+        std::vector<float> v((size_t)t->numel());
+        for (size_t i = 0; i < v.size(); ++i)
+            v[i] = rad_load_f32((const uint8_t*)t->data, t->rad_dtype, (int64_t)i);
+        return v;
+    };
+    std::vector<SrcTensor> out;
+    auto put = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float> d) {
+        SrcTensor v;
+        v.name = "u2net." + name;
+        v.rad_dtype = RAD_F32;
+        v.shape = std::move(shape);
+        v.owned = std::move(d);
+        v.bytes = (int64_t)v.owned.size() * 4;
+        out.push_back(std::move(v));
+    };
+    /* A convolution (and its BatchNorm when `bn`): weight [o, ...] flattened to [o, per]. */
+    auto conv = [&](const std::string& c, const std::string& to, const char* bn) -> int {
+        const SrcTensor *w = get(c + ".weight"), *b = get(c + ".bias");
+        if (!w || !b || w->shape.size() != 4 || w->shape[0] <= 0 || b->numel() != w->shape[0]) {
+            RAD_ERR("%s: %s is missing or not a biased 2-D convolution", path_.c_str(), c.c_str());
+            return RAD_E_FORMAT;
+        }
+        std::vector<float> W = f32(w), B = f32(b);
+        const int64_t o = w->shape[0], per = w->numel() / o;
+        if (bn) {
+            const std::string n = std::string(bn);
+            const SrcTensor *g = get(n + ".weight"), *be = get(n + ".bias");
+            const SrcTensor *mu = get(n + ".running_mean"), *var = get(n + ".running_var");
+            if (!g || !be || !mu || !var || g->numel() != o || be->numel() != o ||
+                mu->numel() != o || var->numel() != o) {
+                RAD_ERR("%s: %s's BatchNorm is incomplete", path_.c_str(), c.c_str());
+                return RAD_E_FORMAT;
+            }
+            const std::vector<float> G = f32(g), BE = f32(be), MU = f32(mu), VAR = f32(var);
+            for (int64_t i = 0; i < o; ++i) {
+                const float sc = (float)((double)G[i] / std::sqrt((double)VAR[i] + 1e-5));
+                for (int64_t j = 0; j < per; ++j) W[i * per + j] *= sc;
+                B[i] = (B[i] - MU[i]) * sc + BE[i];
+            }
+        }
+        put(to + ".weight", { o, per }, std::move(W));
+        put(to + ".bias", { o }, std::move(B));
+        return RAD_OK;
+    };
+    struct Stage { const char* name; int depth; };
+    static const Stage kStages[] = { { "stage1", 7 }, { "stage2", 6 }, { "stage3", 5 },
+                                     { "stage4", 4 }, { "stage5", 4 }, { "stage6", 4 },
+                                     { "stage5d", 4 }, { "stage4d", 4 }, { "stage3d", 5 },
+                                     { "stage2d", 6 }, { "stage1d", 7 } };
+    std::vector<std::pair<std::string, std::string>> kv;
+    for (const Stage& st : kStages) {
+        const std::string s = st.name;
+        std::vector<std::string> mods = { "rebnconvin" };
+        for (int k = 1; k <= st.depth; ++k) mods.push_back("rebnconv" + std::to_string(k));
+        for (int k = st.depth - 1; k >= 1; --k)
+            mods.push_back("rebnconv" + std::to_string(k) + "d");
+        for (const std::string& md : mods) {
+            const std::string c = s + "." + md;
+            RAD_TRY(conv(c + ".conv_s1", c, (c + ".bn_s1").c_str()));
+        }
+        kv.emplace_back("u2net." + s + ".mid",
+                        std::to_string(get(s + ".rebnconv1.conv_s1.weight")->shape[0]));
+        kv.emplace_back("u2net." + s + ".out",
+                        std::to_string(get(s + ".rebnconvin.conv_s1.weight")->shape[0]));
+    }
+    for (int i = 1; i <= 6; ++i) {
+        const std::string side = "side" + std::to_string(i);
+        RAD_TRY(conv(side, side, nullptr));
+    }
+    RAD_TRY(conv("outconv", "outconv", nullptr));
+    /* Read before tensors_ is rebuilt below (src and its pointers die with it). */
+    const int64_t in_ch = get("stage1.rebnconvin.conv_s1.weight")->shape[1];
+    const int64_t out1 = get("stage1.rebnconvin.conv_s1.weight")->shape[0];
+    const int64_t mid1 = get("stage1.rebnconv1.conv_s1.weight")->shape[0];
+    const SrcTensor* oc = get("outconv.weight");
+    if (in_ch != 3 || oc->shape[0] != 1 || oc->shape[1] != 6) {
+        RAD_ERR("%s: a U^2-Net of %lld input channels and %lld outputs; served are RGB in and one "
+                "mask out", path_.c_str(), (long long)in_ch, (long long)oc->shape[0]);
+        return RAD_E_UNSUPPORTED;
+    }
+    tensors_.clear();
+    index_.clear();
+    for (SrcTensor& v : out) {
+        index_.emplace(v.name, tensors_.size());
+        tensors_.push_back(std::move(v));
+    }
+    for (SrcTensor& v : tensors_) v.data = v.owned.data();
+
+    meta_.arch = "u2net";
+    meta_.set("radiance.text", "none");
+    const size_t slash = path_.find_last_of('/');
+    meta_.name = slash == std::string::npos ? path_ : path_.substr(slash + 1);
+    meta_.kv("u2net.in", "3");
+    meta_.kv("u2net.side", "320");
+    for (const auto& [k, v] : kv) meta_.kv(k, v);
+    {
+        RadModelMeta& m = meta_.m;
+        m.n_layers = (int64_t)tensors_.size() / 2;
+        m.n_embd = out1;
+        m.head_dim = m.n_embd;
+        m.n_head = m.n_head_kv = 1;
+        m.n_ff = mid1;
+        m.n_vocab = 1;
+        m.n_ctx_train = 320 * 320;
+        m.rms_eps = 1e-5f;
+        m.rope_theta = 10000.0f;
+        m.rope_scale = 1.0f;
+    }
+    meta_.finish();
+    RAD_INFO("%s: U^2-Net, %lld convolutions, stage1 %lld middle and %lld output channels",
+             path_.c_str(), (long long)tensors_.size() / 2, (long long)mid1, (long long)out1);
+    return RAD_OK;
+}
+
 /* SeedVR2 (ByteDance-Seed's one-step restorer) as ComfyUI-SeedVR2 ships its DiT: one safetensors of
  * E4M3 values without scales (seedvr2_ema_3b_fp8_e4m3fn.safetensors), the VAE
  * (ema_vae_fp16.safetensors) and the fixed positive prompt (pos_emb.pt) added beside it with
@@ -2793,6 +2934,7 @@ int Checkpoint::open_safetensors(const std::string& path) {
             std::vector<std::string> names;
             for (const auto& t : probe.tensors()) names.push_back(t.name);
             if (dat_names(names)) return open_dat(false);
+            if (u2net_names(names)) return open_u2net(false);
             if (seedvr2_names(names)) return open_seedvr2();
             if (esrgan_names(names)) return open_esrgan(false);
             if (realplksr_names(names)) return open_realplksr(false);
@@ -3973,7 +4115,7 @@ int Checkpoint::open(const std::string& path) {
     const bool torch = ends(".pth") || ends(".pt");
     const bool is_file = gguf || torch || ends(".safetensors") || ends("index.json");
     if (is_file) dir_ = slash == std::string::npos ? "." : path.substr(0, slash);
-    /* A lone torch.save file: upscaler checkpoints (ESRGAN, RealPLKSR, DAT). */
+    /* A lone torch.save file: image filter checkpoints (ESRGAN, RealPLKSR, DAT, U^2-Net). */
     if (torch) {
         TorchZipFile probe;
         std::string why;
@@ -3985,9 +4127,10 @@ int Checkpoint::open(const std::string& path) {
         for (const TorchTensor& t : probe.tensors()) names.push_back(t.name);
         if (dat_names(names)) return open_dat(true);
         if (realplksr_names(names)) return open_realplksr(true);
+        if (u2net_names(names)) return open_u2net(true);
         if (!esrgan_names(names)) {
-            RAD_ERR("%s: a torch.save file is read only as an upscaler (ESRGAN's RRDBNet, "
-                    "RealPLKSR or DAT), and this one is none of them", path.c_str());
+            RAD_ERR("%s: a torch.save file is read only as an image filter (ESRGAN's RRDBNet, "
+                    "RealPLKSR, DAT or U^2-Net), and this one is none of them", path.c_str());
             return RAD_E_UNSUPPORTED;
         }
         return open_esrgan(true);

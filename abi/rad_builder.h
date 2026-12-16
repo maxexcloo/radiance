@@ -2001,6 +2001,9 @@ int rad_declare_shape_generator(RadBuilder* b, const RadShapeGenDecl* d);
  * shapes never change. The network's receptive field past `halo` is what a seam can show; a
  * plugin picks `halo` from it.
  *
+ * A filter may instead see the picture whole at a fixed size (RAD_FILTER_INPUT_RESIZE), and write
+ * a one-channel mask rather than a picture (RadImageFilterDecl::output).
+ *
  * A program declares exactly one of this, the generators, logits or pooled vectors. */
 enum { RAD_GEN_PASS_FILTER = 19 };
 
@@ -2012,6 +2015,22 @@ enum {
      * corner alignment, the edge repeated) and the network maps tile -> tile, the result's size:
      * a restorer of an already upsampled picture (Kandinsky ImageSR). */
     RAD_FILTER_INPUT_PRESCALED = 1,
+    /* The core resizes the whole picture to `tile` x `tile` (Lanczos, its aspect not kept) and runs
+     * one pass; the result is resized back to the picture's size (Lanczos). A network that sees the
+     * picture whole at a fixed size: a salient-object mask (U^2-Net). Scale 1 only; `halo` and
+     * `blend` are not read. */
+    RAD_FILTER_INPUT_RESIZE = 2,
+};
+
+/* What a filter's pass writes to `image_out` (RadImageFilterDecl::output). */
+enum {
+    /* RGB in [0, 1], [out^2, 3]: a picture, served on /v1/images/edits. */
+    RAD_FILTER_OUTPUT_RGB = 0,
+    /* One channel in [0, 1], [out^2, 1]: the subject's mask, served on /v1/images/mask. */
+    RAD_FILTER_OUTPUT_MASK = 1,
+    /* As MASK, the core stretching each mask's range to [0, 1] first ((v - min) / (max - min)),
+     * as U^2-Net's own inference does. */
+    RAD_FILTER_OUTPUT_MASK_STRETCH = 2,
 };
 
 /* How the core joins a filter's tiles (RadImageFilterDecl::blend). */
@@ -2034,8 +2053,8 @@ typedef struct RadImageFilterDecl {
     int32_t     halo;
     /* The largest picture a request may send, in input pixels (0: 16384 x 16384). */
     int64_t     max_pixels;
-    /* A device f32 buffer of at least out^2 * 3 elements, out the pass's result side (tile * s
-     * for NATIVE at the largest scale s served, tile for PRESCALED). */
+    /* A device f32 buffer of at least out^2 * 3 elements (out^2 for a mask), out the pass's result
+     * side (tile * s for NATIVE at the largest scale s served, tile for PRESCALED and RESIZE). */
     rad_buf     image_out;
     /* The scales a request may ask for: bit s for scale s (1, 2, 4, 8). 0 is `scale` alone. The
      * pass's RadFilterBatch::scale says which one it runs. */
@@ -2048,6 +2067,8 @@ typedef struct RadImageFilterDecl {
      * "creativity": a timestep). */
     int32_t     levels;
     int32_t     default_level;
+    /* RAD_FILTER_OUTPUT_*; in the padding behind default_level, so the struct keeps its size. */
+    int32_t     output;
 } RadImageFilterDecl;
 
 int rad_declare_image_filter(RadBuilder* b, const RadImageFilterDecl* d);
