@@ -2304,9 +2304,21 @@ int Builder::declare_image_filter(const RadImageFilterDecl* d) {
     }
     int32_t smax = 1;
     for (int32_t sc : { 1, 2, 4, 8 }) if (scales & (1u << sc)) smax = sc;
-    if (d->input != RAD_FILTER_INPUT_NATIVE && d->input != RAD_FILTER_INPUT_PRESCALED) {
+    if (d->input != RAD_FILTER_INPUT_NATIVE && d->input != RAD_FILTER_INPUT_PRESCALED &&
+        d->input != RAD_FILTER_INPUT_RESIZE) {
         err(RAD_E_INVAL, "declare_image_filter '%s': input %d is not a RAD_FILTER_INPUT_*", nm,
             (int)d->input);
+        return RAD_E_INVAL;
+    }
+    if (d->input == RAD_FILTER_INPUT_RESIZE && scales != (1u << 1)) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': a resized picture is served at scale 1 only",
+            nm);
+        return RAD_E_INVAL;
+    }
+    if (d->output != RAD_FILTER_OUTPUT_RGB && d->output != RAD_FILTER_OUTPUT_MASK &&
+        d->output != RAD_FILTER_OUTPUT_MASK_STRETCH) {
+        err(RAD_E_INVAL, "declare_image_filter '%s': output %d is not a RAD_FILTER_OUTPUT_*", nm,
+            (int)d->output);
         return RAD_E_INVAL;
     }
     if (d->blend != RAD_FILTER_BLEND_CROP && d->blend != RAD_FILTER_BLEND_HANN) {
@@ -2326,7 +2338,8 @@ int Builder::declare_image_filter(const RadImageFilterDecl* d) {
         /* The input tile at this scale, in input pixels. */
         const int32_t in_t = d->input == RAD_FILTER_INPUT_PRESCALED ? d->tile / sc : d->tile;
         if ((d->input == RAD_FILTER_INPUT_PRESCALED && (d->tile % sc || in_t < 8)) ||
-            (d->blend == RAD_FILTER_BLEND_CROP && in_t <= 2 * d->halo)) {
+            (d->input != RAD_FILTER_INPUT_RESIZE && d->blend == RAD_FILTER_BLEND_CROP &&
+             in_t <= 2 * d->halo)) {
             err(RAD_E_INVAL, "declare_image_filter '%s': at scale %d an input tile of %d pixels "
                              "with a halo of %d (a prescaled tile must divide by every scale into "
                              "at least 8 pixels; a cropped one exceed twice its halo)", nm, (int)sc,
@@ -2352,8 +2365,8 @@ int Builder::declare_image_filter(const RadImageFilterDecl* d) {
                          "pixels", nm, (long long)prog_.ctx.max_tok, (long long)px);
         return RAD_E_INVAL;
     }
-    const int64_t os = d->input == RAD_FILTER_INPUT_PRESCALED ? d->tile : (int64_t)d->tile * smax;
-    const int64_t out_n = os * os * 3;
+    const int64_t os = d->input == RAD_FILTER_INPUT_NATIVE ? (int64_t)d->tile * smax : d->tile;
+    const int64_t out_n = os * os * (d->output == RAD_FILTER_OUTPUT_RGB ? 3 : 1);
     if (!check_buf("declare_image_filter", nm, d->image_out, "image_out", RAD_F32, out_n))
         return RAD_E_INVAL;
     prog_.filt_name = nm;

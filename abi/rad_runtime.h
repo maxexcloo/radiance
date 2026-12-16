@@ -852,10 +852,12 @@ typedef struct RadShapeGenBatch {
  *
  *   FILTER   `n_tok` is tile * tile, `pixels` [tile, tile * 3] f32 device: the tile's RGB values
  *            in [0, 1], row-major, its halo included (the picture's edge rows and columns repeated
- *            where the tile overhangs it), already resized up for a PRESCALED filter. The plugin
- *            writes the tile's result, [out, out * 3] f32 RGB (out = tile * scale, or tile when
- *            PRESCALED), into its declared `image_out`, which the core reads back and crops to
- *            the tile's centre or blends (RadImageFilterDecl::blend). */
+ *            where the tile overhangs it), already resized up for a PRESCALED filter (the whole
+ *            picture resized to the tile for RESIZE). The plugin writes the tile's result,
+ *            [out, out * 3] f32 RGB (out = tile * scale, or tile when PRESCALED or RESIZE; a mask
+ *            filter's [out, out], RadImageFilterDecl::output), into its declared `image_out`,
+ *            which the core reads back and crops to the tile's centre or blends
+ *            (RadImageFilterDecl::blend). */
 typedef struct RadFilterBatch {
     const float* pixels;
     int32_t      tile;
