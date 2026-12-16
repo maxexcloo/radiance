@@ -115,6 +115,19 @@ A `<stem>.metadata.json` beside an adapter's `<stem>.safetensors`, the file Comf
   ```
   When spare VRAM is available on a card, resident models grow their flex KV and `expert_tiered` expert slabs up to their ceilings (`max-tokens` / `max-mib`). When another model needs room to load or a higher-priority model claims memory, the fleet shrinks flex pools back toward their floors (`min-tokens` / `min-mib`) before parking or unloading any resident model.
 - **Model Metadata (`metadata:`):** A mapping of your own keys on a model or virtual id, with any YAML values (scalars, lists, mappings). Its `/v1/models` cards, and its aliases' cards, carry it as a top-level `metadata` object, cold, parked or resident alike, so a client can keep display names and hints in the fleet file. Radiance never reads it, a change applies on reload without touching the engine, and it cannot be a default.
+- **Request Defaults (`request-defaults:`):** Image and video request fields a request naming a model or virtual id gets when it leaves them out or sends null: `num_inference_steps`, `guidance_scale`, `size` (`WxH`), `loras` (a list of `{name, weight}`), `rebalance`, `latent_upscale` and `upscale_refine_steps`. A field the request names wins, in any of its spellings (`width` and `height`, `true_cfg_scale`, a video's `target`, `<lora:...>` tags); `loras: []` asks for no adapters. An edit keeps its picture's size, refine steps apply only to an upscaled video, and a field the endpoint does not take is not added; the model still checks each value. A virtual id's defaults lie over its member's, so a virtual id over one model is a variant of it that loads nothing more. Cards show the defaults as `request_defaults`, and the capabilities they change (`image_default_steps`, `image_default_size`, `image_default_guidance`, `image_negative_prompt`, `video_default_steps`, `video_default_size`) follow them. Keys are checked when the file loads, and `/admin/reload` applies a change without touching the engine; they cannot be a default.
+  ```yaml
+  models:
+    qwen-image:
+      model: /models/qwen-image.rad
+      request-defaults: {num_inference_steps: 30, guidance_scale: 4, size: 1328x1328}
+    qwen-image-fast:                   # the same resident model, with a step-distilled adapter
+      pool: [qwen-image]
+      request-defaults:
+        loras: [{name: distill-8step, weight: 1}]
+        num_inference_steps: 8
+        guidance_scale: 1
+  ```
 
 ### Pool Routing
 

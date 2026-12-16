@@ -475,10 +475,15 @@ struct FleetReloadTestAccess {
         CHECK_EQ(metadata("chat"), "{\"tier\":\"slow\"}");
 
         std::ofstream(path) << head << "  q: {model: /m/q.rad, aliases: [chat], metadata: {tier: fast}}\n"
-                                       "  coding: {pool: [q], metadata: {tier: any}}\n";
+                                       "  coding: {pool: [q], metadata: {tier: any},"
+                                       " request-defaults: {num_inference_steps: 4}}\n";
         CHECK(fleet.reload().empty());
         CHECK_EQ(metadata("chat"), "{\"tier\":\"fast\"}");
         CHECK_EQ(metadata("coding"), "{\"tier\":\"any\"}");
+        if (const auto r = client.Get("/v1/models/coding"))
+            CHECK_EQ(json::parse(r->body, nullptr, false)["request_defaults"].dump(),
+                     "{\"num_inference_steps\":4}");
+        else CHECK(false);
 
         std::ofstream(path) << head << "  q: {model: /m/q.rad, aliases: [chat]}\n";
         CHECK(fleet.reload().empty());
