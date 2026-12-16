@@ -1,5 +1,5 @@
-/* u2net -- U^2-Net (xuebinqin/U-2-Net: u2net, u2netp and their retrainings): a picture to the mask
- * of its salient subject. An image filter (abi/rad_builder.h, rad_declare_image_filter) that reads
+/* u2net -- U^2-Net (xuebinqin/U-2-Net: u2net, u2netp and their retrainings) and IS-Net
+ * (xuebinqin/DIS: isnet, isnet-general-use): a picture to the mask of its salient subject. An image filter (abi/rad_builder.h, rad_declare_image_filter) that reads
  * the picture whole: the core resizes it to `side` x `side` (RAD_FILTER_INPUT_RESIZE), one pass
  * writes the fused saliency map, and the core stretches it to 0..1 and resizes it back
  * (RAD_FILTER_OUTPUT_MASK_STRETCH), as U^2-Net's own test script does.
@@ -19,11 +19,14 @@
  *              stage1d over cat(the stage below upsampled, the encoder stage), side1..6 a 3x3
  *              convolution to one channel at each decoder stage (and stage6), upsampled to the
  *              picture, and outconv, a 1x1 convolution over the six: sigmoid of that is the mask
+ *   IS-Net     the same stages behind conv_in, a 3x3 stride-2 convolution (no norm, no ReLU), so
+ *              every level is half the picture's side; no outconv: the mask is sigmoid of side1
+ *              upsampled to the picture
  *
  * Every upsample is torch's bilinear at a size, align_corners False (resize_bilinear). The picture
  * is normalised by ImageNet's mean and deviation from 0..1 RGB (U^2-Net's reference divides by the
  * picture's brightest value first; for a picture with a pure white value, as most have, that is
- * the same).
+ * the same). IS-Net's subtracts 0.5 and divides by 1.
  *
  * ============================== THE PASS ==============================
  *
@@ -87,7 +90,7 @@ struct Map {
 
 struct Model {
     Names   nm{""};
-    int64_t side = 320;
+    int64_t side = 320, conv_in = 0;   /* conv_in: IS-Net's stem width, 0 for U^2-Net */
     int64_t mid[kStageCount] = {}, out[kStageCount] = {};
     int64_t sz[kLevels] = {};
     int64_t kmax = 0, midmax = 0, outmax = 0;
@@ -146,12 +149,14 @@ static void record(Model& m, rad_op op, int64_t n, std::vector<Opd> o) {
 /* A k x k convolution of `a` (and `c`, concatenated after it) to `cout` channels at dilation
  * `dil`, its result into `y` ([P, cout] rows from column `y0` of a buffer `y_cols` wide; dense
  * when y_cols is 0), ReLU'd unless `relu` is false. `wname` is the checkpoint's module name;
- * `pad_rows` zero-pads the weight's output channels. */
+ * `pad_rows` zero-pads the weight's output channels; at a `stride` the result is that much
+ * smaller a side. */
 static int conv(RadBuilder* b, Model& m, const char* wname, const Map& a, const Map* c,
                 int64_t cout, int64_t k, int64_t dil, rad_buf y, int64_t y0, int64_t y_cols,
-                bool relu, int64_t pad_rows = 0) {
+                bool relu, int64_t pad_rows = 0, int64_t stride = 1) {
     Names& nm = m.nm;
-    const int64_t P = a.px(), cin = a.ch + (c ? c->ch : 0), K = cin * k * k;
+    const int64_t so = (a.side - 1) / stride + 1;   /* "same" padding: k / 2 a side */
+    const int64_t P = so * so, cin = a.ch + (c ? c->ch : 0), K = cin * k * k;
     const int64_t N = pad_rows ? pad_rows : cout;
     const char* src_w = nm.ckpt("%s.weight", wname);
     const char* src_b = nm.ckpt("%s.bias", wname);
@@ -177,7 +182,7 @@ static int conv(RadBuilder* b, Model& m, const char* wname, const Map& a, const 
             if (!x) continue;
             const rad_op op = RAD_OP(b, "im2col_nhwc",
                                      RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("cin", x->ch),
-                                                RAD_INT("k", k), RAD_INT("stride", 1),
+                                                RAD_INT("k", k), RAD_INT("stride", stride),
                                                 RAD_STR("pad", "same"), RAD_INT("up", 1),
                                                 RAD_STR("dtype", "bf16"), RAD_INT("dil", dil)),
                                      RAD_NOWEIGHTS);
@@ -187,7 +192,7 @@ static int conv(RadBuilder* b, Model& m, const char* wname, const Map& a, const 
             c0 += x->ch * k * k;
         }
         A = col(m.b_col, 0, K, P);
-    } else if (c) {
+    } else if (c || stride != 1) {
         return RAD_E_INVAL;   /* a 1x1 convolution reads one dense map */
     }
     const rad_op g = RAD_OP(b, "gemm_nt_bias",
@@ -336,7 +341,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_UNSUPPORTED;
     }
     m.side = rad_meta_geti(meta, "u2net.side", 320);
-    bool ok = m.side >= 32 && m.side <= 1024 && rad_meta_geti(meta, "u2net.in", 3) == 3;
+    m.conv_in = rad_meta_geti(meta, "u2net.conv_in", 0);
+    bool ok = m.side >= 32 && m.side <= 1024 && rad_meta_geti(meta, "u2net.in", 3) == 3 &&
+              m.conv_in >= 0 && m.conv_in % 8 == 0;
     for (int i = 0; i < kStageCount; ++i) {
         char k[64];
         std::snprintf(k, sizeof k, "u2net.%s.mid", kStages[i].name);
@@ -353,21 +360,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "32..1024); convert the checkpoint with rad-convert\n");
         return RAD_E_UNSUPPORTED;
     }
-    m.sz[0] = m.side;
+    m.sz[0] = m.conv_in ? (m.side + 1) / 2 : m.side;
     for (int l = 1; l < kLevels; ++l) m.sz[l] = (m.sz[l - 1] + 1) / 2;
     /* The widest im2col: each stage's rebnconvin and its decoder's concatenations. */
     for (int i = 0; i < kStageCount; ++i) {
-        const int64_t in = i == 0 ? 3 : i < 6 ? m.out[i - 1] : m.out[i - 1] + m.out[10 - i];
+        const int64_t in = i == 0 ? (m.conv_in ? m.conv_in : 3) : i < 6 ? m.out[i - 1] : m.out[i - 1] + m.out[10 - i];
         m.kmax = std::max({ m.kmax, in * 9, 2 * m.mid[i] * 9, m.out[i] * 9 });
     }
     const int64_t wide = std::max(m.midmax, m.outmax);
     Names& nm = m.nm;
-    const int64_t P0 = m.side * m.side;
+    const int64_t P0 = m.side * m.side, F0 = m.sz[0] * m.sz[0];
     auto pb = [&](const char* name, uint32_t dt, int64_t r, int64_t c) {
         return decl_b(b, nm.f("%s", name), dt, { r, c });
     };
     m.b_xn = pb("xn", RAD_BF16, P0, 3);
-    m.b_col = pb("col", RAD_BF16, P0, m.kmax);
+    m.b_col = pb("col", RAD_BF16, F0, std::max<int64_t>(m.kmax, 27));
     for (int l = 0; l < kLevels; ++l) {
         const int64_t P = m.sz[l] * m.sz[l];
         char t[32];
@@ -376,13 +383,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         std::snprintf(t, sizeof t, "tmp%d", l);   m.tmp[l] = pb(t, RAD_BF16, P, wide);
         std::snprintf(t, sizeof t, "pool%d", l);  m.pool[l] = pb(t, RAD_BF16, P, m.midmax);
         std::snprintf(t, sizeof t, "hx%d", l);    m.H[l] = pb(t, RAD_BF16, P, m.outmax);
-        std::snprintf(t, sizeof t, "hxp%d", l);   m.Q[l] = pb(t, RAD_BF16, P, m.outmax);
+        std::snprintf(t, sizeof t, "hxp%d", l);
+        m.Q[l] = pb(t, RAD_BF16, P, std::max(m.outmax, m.conv_in));   /* hxp0: conv_in's */
         std::snprintf(t, sizeof t, "hxd%d", l);   m.D[l] = pb(t, RAD_BF16, P, m.outmax);
         std::snprintf(t, sizeof t, "hxup%d", l);  m.U[l] = pb(t, RAD_BF16, P, m.outmax);
     }
-    m.b_side = pb("side", RAD_BF16, m.sz[1] * m.sz[1], kSidePad);
+    m.b_side = pb("side", RAD_BF16, m.sz[m.conv_in ? 0 : 1] * m.sz[m.conv_in ? 0 : 1], kSidePad);
     m.b_sideup = pb("side_up", RAD_BF16, P0, kSidePad);
-    m.b_cat6 = pb("sides", RAD_BF16, P0, kSides);
+    if (!m.conv_in) m.b_cat6 = pb("sides", RAD_BF16, P0, kSides);
     m.b_d0 = pb("d0", RAD_BF16, P0, 1);
     m.b_geom = decl_b(b, nm.f("geom"), RAD_I32, { kGeoms * 5 }, RAD_BUF_PERSIST);
     m.b_out = decl_b(b, nm.f("image_out"), RAD_F32, { P0, 1 }, RAD_BUF_PERSIST);
@@ -390,7 +398,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* The resizes' geometry, written first in every pass: each level from the one below, each side
      * output's level to the picture. */
     for (int l = 1; l < kLevels; ++l) geom(m, m.sz[l], m.sz[l - 1]);
-    for (int l = 2; l < kLevels; ++l) geom(m, m.sz[l], m.sz[0]);
+    if (m.conv_in)
+        geom(m, m.sz[0], m.side);
+    else
+        for (int l = 2; l < kLevels; ++l) geom(m, m.sz[l], m.sz[0]);
     for (size_t i = 0; i < m.geoms.size(); i += 5) {
         const std::vector<int64_t> g(m.geoms.begin() + (ptrdiff_t)i,
                                      m.geoms.begin() + (ptrdiff_t)i + 5);
@@ -399,10 +410,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         record(m, op, 5, { run(m.b_geom, (int64_t)i, 5), run(m.b_geom, (int64_t)i, 5) });
     }
 
-    /* ImageNet normalisation: (x - mean) / std as x / std - mean / std, in f32, rounded once to
-     * bf16. */
+    /* ImageNet normalisation (IS-Net's: mean 0.5, std 1): (x - mean) / std as x / std - mean / std,
+     * in f32, rounded once to bf16. */
     {
-        const double mean[3] = { 0.485, 0.456, 0.406 }, sd[3] = { 0.229, 0.224, 0.225 };
+        const double in_mean[3] = { 0.485, 0.456, 0.406 }, in_sd[3] = { 0.229, 0.224, 0.225 };
+        const double is_mean[3] = { 0.5, 0.5, 0.5 }, is_sd[3] = { 1, 1, 1 };
+        const double* mean = m.conv_in ? is_mean : in_mean;
+        const double* sd = m.conv_in ? is_sd : in_sd;
         char mul[96], add[96];
         std::snprintf(mul, sizeof mul, "%.9g %.9g %.9g", 1.0 / sd[0], 1.0 / sd[1], 1.0 / sd[2]);
         std::snprintf(add, sizeof add, "%.9g %.9g %.9g", -mean[0] / sd[0], -mean[1] / sd[1],
@@ -435,6 +449,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         x.b = m.b_xn;
         x.side = m.side;
         x.ch = 3;
+        if (m.conv_in) {
+            RAD_ARCH_TRY(conv(b, m, "u2net.conv_in", x, nullptr, m.conv_in, 3, 1, m.Q[0], 0, 0,
+                              false, 0, 2));
+            x = lmap(m.Q[0], 0, m.conv_in);
+        }
         RAD_ARCH_TRY(rsu(b, m, 0, x, nullptr, m.H[0]));
         for (int l = 1; l < kLevels; ++l) {
             RAD_ARCH_TRY(pool2(b, m, lmap(m.H[l - 1], l - 1, m.out[l - 1]), m.Q[l]));
@@ -450,8 +469,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const Map up = lmap(m.U[l], l, below.ch), skip = lmap(m.H[l], l, m.out[l]);
         RAD_ARCH_TRY(rsu(b, m, si, up, &skip, m.D[l]));
     }
-    /* The side outputs into the six-channel map, then the fused one through its sigmoid. */
-    for (int s = 1; s <= kSides; ++s) {
+    /* IS-Net: side1 upsampled to the picture, through its sigmoid. */
+    if (m.conv_in) {
+        RAD_ARCH_TRY(conv(b, m, nm.ckpt("u2net.side1"), lmap(m.D[0], 0, m.out[10]), nullptr, 1, 3,
+                          1, m.b_side, 0, 0, false, kSidePad));
+        RAD_ARCH_TRY(upsample(b, m, lmap(m.b_side, 0, kSidePad), m.side, m.b_sideup));
+        const rad_op cp = cast_op(b, P0, 1, "bf16", "bf16", m.b_sideup, m.b_d0);
+        if (!cp) return RAD_E_INVAL;
+        record(m, cp, P0, { col(m.b_sideup, 0, 1, P0), raw(m.b_d0, RAD_BF16, P0, 1) });
+    }
+    /* U^2-Net: the side outputs into the six-channel map, then the fused one through its
+     * sigmoid. */
+    for (int s = 1; s <= (m.conv_in ? 0 : kSides); ++s) {
         const int l = s - 1;
         const Map src = s == kSides ? lmap(m.H[5], 5, m.out[5]) : lmap(m.D[l], l, m.out[10 - l]);
         const char* wn = nm.ckpt("u2net.side%d", s);
@@ -466,11 +495,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         record(m, cp, P0, { col(m.b_sideup, 0, 1, P0), col(m.b_cat6, s - 1, 1, P0) });
     }
     {
-        Map six;
-        six.b = m.b_cat6;
-        six.side = m.side;
-        six.ch = kSides;
-        RAD_ARCH_TRY(conv(b, m, "u2net.outconv", six, nullptr, 1, 1, 1, m.b_d0, 0, 0, false));
+        if (!m.conv_in) {
+            Map six;
+            six.b = m.b_cat6;
+            six.side = m.side;
+            six.ch = kSides;
+            RAD_ARCH_TRY(conv(b, m, "u2net.outconv", six, nullptr, 1, 1, 1, m.b_d0, 0, 0, false));
+        }
         const rad_op sg = unary(b, "sigmoid", P0, 1, "bf16", m.b_d0, m.b_out);
         if (!sg) return RAD_E_INVAL;
         record(m, sg, P0, { raw(m.b_d0, RAD_BF16, P0, 1), raw(m.b_out, RAD_F32, P0, 1) });
@@ -484,8 +515,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     d.output = RAD_FILTER_OUTPUT_MASK_STRETCH;
     d.image_out = m.b_out;
     RAD_ARCH_TRY(rad_declare_image_filter(b, &d));
-    rad_note(b, "U^2-Net: a %lldx%lld mask, stages of %lld..%lld middle and %lld output channels, "
-                "%zu ops a pass", (long long)m.side, (long long)m.side,
+    rad_note(b, "%s: a %lldx%lld mask, stages of %lld..%lld middle and %lld output channels, "
+                "%zu ops a pass", m.conv_in ? "IS-Net" : "U^2-Net", (long long)m.side, (long long)m.side,
              (long long)*std::min_element(m.mid, m.mid + kStageCount), (long long)m.midmax,
              (long long)m.outmax, m.calls.size());
     return RAD_OK;
@@ -538,4 +569,4 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 RAD_ARCH_PROBE(u2net)
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN(u2net, "u2net", "", "0.1.0",
-                "U^2-Net (u2net, u2netp): the mask of a picture's salient subject; bf16")
+                "U^2-Net (u2net, u2netp) and IS-Net: the mask of a picture's salient subject; bf16")

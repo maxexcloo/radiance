@@ -4491,8 +4491,10 @@ struct Map {
 };
 
 /* A tiny U^2-Net in u2netp's layout (8 middle and 16 output channels a stage) and its forward in
- * double as xuebinqin/U-2-Net's u2net.py runs it, BatchNorm unfolded. */
+ * double as xuebinqin/U-2-Net's u2net.py runs it, BatchNorm unfolded; or, `isnet`, the same stages
+ * as xuebinqin/DIS's isnet.py runs them (a stride-2 conv_in first, the mask from side1). */
 struct TinyU2Net {
+    bool isnet;
     std::vector<tiny::Tensor> ts;
     std::map<std::string, std::vector<double>> w;
     tiny::Rng r{ 11 };
@@ -4523,29 +4525,31 @@ struct TinyU2Net {
         for (int k = depth - 1; k >= 1; --k)
             rebn_w(s + ".rebnconv" + std::to_string(k) + "d", 2 * kMid, k == 1 ? kOut : kMid);
     }
-    TinyU2Net() {
+    explicit TinyU2Net(bool is = false) : isnet(is) {
         const int depth[6] = { 7, 6, 5, 4, 4, 4 };
+        if (isnet) conv_w("conv_in", 3, kOut, 3);
         for (int i = 0; i < 6; ++i)
-            rsu_w("stage" + std::to_string(i + 1), depth[i], i == 0 ? 3 : kOut);
+            rsu_w("stage" + std::to_string(i + 1), depth[i], i == 0 && !isnet ? 3 : kOut);
         for (int i = 4; i >= 0; --i)
             rsu_w("stage" + std::to_string(i + 1) + "d", depth[i], 2 * kOut);
         for (int i = 1; i <= 6; ++i) conv_w("side" + std::to_string(i), kOut, 1, 3);
-        conv_w("outconv", 6, 1, 1);
+        if (!isnet) conv_w("outconv", 6, 1, 1);
     }
 
-    Map conv(const Map& x, const std::string& p, int64_t k, int64_t dil) const {
+    Map conv(const Map& x, const std::string& p, int64_t k, int64_t dil, int64_t st = 1) const {
         const std::vector<double>& W = w.at(p + ".weight");
         const std::vector<double>& B = w.at(p + ".bias");
         const int64_t co = (int64_t)B.size(), pad = dil * (k / 2);
-        Map y(x.h, x.w, co);
-        for (int64_t oy = 0; oy < x.h; ++oy)
-            for (int64_t ox = 0; ox < x.w; ++ox)
+        Map y((x.h - 1) / st + 1, (x.w - 1) / st + 1, co);
+        for (int64_t oy = 0; oy < y.h; ++oy)
+            for (int64_t ox = 0; ox < y.w; ++ox)
                 for (int64_t o = 0; o < co; ++o) {
                     double acc = B[(size_t)o];
                     for (int64_t ci = 0; ci < x.c; ++ci)
                         for (int64_t i = 0; i < k; ++i)
                             for (int64_t j = 0; j < k; ++j) {
-                                const int64_t iy = oy + i * dil - pad, ix = ox + j * dil - pad;
+                                const int64_t iy = oy * st + i * dil - pad;
+                                const int64_t ix = ox * st + j * dil - pad;
                                 if (iy < 0 || iy >= x.h || ix < 0 || ix >= x.w) continue;
                                 acc += W[(size_t)(((o * x.c + ci) * k + i) * k + j)] *
                                        x.at(iy, ix, ci);
@@ -4626,11 +4630,14 @@ struct TinyU2Net {
         for (size_t i = 0; i < d.v.size(); ++i) d.v[i] += hxin.v[i];
         return d;
     }
-    /* sigmoid(d0) of an RGB picture in [0, 1], normalised as the reference's loader does. */
+    /* sigmoid(d0) (IS-Net: of side1) of an RGB picture in [0, 1], normalised as the reference's
+     * loader does. */
     Map forward(const Map& rgb) const {
-        const double mean[3] = { 0.485, 0.456, 0.406 }, sd[3] = { 0.229, 0.224, 0.225 };
+        const double in_mean[3] = { 0.485, 0.456, 0.406 }, in_sd[3] = { 0.229, 0.224, 0.225 };
         Map x = rgb;
-        for (size_t i = 0; i < x.v.size(); ++i) x.v[i] = (x.v[i] - mean[i % 3]) / sd[i % 3];
+        for (size_t i = 0; i < x.v.size(); ++i)
+            x.v[i] = isnet ? x.v[i] - 0.5 : (x.v[i] - in_mean[i % 3]) / in_sd[i % 3];
+        if (isnet) x = conv(x, "conv_in", 3, 1, 2);
         const int depth[6] = { 7, 6, 5, 4, 4, 4 };
         std::vector<Map> hx(6);
         for (int i = 0; i < 6; ++i)
@@ -4642,6 +4649,11 @@ struct TinyU2Net {
             hd[(size_t)i] = rsu("stage" + std::to_string(i + 1) + "d", depth[i],
                                 cat(up(hd[(size_t)i + 1], hx[(size_t)i].h, hx[(size_t)i].w),
                                     hx[(size_t)i]));
+        if (isnet) {
+            Map d1 = up(conv(hd[0], "side1", 3, 1), rgb.h, rgb.w);
+            for (double& v : d1.v) v = 1.0 / (1.0 + std::exp(-v));
+            return d1;
+        }
         Map sides;
         for (int i = 0; i < 6; ++i) {
             Map d = conv(hd[(size_t)i], "side" + std::to_string(i + 1), 3, 1);
@@ -4660,10 +4672,10 @@ struct TinyU2Net {
  * /v1/images/mask on libref: the mask is the reference forward's, stretched to 0..255 as the core
  * stretches it, within bf16's rounding over the network's ~80 convolutions. The picture is the
  * network's side, so the core's resizes are the identity. */
-TEST(a_subject_mask_is_what_u2net_computes) {
-    tiny::TempDir dir("e2e_u2net", std::getenv("RAD_E2E_KEEP") != nullptr);
+static void check_subject_mask(bool isnet) {
+    tiny::TempDir dir(isnet ? "e2e_isnet" : "e2e_u2net", std::getenv("RAD_E2E_KEEP") != nullptr);
     REQUIRE(dir.ok());
-    const TinyU2Net net;
+    const TinyU2Net net(isnet);
     const std::string st = dir / "u2netp.safetensors", rad = dir / "u2netp.rad";
     REQUIRE(tiny::write_safetensors(st, net.ts));
     std::string log;
@@ -4720,6 +4732,9 @@ TEST(a_subject_mask_is_what_u2net_computes) {
     CHECK(sum / (double)(S * S) < 1.0);
     CHECK(worst < 16.0);
 }
+
+TEST(a_subject_mask_is_what_u2net_computes) { check_subject_mask(false); }
+TEST(a_subject_mask_is_what_isnet_computes) { check_subject_mask(true); }
 
 /* ================================================================== E2E streaming, cancel, TP4, corrupt load */
 
