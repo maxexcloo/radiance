@@ -1663,6 +1663,12 @@ typedef struct RadAudioGenDecl {
 
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d);
 
+/* What the audio generator this program declares makes, which its card states (audio_kind) for a
+ * client to offer: speech (`input` the words to speak) or music (`input` a song's lyrics).
+ * Optional, after the generator's declaration. Additive export; RAD_ABI_VERSION does not move. */
+enum { RAD_AUDIO_SPEECH = 1, RAD_AUDIO_MUSIC = 2 };
+int rad_audio_kind(RadBuilder* b, int32_t kind);
+
 /* ================================================================== the video generator */
 /* A program that makes a video and its soundtrack from text: a text encoder reads the prompt, one
  * denoiser steps a packed sequence holding the prompt's rows, the soundtrack's latents and the

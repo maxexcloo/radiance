@@ -1986,6 +1986,20 @@ int Builder::declare_audio_generator(const RadAudioGenDecl* d) {
     return RAD_OK;
 }
 
+int Builder::audio_kind(int32_t kind) {
+    if (finished_) { err(RAD_E_STATE, "audio_kind after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_audio_generator()) {
+        err(RAD_E_STATE, "audio_kind before an audio generator is declared");
+        return RAD_E_STATE;
+    }
+    if (kind != RAD_AUDIO_SPEECH && kind != RAD_AUDIO_MUSIC) {
+        err(RAD_E_INVAL, "audio_kind %d: RAD_AUDIO_SPEECH or RAD_AUDIO_MUSIC", (int)kind);
+        return RAD_E_INVAL;
+    }
+    prog_.audio_kind = kind;
+    return RAD_OK;
+}
+
 /* Validated at declare for the reasons the other generators are: an output buffer too small for
  * the largest chunk or the longest soundtrack, or a geometry whose frame count does not follow
  * from its chunks, would otherwise show at the first request. */
@@ -3364,6 +3378,11 @@ int rad_declare_restoration(RadBuilder* b, const RadRestorationDecl* d) {
 int rad_declare_audio_generator(RadBuilder* b, const RadAudioGenDecl* d) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_audio_generator(d);
+}
+
+int rad_audio_kind(RadBuilder* b, int32_t kind) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->audio_kind(kind);
 }
 
 int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d) {

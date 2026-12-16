@@ -1216,6 +1216,9 @@ int Engine::run_server() {
         in.ref_max = ad.ref_max;
         in.ref_pad_left = ad.ref_pad_left != 0;
         in.split_words = ad.split_words;
+        in.kind = pg.audio_kind == RAD_AUDIO_MUSIC    ? "music"
+                  : pg.audio_kind == RAD_AUDIO_SPEECH ? "speech"
+                                                      : "";
         audio_bridge.drv = aud_gen_;
         audio_bridge.plugins = &plugins_;
         d.audio = &audio_bridge;
