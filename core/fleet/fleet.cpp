@@ -1886,6 +1886,7 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     }
     const auto t0 = std::chrono::steady_clock::now();
     RAD_INFO("model %s: unloading: %s", m.entry.name.c_str(), why.c_str());
+    const int64_t held0 = host_held(), avail0 = host_available();
     std::map<int, int64_t> before;
     for (int c : m.cards) before[c] = free_on(c);
     /* What the engine holds on each card is at most its charge less what a park took off, and
@@ -1943,7 +1944,11 @@ bool Fleet::unload(Model& m, int64_t drain_ms, const std::string& why) {
     }
     if (!parked_cards.empty())
         (void)trim_quiet_queues(m, parked_cards, queue_keep_, "unloaded");
-    RAD_INFO("model %s: unloaded in %.2f s", m.entry.name.c_str(), secs_since(t0));
+    /* Available memory that rose by less than the pinned memory let go is host memory the
+     * process still holds outside its own accounting (driver-side buffers, say). */
+    RAD_INFO("model %s: unloaded in %.2f s; host: %.2f GiB pinned let go, %.2f GiB more available",
+             m.entry.name.c_str(), secs_since(t0), (double)(held0 - host_held()) / (1 << 30),
+             (double)(host_available() - avail0) / (1 << 30));
     return true;
 }
 
