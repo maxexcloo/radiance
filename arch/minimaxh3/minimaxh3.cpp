@@ -2512,8 +2512,10 @@ static int declare_venc(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const int64_t evc_rows = m.image ? m.max_refs * kImgRefPx / (kMult * kMult)
                                      : (int64_t)kEncSlotsV * kEncSlotRowsV;
     m.b_evc = decl_b(b, nm.f("lane.evc"), RAD_F32, { evc_rows, kPatchVals }, RAD_BUF_PERSIST);
+    /* A slot's rows, or one reference picture's: up to 2048 x 8192, past a slot's. */
+    const int64_t fold_rows = m.image ? R5 / (kPatch * kPatch) : (int64_t)kEncSlotRowsV;
     m.op_ve_fold = rw(b, RAD_OP(b, "patch_fold",
-                                RAD_PARAMS(RAD_RANGE("M", 1, kEncSlotRowsV), RAD_INT("C", kC),
+                                RAD_PARAMS(RAD_RANGE("M", 1, fold_rows), RAD_INT("C", kC),
                                            RAD_INT("pt", 1), RAD_INT("ph", kPatch),
                                            RAD_INT("pw", kPatch),
                                            RAD_STR("mul", m.ve_fold_mul.c_str()),
