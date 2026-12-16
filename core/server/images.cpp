@@ -1009,10 +1009,17 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     admission.release(); // The response now owns the admission count.
     std::string lora_s;
     for (const auto& [n, w] : loras) lora_s += (lora_s.empty() ? " loras=" : ",") + n + fmt(":%g", w);
-    RAD_INFO("images: %s %dx%d n=%d steps=%d seed=%llu%s%s%s%s", edit ? "edit" : "generation", r.w,
-             r.h, r.n, r.steps > 0 ? r.steps : (int)info.default_steps,
-             (unsigned long long)r.seed, r.has_neg ? " guided" : "",
-             r.has_mask ? " masked" : "", r.stream ? " streamed" : "", lora_s.c_str());
+    /* true and "legacy" are the same gains. */
+    const std::string rebalance_s =
+        r.rebalance ? std::string(" rebalance=") +
+                          kRebalancePresets[(r.rebalance & RAD_GEN_COND_REBALANCE_PRESET) >>
+                                            RAD_GEN_COND_REBALANCE_PRESET_SHIFT]
+                    : std::string();
+    RAD_INFO("images: %s %dx%d n=%d steps=%d guidance=%g seed=%llu%s%s%s%s%s",
+             edit ? "edit" : "generation", r.w, r.h, r.n,
+             r.steps > 0 ? r.steps : (int)info.default_steps, r.cfg, (unsigned long long)r.seed,
+             r.has_neg ? " guided" : "", r.has_mask ? " masked" : "", r.stream ? " streamed" : "",
+             rebalance_s.c_str(), lora_s.c_str());
 
     /* ---- one finished picture to a file */
     const std::string size_s = std::to_string(r.w) + "x" + std::to_string(r.h);
