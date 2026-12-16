@@ -159,7 +159,7 @@ int         avx_par_force(int threads);
     X(flow_euler)           X(chan_affine)          X(conv2d_nhwc)          X(l2norm_chan)        \
     X(d2s_add)              X(s2d_avg_add)          X(to_rgba8)             X(gelu_tanh)          \
     X(scatter_add_rows)     X(attn_prefix_self)     X(kd_input)             X(kd_step)            \
-    X(gelu_quick)           X(im2col_nhwc)                                                        \
+    X(gelu_quick)           X(im2col_nhwc)          X(max_pool_nhwc)                              \
     /* ---- the upscalers */                                                                      \
     X(add_scaled)           X(pixel_unshuffle)      X(pixel_shuffle)        X(conv2d_dw)          \
     X(attn_swin)            X(attn_xca_map)         X(attn_xca_apply)       X(gate_mix)           \

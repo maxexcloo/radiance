@@ -1059,6 +1059,37 @@ AVX_KERNEL(im2col_nhwc) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ max_pool_nhwc */
+/* torch's MaxPool2d(k, stride, ceil_mode=True) with no padding (libref's definition): y [Ho * Wo,
+ * cin] the largest value of each k x k window of x [Hin, Win * cin], a window clipped where it
+ * overhangs the bottom or right edge. A copy, so exact in any dtype. Parallel over output rows. */
+AVX_KERNEL(max_pool_nhwc) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *Y = &a->t[1];
+    const int64_t cin = p_int(a, "cin", 0), k = p_int(a, "k", 0), st = p_int(a, "stride", 0);
+    if (cin <= 0 || k <= 0 || st <= 0) return RAD_E_SHAPE;
+    if (X->rank != 2 || X->shape[1] % cin) return RAD_E_SHAPE;
+    const int64_t Hin = X->shape[0], Win = X->shape[1] / cin;
+    if (Hin < k || Win < k) return RAD_E_SHAPE;
+    const int64_t Ho = (Hin - k + st - 1) / st + 1, Wo = (Win - k + st - 1) / st + 1;
+    if (rows_of(Y, cin) != Ho * Wo) return RAD_E_SHAPE;
+    const int64_t xr = X->stride[0], xs = laststride(X), ys = laststride(Y);
+    AVX_PARALLEL_FOR_IF(Ho * Wo * cin * k * k >= AVX_PAR_MIN)
+    for (int64_t oy = 0; oy < Ho; ++oy)
+        for (int64_t ox = 0; ox < Wo; ++ox) {
+            const int64_t yb = rowoff(Y, oy * Wo + ox, cin);
+            const int64_t y1 = std::min(oy * st + k, Hin), x1 = std::min(ox * st + k, Win);
+            for (int64_t c = 0; c < cin; ++c) {
+                float m = -INFINITY;
+                for (int64_t iy = oy * st; iy < y1; ++iy)
+                    for (int64_t ix = ox * st; ix < x1; ++ix)
+                        m = std::max(m, ldt(X, iy * xr + (ix * cin + c) * xs));
+                stt(Y, yb + c * ys, m);
+            }
+        }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ conv2d_nhwc */
 /* An image convolution as GEMMs over patch rows. x [Hin, Win * cin] and y [Ho, Wo * cout] are
  * images whose sizes come from the operands, rows at their own pitch and channels contiguous, as
