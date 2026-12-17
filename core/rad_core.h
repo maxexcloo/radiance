@@ -643,6 +643,18 @@ inline bool weight_file_relaid(const Program& prog, const WeightInfo& w, int wor
     return ki && ki->relayout;
 }
 
+/* Whether the file tier can serve `w` as this rank's share of a sharded weight: each plane's
+ * share read row by row (format/share.h), as the loader cuts it, then relaid as
+ * weight_file_relaid does or, stored as it is, taken as it is. */
+inline bool weight_file_share(const Program& prog, const WeightInfo& w, int world_size) {
+    if (w.decl.shard == RAD_SHARD_NONE || world_size <= 1) return false;
+    if (w.widen || w.narrow || !w.row_order.empty()) return false;
+    if (w.n_sel <= 0 || w.n_sel > RAD_ENC_MAX_PLANES) return false;
+    if (w.identity) return true;
+    const RadKernelInfo* ki = weight_layout_kernel(prog, w);
+    return ki && ki->relayout;
+}
+
 /* ================================================================== requests */
 
 /* Where prefix-cache KV went when the cache gave it up, and why (PrefixCache::Stats::drop,
@@ -1214,7 +1226,9 @@ struct Config {
      * RAD_ACCESS_PER_REQUEST (the vision tower, and an audio encoder where present). Vram, the
      * default, keeps it on the card. Ram pins it in its own host memory, `tower_host_mib` per rank
      * on top of host_pool_mib like the embedding; the encoder reads it over the link once per
-     * image, and its VRAM goes to the KV cache. */
+     * image, and its VRAM goes to the KV cache. Disk leaves its layers on the file tier, read from
+     * the container each request through the layer stager; `tower_host_mib` is then the file
+     * tier's pinned staging slots. */
     TablePlacement tower_placement = TablePlacement::Vram;
     TablePlacement tower_resolved  = TablePlacement::Vram;
     int64_t        tower_host_mib  = 0;

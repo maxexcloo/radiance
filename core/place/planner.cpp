@@ -12,6 +12,7 @@
 #include "planner.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -200,6 +201,38 @@ static void resolve_sites(const Program& prog, std::vector<uint8_t>* host_ok,
     }
 }
 
+/* MoveUnit::file_direct for one weight: the file tier can stage it, as stored or relaid. With
+ * `share`, for a tower under --vision-tower-placement disk only, also as this rank's share of a
+ * sharded weight, read row by row into a staging slot (Mover::resolve_stage_source). */
+static bool file_ok(const Program& prog, const WeightInfo& wi, bool container, bool relayout,
+                    bool share) {
+    const int ws = prog.ctx.world_size;
+    if (!container) return false;
+    if (weight_file_direct(wi, ws)) return true;
+    if (!relayout) return false;
+    if (weight_file_relaid(prog, wi, ws)) return weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES;
+    return share && weight_file_share(prog, wi, ws);
+}
+
+/* The tower layers --vision-tower-placement disk can stage: the layer stager holds one layer at a
+ * time, so no two may be read by interleaved ops. The most layers whose op spans {layer, first,
+ * last} are disjoint, earliest last op first, so a layer enclosing others (a timestep MLP around
+ * each block's modulation) is the one left out. */
+static std::set<int32_t> disjoint_layers(std::vector<std::array<int32_t, 3>> spans) {
+    std::sort(spans.begin(), spans.end(),
+              [](const std::array<int32_t, 3>& a, const std::array<int32_t, 3>& b) {
+                  return a[2] < b[2];
+              });
+    std::set<int32_t> keep;
+    int32_t end = -1;
+    for (const auto& s : spans)
+        if (s[1] > end) {
+            keep.insert(s[0]);
+            end = s[2];
+        }
+    return keep;
+}
+
 /* Planner::build_units and pin_mapped replayed without a Plan, for the budget resolver that runs
  * before a Planner exists. Keep in step with those two; resolve_sites is shared. */
 void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement embedding,
@@ -215,7 +248,8 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
      * (layer, expert). */
     struct U { int32_t layer = -1, expert = -1; int64_t bytes = 0; bool mapped = false;
                bool emb = false, ngram = false, host = true, direct = true, file_ok = true;
-               int access = -1; };
+               bool file_tower = true;
+               int access = -1; int32_t first = -1, last = -1; };
     std::map<std::pair<int32_t, int32_t>, size_t> by_group;
     std::vector<U> units;
 
@@ -246,12 +280,12 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         /* pin_mapped: the whole unit is mapped, not the one weight. */
         if (w < device_ok.size() && !device_ok[w]) mu.mapped = true;
         if (!weight_file_direct(wi, prog.ctx.world_size)) mu.direct = false;
-        if (!container ||
-            !(weight_file_direct(wi, prog.ctx.world_size) ||
-              (file_relayout && weight_file_relaid(prog, wi, prog.ctx.world_size) &&
-               weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES)))
-            mu.file_ok = false;
+        if (!file_ok(prog, wi, container, file_relayout, false)) mu.file_ok = false;
+        if (!file_ok(prog, wi, container, file_relayout, true)) mu.file_tower = false;
         if (w < host_ok.size() && !host_ok[w]) mu.host = false;
+        if (wi.first_use_op >= 0 && (mu.first < 0 || wi.first_use_op < mu.first))
+            mu.first = wi.first_use_op;
+        mu.last = std::max(mu.last, wi.last_use_op);
         /* build_units: the group's strongest access class, which says whether it is a tower's. */
         if (mu.access < 0 || access_strength(wi.decl.access) > access_strength(mu.access))
             mu.access = wi.decl.access;
@@ -265,6 +299,16 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
     for (U& mu : units) mu.mapped = mapped_unit(mu.mapped, container && mu.direct, host_backend);
     std::map<int32_t, int64_t> layer_experts;
     std::set<int64_t> expert_strides;
+    std::map<int64_t, int64_t> tower_strides;
+    /* pin_towers under disk: the tower's layer units the file tier can stage and a pass reads. */
+    auto disk_tower = [](const U& mu) {
+        return mu.access == RAD_ACCESS_PER_REQUEST && !mu.mapped && mu.expert < 0 &&
+               mu.layer >= 0 && mu.file_tower && mu.first >= 0;
+    };
+    std::vector<std::array<int32_t, 3>> spans;
+    for (const U& mu : units)
+        if (disk_tower(mu)) spans.push_back({ mu.layer, mu.first, mu.last });
+    const std::set<int32_t> staged = disjoint_layers(spans);
     bool ngram_host = true;
     for (const U& mu : units) if (mu.ngram && !mu.host) ngram_host = false;
     for (const U& mu : units) {
@@ -280,6 +324,11 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         if (mu.access == RAD_ACCESS_PER_REQUEST && !mu.mapped && mu.expert < 0) {
             out->tower += b;
             if (mu.emb) out->tower_lookup += b;
+            if (disk_tower(mu) && staged.count(mu.layer)) {
+                out->tower_file += b;
+                out->tower_file_max = std::max(out->tower_file_max, b);
+                ++tower_strides[b];
+            }
         }
         /* pin_mapped: an n-gram table a device kernel reads stays off the card unless it was
          * placed in VRAM. */
@@ -311,6 +360,10 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
                              RAD_ALIGN_UNIT;
     for (const auto& le : layer_experts)
         out->expert_layer_max = std::max(out->expert_layer_max, le.second);
+    /* finish(): a staging ring and tail pad a layer slab class the file tier's towers fall in. */
+    for (const auto& ts : tower_strides)
+        out->tower_ring += std::min<int64_t>(RAD_PLACE_STAGE_RING, ts.second) * ts.first +
+                           RAD_ALIGN_UNIT;
     out->ngram_host = out->ngram > 0 && ngram_host;
     out->n_units = (int64_t)units.size();
 }
@@ -456,11 +509,7 @@ void Planner::build_units(const Program& prog, Plan* p) {
         mu.weights.push_back(w);
         mu.offset.push_back(at);
         mu.bytes = at + weight_bytes(wi);
-        if (!in_.container ||
-            !(weight_file_direct(wi, prog.ctx.world_size) ||
-              (in_.file_relayout && weight_file_relaid(prog, wi, prog.ctx.world_size) &&
-               weight_bytes(wi) <= RAD_PLACE_FILE_WINDOW_BYTES)))
-            mu.file_direct = false;
+        if (!file_ok(prog, wi, in_.container, in_.file_relayout, false)) mu.file_direct = false;
         /* The drafter's own weights (the "mtp." namespace) run on every draft pass of every
          * decode step; the expert fill pins them in the host pool ahead of everything ranked. */
         if (wi.name.rfind("mtp.", 0) == 0) mu.draft_head = true;
@@ -1077,7 +1126,7 @@ void Planner::finish(const Program& prog, Plan* p) {
             pl.reason = mu.reason;
             pl.bytes = weight_bytes(prog.weights[w]);
             p->totals.bytes[(int)mu.tier] += pl.bytes;
-            if (mu.host_forced) p->forced_host_used += pl.bytes;
+            if (mu.forced && mu.tier == Tier::HostPinned) p->forced_host_used += pl.bytes;
         }
     }
     for (size_t w = 1; w < prog.weights.size(); ++w) {
@@ -1133,7 +1182,7 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
         mu.tier = Tier::HostPinned;
         mu.site = Site::DeviceZeroCopy;
         mu.movable = false;
-        mu.host_forced = true;
+        mu.forced = true;
         mu.reason = "--embedding-placement ram; read over the link in place";
         RAD_INFO("placement: '%s' (%s) in the pinned host pool, read in place "
                  "(--embedding-placement ram%s)", name.c_str(), humanb(mu.bytes).c_str(),
@@ -1154,23 +1203,49 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
  * strategy runs, read in place at the DeviceZeroCopy site once per image or clip; text-only
  * requests never touch it. A tower unit is a non-expert unit with access RAD_ACCESS_PER_REQUEST,
  * the same test weight_footprint uses. It is tested by access class, not level, because a tower
- * has both model-level weights (a stem, a merger) and layer units (its blocks). */
+ * has both model-level weights (a stem, a merger) and layer units (its blocks).
+ *
+ * --vision-tower-placement disk: the tower's layer units the file tier can stage go there instead,
+ * read from the container through the layer stager's ring each time a pass reaches them; a
+ * model-level one has no stager and disjoint_layers leaves out a layer whose ops interleave with
+ * another's, so those stay with the strategy. */
 int Planner::pin_towers(const Config& cfg, Plan* p) const {
-    if (cfg.tower_resolved != TablePlacement::Ram) return RAD_OK;
-    auto tower = [](const MoveUnit& mu) {
+    const TablePlacement at = cfg.tower_resolved;
+    if (at != TablePlacement::Ram && at != TablePlacement::Disk) return RAD_OK;
+    const char* flag = at == TablePlacement::Ram ? "--vision-tower-placement ram"
+                                                 : "--vision-tower-placement disk";
+    auto any = [](const MoveUnit& mu) {
         return mu.access == RAD_ACCESS_PER_REQUEST && mu.expert < 0 && mu.tier != Tier::Mapped &&
-               !mu.host_forced;
+               !mu.forced;
+    };
+    auto disk = [&](const MoveUnit& mu) {
+        if (!any(mu) || mu.layer < 0 || mu.first_use_op < 0) return false;
+        for (rad_weight w : mu.weights)
+            if (!file_ok(*in_.program, in_.program->weights[w], in_.container, in_.file_relayout,
+                         true))
+                return false;
+        return true;
+    };
+    std::vector<std::array<int32_t, 3>> spans;
+    if (at == TablePlacement::Disk)
+        for (const MoveUnit& mu : p->units)
+            if (disk(mu)) spans.push_back({ mu.layer, mu.first_use_op, mu.last_use_op });
+    const std::set<int32_t> staged = disjoint_layers(spans);
+    auto tower = [&](const MoveUnit& mu) {
+        return at == TablePlacement::Ram ? any(mu) : disk(mu) && staged.count(mu.layer) > 0;
     };
     int64_t need = 0, n = 0;
     for (const MoveUnit& mu : p->units)
         if (tower(mu)) { need += mu.slot_bytes; ++n; }
-    /* Engine::plan resolves Ram only where weight_footprint found a tower by the same test. */
+    /* Engine::plan resolves Ram or Disk only where weight_footprint found a tower by the same
+     * test. */
     if (!n) {
-        RAD_ERR("placement: --vision-tower-placement ram found no weight read once per request");
-        p->notes.push_back("--vision-tower-placement ram: no encoder tower to place");
+        RAD_ERR("placement: %s found no weight read once per request%s", flag,
+                at == TablePlacement::Disk ? " that the file tier can read" : "");
+        p->notes.push_back(fmt("%s: no encoder tower to place", flag));
         return RAD_E_STATE;
     }
-    if (need > p->host_budget) {
+    if (at == TablePlacement::Ram && need > p->host_budget) {
         RAD_ERR("placement: --vision-tower-placement ram: the encoder towers need %s of the pinned "
                 "host pool and %s of it is left%s", humanb(need).c_str(),
                 humanb(p->host_budget).c_str(),
@@ -1181,16 +1256,26 @@ int Planner::pin_towers(const Config& cfg, Plan* p) const {
     }
     for (MoveUnit& mu : p->units) {
         if (!tower(mu)) continue;
+        mu.movable = false;
+        mu.forced = true;
+        if (at == TablePlacement::Disk) {
+            p->tower_file_bytes += mu.slot_bytes;
+            mu.tier = Tier::SSD;
+            mu.site = Site::DeviceStaged;
+            mu.reason = "--vision-tower-placement disk; read from the container each request";
+            continue;
+        }
         p->host_budget -= mu.slot_bytes;
         p->tower_host_bytes += mu.slot_bytes;
         mu.tier = Tier::HostPinned;
         mu.site = Site::DeviceZeroCopy;
-        mu.movable = false;
-        mu.host_forced = true;
         mu.reason = "--vision-tower-placement ram; read over the link in place";
     }
-    RAD_INFO("placement: the encoder towers, %lld units (%s), in the pinned host pool, read in place "
-             "(--vision-tower-placement ram)", (long long)n, humanb(need).c_str());
+    RAD_INFO("placement: the encoder towers, %lld units (%s), %s (%s)", (long long)n,
+             humanb(need).c_str(),
+             at == TablePlacement::Ram ? "in the pinned host pool, read in place"
+                                       : "on the file tier, read from the container each request",
+             flag);
     return RAD_OK;
 }
 
@@ -1211,7 +1296,7 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
     }
     const int32_t trunk = (int32_t)prog.meta.n_layers;
     auto draft = [&](const MoveUnit& mu) {
-        return mu.expert >= 0 && mu.layer >= trunk && mu.tier != Tier::Mapped && !mu.host_forced;
+        return mu.expert >= 0 && mu.layer >= trunk && mu.tier != Tier::Mapped && !mu.forced;
     };
     int64_t need = 0, n = 0, widest = 0;
     for (const MoveUnit& mu : p->units)
@@ -1238,7 +1323,7 @@ int Planner::pin_draft_experts(const Program& prog, const Config& cfg, Plan* p) 
         mu.tier = Tier::HostPinned;
         mu.site = Site::DeviceZeroCopy;
         mu.movable = false;
-        mu.host_forced = true;
+        mu.forced = true;
         mu.reason = "--draft-expert-placement host; read over the link in place";
     }
     RAD_INFO("placement: the drafter's experts, %lld units (%s, widest %s), in the pinned host "
@@ -1271,7 +1356,7 @@ void Planner::pin_hot(const Config& cfg, Plan* p) const {
     p->profile_units = (int64_t)shares.size();
     int64_t pinned = 0, left = 0;
     for (MoveUnit& mu : p->units) {
-        if (mu.expert < 0 || mu.tier == Tier::Mapped || mu.host_forced) continue;
+        if (mu.expert < 0 || mu.tier == Tier::Mapped || mu.forced) continue;
         if (mu.profile_share <= threshold) continue;
         if (mu.tier != Tier::VRAM) { ++left; continue; }
         mu.pinned = true;
@@ -1325,19 +1410,21 @@ int Planner::plan(Plan* out) {
      * in the host pool, or the fill could exhaust it and the mover refuse the plan. Sized from the
      * widest class carrying a layer unit, the only kind either offload strategy spills; this
      * upper-bounds what the mover computes. A model with routed units also reserves the read
-     * windows, since which units reach the file tier is decided only by the fill below. */
-    if (ssd_) {
+     * windows, since which units reach the file tier is decided only by the fill below. Without
+     * --weights-disk-tier only the towers pin_towers put there are read from it. */
+    if (ssd_ || out->tower_file_bytes > 0) {
         int64_t widest = 0;
         bool routed = false;
         for (const MoveUnit& mu : out->units) {
-            if (mu.access == RAD_ACCESS_CONDITIONAL && mu.layer >= 0) routed = true;
-            if (mu.layer < 0 || mu.slab_class < 0) continue;
+            if (ssd_ && mu.access == RAD_ACCESS_CONDITIONAL && mu.layer >= 0) routed = true;
+            if (mu.layer < 0 || mu.slab_class < 0 || (!ssd_ && mu.tier != Tier::SSD)) continue;
             widest = std::max(widest, out->classes[(size_t)mu.slab_class].stride);
         }
         const int64_t windows = routed ? (int64_t)RAD_PLACE_FILE_WINDOWS *
                                          RAD_PLACE_FILE_WINDOW_BYTES : 0;
         const int64_t need = file_stage_reserve(widest, routed);
         if (need > 0) {
+            /* Strict: the tower's own pool (tower_host_need) is this reserve and a MiB more. */
             if (need >= out->host_budget) {
                 RAD_ERR("placement: the file tier needs %s of pinned staging (%d slots of %s%s) "
                         "and --host-pool-mib is %s. Raise it, or drop --weights-disk-tier.",
@@ -1486,6 +1573,9 @@ std::string Plan::report(const Program& prog) const {
     if (tower_host_bytes)
         s += fmt("  encoder tower %12s  %12s   (--vision-tower-placement ram, pinned, read in place)\n",
                  "-", humanb(tower_host_bytes).c_str());
+    if (tower_file_bytes)
+        s += fmt("  encoder tower %12s  %12s   (--vision-tower-placement disk, in the ssd tier)\n",
+                 "-", humanb(tower_file_bytes).c_str());
     if (draft_host_bytes)
         s += fmt("  drafter       %12s  %12s   (--draft-expert-placement host, pinned, read in place)\n",
                  "-", humanb(draft_host_bytes).c_str());

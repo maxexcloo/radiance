@@ -83,12 +83,13 @@ struct MoveUnit {
                                   * copy, so its demotion is a drop. Unfunded units keep full
                                   * residency but demote the classic way (D2H, donor first). */
     bool    pinned = false;      /* a decode-hot resident --expert-pin-top kept: heat never demotes it */
-    bool    host_forced = false; /* a placement flag put it in the pinned pool: the embedding's,
-                                  * the encoder tower's or the draft head's experts' */
+    bool    forced = false;      /* a placement flag placed it: the embedding's and the draft
+                                  * head's experts' in the pinned pool, the encoder tower's there
+                                  * or on the file tier */
 
     /* Placed before any strategy runs, so every assignment pass skips it and no VRAM total counts
-     * it: the mapped tier, --embedding-placement ram and --vision-tower-placement ram. */
-    bool preplaced() const { return tier == Tier::Mapped || host_forced; }
+     * it: the mapped tier, --embedding-placement ram and --vision-tower-placement ram or disk. */
+    bool preplaced() const { return tier == Tier::Mapped || forced; }
     const char* reason = "fits in vram";   /* a fixed string for the report */
 
     /* The group's internal layout, computed once here: `offset[i]` is where weights[i] sits in the
@@ -237,9 +238,11 @@ public:
     int64_t file_windows = 0;          /* the read windows' part of it */
     /* --embedding-placement ram and --vision-tower-placement ram: host-pool bytes each flag's units
      * took before any strategy ran, reported apart from the pooled units. `forced_host_used` is
-     * both flags' weight bytes, as the tier totals count them; the pooled figures exclude it. */
+     * both flags' weight bytes, as the tier totals count them; the pooled figures exclude it.
+     * `tower_file_bytes` is what --vision-tower-placement disk left on the file tier. */
     int64_t embedding_host_bytes = 0;
     int64_t tower_host_bytes = 0;
+    int64_t tower_file_bytes = 0;
     int64_t draft_host_bytes = 0;
     int64_t forced_host_used = 0;
     /* --expert-profile and --expert-pin-top: the units the planner pinned resident, the profiled
@@ -401,6 +404,11 @@ struct WeightFootprint {
     /* The part of `tower` that is also `embedding`: a tower's model-level table read once a
      * request and only by embed_lookup (Gemma 4's patch-position tables). See tower_pin_bytes. */
     int64_t tower_lookup = 0;
+    /* The part of `tower` --vision-tower-placement disk leaves on the file tier (its layer units the
+     * file tier can stage), the widest such unit, and the staging ring they need in VRAM. */
+    int64_t tower_file     = 0;
+    int64_t tower_file_max = 0;
+    int64_t tower_ring     = 0;
     /* A device kernel reads the n-gram table, so it can be on the card or read over the link from
      * pinned host memory; without one only the host gather reads it, from RAM or the container. */
     bool    ngram_device = false;
@@ -428,6 +436,26 @@ inline int64_t tower_pin_bytes(const WeightFootprint& wf, TablePlacement embeddi
  * RAD_PLACE_FILE_STAGE_SLOTS of the widest per-layer unit, plus the read windows when a routed
  * layer can stream from the container. Shared by Planner::plan and the budget. */
 int64_t file_stage_reserve(int64_t widest, bool routed);
+
+/* What --vision-tower-placement takes off one rank's card: ram the pinned towers, disk the towers
+ * on the file tier less the ring they are staged through. */
+inline int64_t tower_off_card(const WeightFootprint& wf, TablePlacement tower,
+                              TablePlacement embedding) {
+    if (tower == TablePlacement::Ram) return tower_pin_bytes(wf, embedding);
+    if (tower == TablePlacement::Disk) return wf.tower_file - wf.tower_ring;
+    return 0;
+}
+
+/* The pinned host memory --vision-tower-placement takes a rank: ram the towers, disk the file
+ * tier's staging. A MiB more for disk, since Planner::plan refuses staging that is the whole
+ * pool. */
+inline int64_t tower_host_need(const WeightFootprint& wf, TablePlacement tower,
+                               TablePlacement embedding) {
+    if (tower == TablePlacement::Ram) return tower_pin_bytes(wf, embedding);
+    if (tower == TablePlacement::Disk && wf.tower_file > 0)
+        return file_stage_reserve(wf.tower_file_max, false) + ((int64_t)1 << 20);
+    return 0;
+}
 
 /* VRAM the file stager's two routed-layer buffers need at worst (every expert of the largest
  * routed layer on the file tier), matching Plan::file_stage_vram. Caps `expert_floor` when

@@ -181,8 +181,9 @@ int DirectFile::read_at(void* dst, int64_t off, int64_t bytes) {
     if (aligned) return pread_exact(fd_, dst, bytes, off);
 
     /* O_DIRECT rejects unaligned transfers with EINVAL, so read an aligned superset through the
-     * bounce and copy out. This serves file tails and header/footer reads, never the mover; a
-     * step-path read landing here indicates a layout bug. */
+     * bounce and copy out. This serves file tails, header/footer reads and the rows of a sharded
+     * tower weight (FileTier::read_exact); any other step-path read landing here indicates a
+     * layout bug. */
     RAD_TRY(bounce_ready());
 
     const int64_t lo = align_down(off, A);

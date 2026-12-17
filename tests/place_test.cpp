@@ -4033,6 +4033,229 @@ TEST(tower_ram_refuses_a_pool_too_small_and_a_program_with_no_tower) {
     CHECK_EQ(Planner(tin).plan(&plan2), RAD_E_STATE);
 }
 
+/* --vision-tower-placement disk: the tower's blocks go to the file tier before any strategy runs,
+ * staged each request, and nothing of the tower is pinned; the stem and the merger, model-level
+ * and so outside the layer stager, stay with the strategy. The footprint the resolver reads counts
+ * the same units, and the staging slots and ring they need. */
+TEST(tower_disk_leaves_the_tower_blocks_on_the_file_tier_and_pins_none) {
+    Fixture f;
+    build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);
+    add_tower(f, /*first_layer=*/2, /*blocks=*/3, /*per_block=*/2 * MiB);
+    /* A timestep MLP read around a block's modulation, as H3's: the stager holds one layer at a
+     * time, so the enclosing layer stays on the card and the one inside it is staged. */
+    const rad_weight mlp = f.weight("tmb.l1.weight", 1 * MiB, RAD_ACCESS_PER_REQUEST, 10, -1);
+    const rad_weight mod = f.weight("blk.0.mod.weight", 2 * MiB, RAD_ACCESS_PER_REQUEST, 11, -1);
+    f.op("vit_gemm", {mlp}, false);
+    f.op("vit_gemm", {mod}, false);
+    f.op("vit_gemm", {mlp}, false);
+    WeightFootprint fp;
+    weight_footprint(f.prog, &fp, TablePlacement::Vram, TablePlacement::Disk, false, true);
+    CHECK_EQ(fp.tower_file, 4 * 2 * MiB);
+    CHECK_EQ(fp.tower_file_max, 2 * MiB);
+    CHECK_EQ(fp.tower_ring, 2 * 2 * MiB + (int64_t)RAD_ALIGN_UNIT);
+    CHECK_EQ(tower_off_card(fp, TablePlacement::Disk, TablePlacement::Vram),
+             fp.tower_file - fp.tower_ring);
+    CHECK_EQ(tower_host_need(fp, TablePlacement::Disk, TablePlacement::Vram),
+             file_stage_reserve(2 * MiB, false) + MiB);
+
+    Config cfg = make_config("all_vram", 13);   /* the text model, stem, merger and the MLP */
+    cfg.tower_resolved = TablePlacement::Disk;
+    cfg.tower_host_mib = tower_host_need(fp, TablePlacement::Disk, TablePlacement::Vram) / MiB;
+    Plan plan;
+    CHECK_OK(run_plan(f.prog, cfg, &plan));
+    int on_file = 0;
+    for (const MoveUnit& mu : plan.units) {
+        if (mu.access != RAD_ACCESS_PER_REQUEST) continue;
+        if (mu.layer < 0 || mu.layer == 10) {
+            CHECK(mu.tier == Tier::VRAM);
+            continue;
+        }
+        CHECK(mu.tier == Tier::SSD);
+        CHECK(mu.site == Site::DeviceStaged);
+        CHECK(mu.preplaced());
+        CHECK(!mu.movable);
+        ++on_file;
+    }
+    CHECK_EQ(on_file, 4);
+    CHECK_EQ(plan.tower_file_bytes, fp.tower_file);
+    CHECK_EQ(plan.tower_host_bytes, 0ll);
+    CHECK_EQ(plan.forced_host_used, 0ll);
+    CHECK_EQ(plan.totals.bytes[(int)Tier::HostPinned], 0ll);
+    CHECK_EQ(plan.file_stage_reserve, file_stage_reserve(2 * MiB, false));
+    CHECK(plan.report(f.prog).find("--vision-tower-placement disk") != std::string::npos);
+}
+
+namespace {
+
+/* A [R, C] byte matrix read once a request, as H3's text encoder declares one: this rank's share
+ * of it under `shard` at `world` ranks, the entry whole in the container. */
+rad_weight tower_matrix(Fixture& f, const std::string& name, int64_t R, int64_t C, int shard,
+                        int32_t layer, int world) {
+    WeightInfo w;
+    w.name = name;
+    rad_enc_clear(&w.enc);
+    rad_enc_add_plane(&w.enc, "codes", RAD_U8, 1, 1);
+    w.enc_known = true;
+    w.decl.dtype = RAD_U8;
+    w.decl.rank = 2;
+    w.decl.shard = shard;
+    w.decl.access = RAD_ACCESS_PER_REQUEST;
+    w.decl.group.layer = layer;
+    w.decl.group.expert = -1;
+    const int64_t r = shard == RAD_SHARD_ROW ? R / world : R;
+    const int64_t c = shard == RAD_SHARD_COL ? C / world : C;
+    w.decl.shape[0] = r;
+    w.decl.shape[1] = c;
+    w.n_sel = 1;
+    w.sel[0] = 0;
+    w.sel_rows[0] = r;
+    w.sel_cols[0] = c;
+    w.logical_bytes = w.stored_bytes = r * c;
+    w.align = RAD_ALIGN_UNIT;
+    f.prog.weights.push_back(w);
+    return (rad_weight)(f.prog.weights.size() - 1);
+}
+
+}  /* namespace */
+
+/* Under --tp 2 a tower's matrices are sharded, so the file tier reads each rank's share, not the
+ * entry: a ROW share's rows in one read, a COL share's rows whole with this rank's columns kept,
+ * a replicated weight whole. Each rank's staged copy must be its own share of the container,
+ * worked out here from the rows and columns it owns rather than from the loader's cut. */
+TEST(tower_disk_stages_each_ranks_share_of_a_sharded_tower) {
+    const int64_t R = 512, C = 3072;
+    const int world = 2, blocks = 3;
+    const std::string path = own_file("place_test_tower_share.rad");
+    struct FileGuard {
+        std::string p;
+        ~FileGuard() { std::remove(p.c_str()); }
+    } guard{path};
+    for (int rank = 0; rank < world; ++rank) {
+        Fixture f;
+        f.prog.ctx.rank = rank;
+        f.prog.ctx.world_size = world;
+        build_dense(f, 1, 1 * MiB, /*host_kernel=*/false);
+        std::vector<rad_weight> tw;
+        for (int b = 0; b < blocks; ++b) {
+            const std::string n = "te.blk." + std::to_string(b);
+            const rad_weight q =
+                tower_matrix(f, n + ".attn_qkv.weight", R, C, RAD_SHARD_ROW, 1 + b, world);
+            const rad_weight o =
+                tower_matrix(f, n + ".attn_output.weight", R, C, RAD_SHARD_COL, 1 + b, world);
+            const rad_weight g =
+                tower_matrix(f, n + ".attn_norm.weight", 1, C, RAD_SHARD_NONE, 1 + b, world);
+            f.op("gemm", {q, o, g}, false);
+            tw.insert(tw.end(), {q, o, g});
+        }
+
+        /* The container: every weight's entry whole, each byte container_byte(offset). */
+        int64_t off = 4 * (int64_t)RAD_ALIGN_UNIT;
+        for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
+            WeightInfo& wi = f.prog.weights[w];
+            const bool whole = wi.decl.rank == 1 || wi.decl.shard == RAD_SHARD_NONE;
+            wi.file_offset = (uint64_t)off;
+            wi.file_plane_offset[0] = wi.file_offset;
+            off = align_up(off + (whole ? wi.stored_bytes : wi.stored_bytes * world), RAD_ALIGN_UNIT);
+        }
+        std::vector<uint8_t> img((size_t)off);
+        for (int64_t i = 0; i < off; ++i) img[(size_t)i] = container_byte(i);
+        {
+            FILE* fp = std::fopen(path.c_str(), "wb");
+            REQUIRE(fp != nullptr);
+            CHECK_EQ(std::fwrite(img.data(), 1, img.size(), fp), img.size());
+            std::fclose(fp);
+            DirectFile probe;
+            if (probe.open(path.c_str(), RAD_DIO_READ) < 0)
+                SKIP("the working directory has no O_DIRECT");
+        }
+
+        WeightFootprint fp;
+        weight_footprint(f.prog, &fp, TablePlacement::Vram, TablePlacement::Disk, false, true);
+        Config cfg = make_config("all_vram", 0);
+        cfg.tower_resolved = TablePlacement::Disk;
+        cfg.tower_host_mib = tower_host_need(fp, TablePlacement::Disk, TablePlacement::Vram) / MiB;
+        PlannerInput in{&f.prog, &cfg, rank, world, nullptr, 0};
+        in.file_relayout = true;
+        Plan p;
+        REQUIRE_EQ(Planner(in).plan(&p), RAD_OK);
+        for (rad_weight w : tw) {
+            CHECK(p.weight[w].tier == Tier::SSD);
+            CHECK(p.weight[w].site == Site::DeviceStaged);
+        }
+        CHECK_EQ(p.tower_file_bytes, fp.tower_file);
+        CHECK_EQ(p.totals.bytes[(int)Tier::HostPinned], 0ll);
+        /* Only the tower placement reads shares; to --weights-disk-tier a sharded unit stays one
+         * the file tier cannot read. */
+        for (rad_weight w : tw) CHECK(!p.units[(size_t)p.unit_of_weight[w]].file_direct);
+
+        Mover m;
+        MoverConfig mc;
+        mc.container_path = path;
+        REQUIRE_EQ(m.init(f.prog, p, mc), RAD_OK);
+        for (rad_weight w : tw) {
+            const WeightInfo& wi = f.prog.weights[w];
+            if (wi.decl.shard == RAD_SHARD_NONE) continue;
+            PlaneShare sh[RAD_ENC_MAX_PLANES];
+            const int64_t shape[2] = { R, C };
+            REQUIRE_EQ(weight_share(wi, wi.enc, 2, shape, world, rank, sh, nullptr), RAD_OK);
+            m.set_file_share(w, sh, wi.n_sel);
+        }
+        RadStream compute = nullptr;
+        REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+        CHECK_OK(m.bind_compute_stream(compute, 0));
+        LayerStager ls;
+        REQUIRE_EQ(ls.init(f.prog, p, &m), RAD_OK);
+        CHECK_EQ(ls.n_layers(), (size_t)blocks);
+
+        /* This rank's share, from the rows and columns it owns. */
+        auto want = [&](rad_weight w) {
+            const WeightInfo& wi = f.prog.weights[w];
+            const int64_t r = wi.sel_rows[0], c = wi.sel_cols[0];
+            const int64_t full = wi.decl.shard == RAD_SHARD_COL ? C : c;
+            const int64_t r0 = wi.decl.shard == RAD_SHARD_ROW ? rank * r : 0;
+            const int64_t c0 = wi.decl.shard == RAD_SHARD_COL ? rank * c : 0;
+            std::vector<uint8_t> v((size_t)(r * c));
+            for (int64_t i = 0; i < r; ++i)
+                for (int64_t j = 0; j < c; ++j)
+                    v[(size_t)(i * c + j)] =
+                        img[(size_t)wi.file_offset + (size_t)((r0 + i) * full + c0 + j)];
+            return v;
+        };
+        RadBatch b{};
+        b.n_tok = 16;
+        CHECK(ls.begin_pass(&b));
+        for (int32_t h = 0; h < (int32_t)f.prog.ops.size(); ++h) {
+            bool resync = false;
+            CHECK_OK(ls.before_op(h, compute, &resync));
+            if (h >= 2)
+                for (rad_weight w : f.prog.ops[(size_t)h].weights) {
+                    const WeightSlot* sl = m.residency()->lookup(w);
+                    REQUIRE(sl != nullptr && sl->ptr != nullptr);
+                    const int64_t n = f.prog.weights[w].stored_bytes;
+                    std::vector<uint8_t> got((size_t)n);
+                    rad_stream_sync(m.transfer_stream());
+                    REQUIRE_EQ(rad_memcpy_async(got.data(), sl->ptr, n, compute), RAD_OK);
+                    rad_stream_sync(compute);
+                    CHECK(got == want(w));
+                }
+            CHECK_OK(ls.after_op(h, compute));
+        }
+        CHECK_OK(ls.end_pass(compute));
+        CHECK_EQ(m.stats().ssd_reads, (uint64_t)blocks);
+
+        /* A taped pass that reached no tower layer is declined from then on, so its tape plays. */
+        ls.set_tape_key(7);
+        CHECK(ls.begin_pass(&b));
+        bool resync = false;
+        CHECK_OK(ls.before_op(0, compute, &resync));
+        CHECK_OK(ls.end_pass(compute));
+        CHECK(!ls.begin_pass(&b));
+        ls.set_tape_key(0);
+        CHECK(ls.begin_pass(&b));
+        CHECK_OK(ls.end_pass(compute));
+    }
+}
+
 /* A table that is not a whole number of pages still leaves the report's pinned total consistent:
  * the pool slot is charged rounded up while the tier total counts weight bytes, so the report
  * subtracts the same weight bytes it added. */
@@ -4663,7 +4886,7 @@ TEST(draft_experts_pin_to_the_host_pool) {
     for (const MoveUnit& mu : p.units) {
         if (mu.expert < 0) continue;
         if (mu.layer >= 2) {
-            CHECK(mu.host_forced);
+            CHECK(mu.forced);
             CHECK(mu.tier == Tier::HostPinned);
             CHECK(mu.site == Site::DeviceZeroCopy);
             CHECK(!mu.movable);
@@ -4694,7 +4917,7 @@ TEST(draft_placement_auto_leaves_the_head_to_the_strategy) {
     Plan p;
     CHECK_OK(run_plan(f.prog, c, &p));
     for (const MoveUnit& mu : p.units)
-        if (mu.expert >= 0 && mu.layer >= 2) CHECK(!mu.host_forced);
+        if (mu.expert >= 0 && mu.layer >= 2) CHECK(!mu.forced);
     CHECK_EQ(p.draft_host_bytes, (int64_t)0);
 }
 
