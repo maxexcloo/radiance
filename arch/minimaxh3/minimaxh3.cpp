@@ -72,6 +72,11 @@
  *   x += (sigma_i - sigma_i+1) v. The step index is on the device only, so the step's row of the
  *   modulation tables, its timestep and its head's output are gathered by it.
  *
+ *   Another schedule: a pipeline whose sample_sigmas are not its heads' grid (pdd_config.json's
+ *   sigmas) -- the release with a few-step distillation merged in -- steps on its own sigmas, and
+ *   a step reads the dt-weighted mean of the heads whose grid intervals it spans, the grid points
+ *   nearest its two sigmas bounding them, as ComfyUI's MiniMax-H3-Image does.
+ *
  *   Decoder: the video decoder's ViT over one frame, 24 layers of 1024, 16 x 16-latent tiles with
  *   a 2D rotary over row and column, run kImgDecTiles tiles at a time and stitched as the video's
  *   are.
@@ -634,6 +639,12 @@ struct Model {
      * index is on the device only, so the step's table row, timestep and head are gathered by
      * it. */
     std::vector<double> sigmas;
+    /* The heads' grid (H + 1 sigmas, the terminal 0 kept), and on another schedule each step's
+     * mean of them: its first head scaled, then each further head added into its region. */
+    std::vector<double> grid;
+    int64_t H = 0;
+    struct HeadMix { int64_t step, head; bool first; rad_op op; };
+    std::vector<HeadMix> mix;
     int64_t max_refs = 0;
     int32_t vis_start = 0, vis_end = 0;   /* the vision block's marker tokens */
     std::vector<rad_weight> w_pdd, b_pdd;
@@ -712,9 +723,16 @@ static bool is_image(const RadModelMeta* meta) {
                         "MiniMaxH3ImageModularPipeline");
 }
 
+/* The heads' grid: pdd_config.json's sigmas, or the pipeline's when the container has none. */
+static std::vector<double> head_grid(const RadModelMeta* meta) {
+    std::vector<double> grid = meta_list(meta, "pdd_config.sigmas");
+    return grid.empty() ? meta_list(meta, "pipeline.sample_sigmas") : grid;
+}
+
 static int check_format_image(const RadModelMeta* meta) {
     const std::vector<double> pl = meta_list(meta, "transformer.patch_size");
     const std::vector<double> sg = meta_list(meta, "pipeline.sample_sigmas");
+    const std::vector<double> grid = head_grid(meta);
     const double pp = (double)kPatch;
     const bool patch_ok = pl.size() == 3 && pl[0] == 1.0 && pl[1] == pp && pl[2] == pp;
     const int64_t heads = rad_meta_geti(meta, "transformer.num_pdd_heads", 0);
@@ -722,13 +740,33 @@ static int check_format_image(const RadModelMeta* meta) {
         rad_meta_geti(meta, "transformer.rope_freq_dim", 0) != 16 ||
         rad_meta_geti(meta, "vae.latent_channels", 0) != kC ||
         rad_meta_geti(meta, "vae.decoder_num_register_tokens", 0) != kRegs ||
-        heads < 1 || heads > kMaxSteps || (int64_t)sg.size() != heads + 1 || sg.back() != 0.0) {
+        heads < 1 || heads > kMaxSteps || (int64_t)grid.size() != heads + 1 ||
+        grid.back() != 0.0 || sg.size() < 2 || (int64_t)sg.size() > kMaxSteps + 1 ||
+        sg.back() != 0.0) {
         fprintf(stderr, "radiance: minimaxh3: the transformer, VAE or schedule is not MiniMax-H3-"
-                        "Image's (patch 1x2x2, 24 latent channels, a head for each of the "
-                        "pipeline's sample_sigmas but the terminal 0)\n");
+                        "Image's (patch 1x2x2, 24 latent channels, a head for each of its grid's "
+                        "sigmas but the terminal 0, sample_sigmas ending at 0)\n");
         return RAD_E_UNSUPPORTED;
     }
     return RAD_OK;
+}
+
+/* The heads a step from sigma s to sn reads and their weights, which sum to 1. */
+static std::vector<std::pair<int64_t, double>> head_span(const std::vector<double>& grid,
+                                                         double s, double sn) {
+    const int64_t H = (int64_t)grid.size() - 1;
+    auto nearest = [&](double x) {
+        int64_t k = 0;
+        for (int64_t i = 1; i <= H; ++i)
+            if (std::fabs(grid[(size_t)i] - x) < std::fabs(grid[(size_t)k] - x)) k = i;
+        return k;
+    };
+    const int64_t a = std::min(nearest(s), H - 1), e = std::max(nearest(sn), a + 1);
+    const double span = grid[(size_t)a] - grid[(size_t)e];
+    std::vector<std::pair<int64_t, double>> w;
+    for (int64_t k = a; k < e; ++k)
+        w.push_back({ k, (grid[(size_t)k] - grid[(size_t)k + 1]) / span });
+    return w;
 }
 
 static int check_format(const RadModelMeta* meta) {
@@ -1471,13 +1509,35 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.op_hcast = cast_op(b, (int64_t)kHeadRows, D, "bf16", "f32", m.b_hn, m.b_hf);
     m.b_vel = decl_b(b, nm.f("dit.vel"), RAD_F32, { m.maxV, kPatchVals });
     if (m.image) {
-        /* Every step's head over the image's rows, a region each, then the step's region. */
-        const int64_t S = m.S;
-        m.b_pdd_out = decl_b(b, nm.f("dit.pdd"), RAD_F32, { S * m.maxV, kPatchVals });
-        m.w_pdd.assign((size_t)S, 0);
-        m.b_pdd.assign((size_t)S, 0);
-        m.op_pdd.assign((size_t)S, 0);
-        for (int64_t k = 0; k < S; ++k) {
+        /* Every head over the image's rows, a region each, then the step's region: the step's
+         * head's, or on another schedule a region a step after the heads' for its mean. */
+        const int64_t S = m.S, H = m.H;
+        std::vector<std::vector<std::pair<int64_t, double>>> spans((size_t)S);
+        bool own = S == H;
+        for (int64_t s = 0; s < S; ++s) {
+            spans[(size_t)s] = head_span(m.grid, m.sigmas[(size_t)s],
+                                         s + 1 < S ? m.sigmas[(size_t)s + 1] : 0.0);
+            own = own && spans[(size_t)s].size() == 1 && spans[(size_t)s][0].first == s;
+        }
+        m.b_pdd_out = decl_b(b, nm.f("dit.pdd"), RAD_F32, { (H + (own ? 0 : S)) * m.maxV,
+                                                            kPatchVals });
+        for (int64_t s = 0; s < S && !own; ++s)
+            for (const auto& [k, w] : spans[(size_t)s]) {
+                const bool first = k == spans[(size_t)s][0].first;
+                const rad_op op = rw(b, RAD_OP(b, "add_scaled",
+                                               RAD_PARAMS(RAD_RANGE("M", 1, m.maxV),
+                                                          RAD_INT("n", kPatchVals),
+                                                          RAD_F64("alpha", first ? w - 1.0 : w),
+                                                          RAD_STR("dtype", "f32")),
+                                               RAD_NOWEIGHTS),
+                                     { m.b_pdd_out }, { m.b_pdd_out });
+                if (!op) return RAD_E_INVAL;
+                m.mix.push_back({ s, k, first, op });
+            }
+        m.w_pdd.assign((size_t)H, 0);
+        m.b_pdd.assign((size_t)H, 0);
+        m.op_pdd.assign((size_t)H, 0);
+        for (int64_t k = 0; k < H; ++k) {
             const int ki = (int)k;
             m.op_pdd[(size_t)k] = dense_bias(b, nm, nm.f("dit.pdd.%d", ki),
                                              nm.ckpt("transformer.pdd_proj_out.%d", ki), RAD_F32,
@@ -2921,10 +2981,11 @@ static int declare_image(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
     }
     rad_note(b, "rank %d/%d: MiniMax-H3-Image -- text encoder %lld layers, refiner 2 and DiT %lld "
-                "blocks, %lld steps of their own heads, %lld reference pictures, image decoder "
+                "blocks, %lld steps on %lld heads, %lld reference pictures, image decoder "
                 "%lld tiles at most (%lld a rank)",
              m.gt.rank, m.gt.world, (long long)m.gt.n_layer, (long long)m.gd.n_layer,
-             (long long)m.S, (long long)refs, (long long)m.tiles, (long long)m.tpr);
+             (long long)m.S, (long long)m.H, (long long)refs, (long long)m.tiles,
+             (long long)m.tpr);
     return RAD_OK;
 }
 
@@ -2956,6 +3017,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const std::vector<double> sg = meta_list(meta, "pipeline.sample_sigmas");
         m.sigmas.assign(sg.begin(), sg.end() - 1);
         m.S = (int64_t)m.sigmas.size();
+        m.grid = head_grid(meta);
+        m.H = (int64_t)m.grid.size() - 1;
         m.lanes = 1;
         m.segs = kImgCells;
         m.max_refs = img_refs(ctx->gen_max_refs);
@@ -4306,12 +4369,19 @@ static void step_img_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     for (int64_t r0 = 0; r0 < nimg; r0 += kHeadRows) {
         const int64_t k = std::min<int64_t>(kHeadRows, nimg - r0);
         RAD_ISSUE_N(c, m.op_hcast, k, brow_slice(m.b_hn, vseg + r0, k, D), brows(m.b_hf, k));
-        for (int64_t s = 0; s < S; ++s)
-            RAD_ISSUE_N(c, m.op_pdd[(size_t)s], k, brows(m.b_hf, k), RAD_W(m.w_pdd[(size_t)s]),
-                        RAD_W(m.b_pdd[(size_t)s]), RAD_NONE,
-                        brow_slice(m.b_pdd_out, s * m.maxV + r0, k, kPatchVals));
+        for (int64_t h = 0; h < m.H; ++h)
+            RAD_ISSUE_N(c, m.op_pdd[(size_t)h], k, brows(m.b_hf, k), RAD_W(m.w_pdd[(size_t)h]),
+                        RAD_W(m.b_pdd[(size_t)h]), RAD_NONE,
+                        brow_slice(m.b_pdd_out, h * m.maxV + r0, k, kPatchVals));
     }
-    RAD_ISSUE_N(c, m.op_gpdd, nimg, brows(m.b_pdd_out, S * m.maxV), step,
+    for (const Model::HeadMix& x : m.mix) {
+        const RadOperand y = brow_slice(m.b_pdd_out, (m.H + x.step) * m.maxV, nimg, kPatchVals);
+        const RadOperand h = brow_slice(m.b_pdd_out, x.head * m.maxV, nimg, kPatchVals);
+        RAD_ISSUE_N(c, x.op, nimg, x.first ? h : y, h, y);
+    }
+    const int64_t steps0 = m.mix.empty() ? 0 : m.H;
+    RAD_ISSUE_N(c, m.op_gpdd, nimg,
+                brow_slice(m.b_pdd_out, steps0 * m.maxV, S * m.maxV, kPatchVals), step,
                 praw(G->img_cu, RAD_I32, 2), brows(m.b_vel, nimg));
     RAD_ISSUE_N(c, m.op_lpcp, nimg, brows(m.b_vstate, nimg), brows(m.b_lprev, nimg));
     RAD_ISSUE_N(c, m.op_lpx0, nimg, brows(m.b_vel, nimg), brows(m.b_tcur, 1),
