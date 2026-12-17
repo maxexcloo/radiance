@@ -300,6 +300,8 @@ public:
     bool caller_is_operator(const HttpRequest& q) const { return !operator_rule_ || operator_rule_(q); }
 
 private:
+    struct Entry;
+    static State shown(const Entry* e);
     struct Entry {
         std::string              name;
         std::vector<std::string> aliases;
