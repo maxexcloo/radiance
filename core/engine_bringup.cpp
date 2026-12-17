@@ -326,6 +326,7 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
         bool lifted = false;
         const int64_t cap = amdgpu_pin_cap(&lifted);
         /* With room under both limits the refusal is not about size; do not advise shrinking. */
+        const int64_t pool = cfg.host_pool_total_mib() * 1024 * 1024;
         std::string tables, advice = "Lower --host-pool-mib";
         if (cfg.embedding_host_mib) {
             tables += fmt(" and the token embedding's %lld MiB", (long long)cfg.embedding_host_mib);
@@ -335,13 +336,12 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
             tables += fmt(" and the encoder towers' %lld MiB", (long long)cfg.tower_host_mib);
             advice += ", keep the encoder towers on the card with --vision-tower-placement vram";
         }
-        const int64_t all = cfg.host_pools_all_mib() * 1024 * 1024;
-        const int64_t want = all + pinned + mapped;
+        const int64_t want = (int64_t)cfg.tp * pool + pinned + mapped;
         const bool fits = avail >= 0 && want <= avail && (lifted || (cap > 0 && want <= cap));
         RAD_ERR("host: --host-pool-mib %lld%s is %d rank(s)' pools together, %s pinned; this "
                 "process had taken %s of pinned host memory before rank %d's pool. The amdgpu "
                 "driver caps what every process together pins at %s, and %s of RAM is available. %s",
-                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp, humanb(all).c_str(),
+                (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp, humanb((int64_t)cfg.tp * pool).c_str(),
                 humanb(pinned + mapped).c_str(), rank,
                 lifted    ? "no limit (amdgpu.no_system_mem_limit)"
                 : cap > 0 ? fmt("%s (RAM less 1/64 and 1.5 GiB)", humanb(cap).c_str()).c_str()
@@ -571,8 +571,8 @@ bool Engine::ngram_gather_to_host() {
  * the host lacks memory) the default falls back to the card with a reason, while an explicit `ram`
  * stops the server. There is no disk tier: the lookup writes device-domain activations.
  *
- * Encoder towers: Vram by default; Ram pins them once, beside rank 0's pool
- * (Config::tower_host_mib), read by every rank over the link once per image.
+ * Encoder towers: Vram by default; Ram pins them beside the pool (Config::tower_host_mib), read
+ * over the link once per image.
  *
  * N-gram table: Vram where a device kernel gathers it and it fits; Ram as a copy (pinned for the
  * device kernel, or locked for the host gather); Disk in the container, read by the host gather.
@@ -635,11 +635,10 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     cfg_.embedding_host_mib = emb == TablePlacement::Ram ? align_up(emb_max, MiB) / MiB : 0;
 
     /* Encoder towers: on the card unless ram was named; then pinned or the server stops. Every rank
-     * reads the same whole tower (encoders are not sharded), so one copy is pinned for all of them
-     * (Planner::pin_towers). Decided before the n-gram table, whose tests need the final statics
-     * and the pools still to be allocated. A rank's tower bytes leave out the lookup tables the
-     * embedding pins (tower_pin_bytes); the pin, the card test below and the split in
-     * Engine::plan all read that figure. */
+     * pins a whole tower (encoders are not sharded). Decided before the n-gram table, whose tests
+     * need the final statics and the pools still to be allocated. A rank's tower bytes leave out
+     * the lookup tables the embedding pins (tower_pin_bytes); the pin, the card test below and
+     * the split in Engine::plan all read that figure. */
     std::vector<int64_t> tower_bytes;
     for (const WeightFootprint& wf : wfs) tower_bytes.push_back(tower_pin_bytes(wf, emb));
     int64_t tower_max = 0;
@@ -656,10 +655,10 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             return RAD_E_INVAL;
         }
         std::string why;
-        const int64_t pin = align_up(tower_max, (int64_t)MiB);
+        const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
         if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
                            host_margin_bytes(), false, &why)) {
-            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s, pinned once for every "
+            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
                     "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
                     why.c_str());
             return RAD_E_NOMEM;
@@ -672,7 +671,8 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
-    const int64_t still = cfg_.host_pools_all_mib() * MiB + cfg_.prefix_cache_mib * MiB + host_late;
+    const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
+                          cfg_.prefix_cache_mib * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
@@ -824,9 +824,8 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     if (tower_max > 0)
         RAD_INFO("placement: encoder towers (%s a rank) %s%s", humanb(tower_max).c_str(),
                  table_placement_name(tw),
-                 tw == TablePlacement::Ram ? ": pinned once in host memory for every rank, read "
-                                             "over the link once an image, their VRAM the KV "
-                                             "cache's"
+                 tw == TablePlacement::Ram ? ": pinned in host memory, read over the link once an "
+                                             "image, their VRAM the KV cache's"
                                            : " (default)");
     decide("--vision-tower-placement", tower_max > 0 ? table_placement_name(tw) : "n/a",
            tower_max > 0 ? fmt("the towers are %s a rank", humanb(tower_max).c_str())
@@ -2614,13 +2613,12 @@ int Engine::plan() {
             const TablePlacement emb_first = cfg_.embedding_placement;
             auto pin_for = [&](bool emb) {
                 const TablePlacement at = emb ? TablePlacement::Ram : TablePlacement::Vram;
-                int64_t pin = late, towers = 0;
+                int64_t pin = late;
                 for (size_t i = 0; i < wfs.size(); ++i) {
                     if (emb) pin += emb_bytes[i];
-                    if (cfg_.tower_placement == TablePlacement::Ram)
-                        towers = std::max(towers, tower_pin_bytes(wfs[i], at));
+                    if (cfg_.tower_placement == TablePlacement::Ram) pin += tower_pin_bytes(wfs[i], at);
                 }
-                return pin + towers;
+                return pin;
             };
             const bool emb_wanted = emb_first == TablePlacement::Ram;
             if (!broker_->host_room(pin_for(emb_wanted))) {
@@ -2786,7 +2784,6 @@ int Engine::plan() {
          * unpaged bytes would otherwise be wasted. When all ranks cost the same, rank_cfg_ equals
          * cfg_. A qualifying rank that is not re-split is logged once with the reason. */
         rank_cfg_.assign(ranks_.size(), cfg_);
-        for (size_t i = 1; i < rank_cfg_.size(); ++i) rank_cfg_[i].tower_host_mib = 0;
         kv_planned_tokens_ = 0;
         /* kMiB is shared in core/rad_internal.h. */
         int64_t kv_max = 0;

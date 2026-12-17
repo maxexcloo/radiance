@@ -4013,30 +4013,6 @@ TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
     CHECK_EQ(plan2.tower_host_bytes, 0ll);
 }
 
-/* Under TP only rank 0 pins the towers: rank 1's config holds no room for them, and its tower units
- * take the mapped tier, read over the link from rank 0's copy, so the pinned total counts them
- * once. */
-TEST(tower_ram_pins_the_towers_once_under_tp) {
-    Fixture f;
-    build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);
-    const size_t first_tower = f.prog.weights.size();
-    add_tower(f, /*first_layer=*/2, /*blocks=*/3, /*per_block=*/2 * MiB);
-    Config cfg = make_config("all_vram", 10, 0);
-    cfg.tp = 2;
-    cfg.tower_resolved = TablePlacement::Ram;
-    cfg.tower_host_mib = 8;
-    CHECK_EQ(cfg.host_pools_all_mib(), 8ll);
-    cfg.tower_host_mib = 0;             /* rank 1's own config */
-    Plan plan;
-    PlannerInput in{&f.prog, &cfg, 1, 2, nullptr, 0};
-    CHECK_OK(Planner(in).plan(&plan));
-    for (rad_weight w = (rad_weight)first_tower; (size_t)w < f.prog.weights.size(); ++w) {
-        CHECK(plan.weight[w].tier == Tier::Mapped);
-        CHECK(plan.weight[w].site == Site::DeviceZeroCopy);
-    }
-    CHECK_EQ(plan.tower_host_bytes, 0ll);
-}
-
 /* A tower too large for its room is refused, and so is ram for a program with no tower (the
  * resolver only picks Ram when the footprint found one, so that is a wiring fault). */
 TEST(tower_ram_refuses_a_pool_too_small_and_a_program_with_no_tower) {

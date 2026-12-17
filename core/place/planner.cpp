@@ -1154,9 +1154,7 @@ int Planner::pin_embedding(const Program& prog, const Config& cfg, Plan* p) cons
  * strategy runs, read in place at the DeviceZeroCopy site once per image or clip; text-only
  * requests never touch it. A tower unit is a non-expert unit with access RAD_ACCESS_PER_REQUEST,
  * the same test weight_footprint uses. It is tested by access class, not level, because a tower
- * has both model-level weights (a stem, a merger) and layer units (its blocks). Every rank reads
- * the same whole tower, so only rank 0 pins it: another rank's tower units go to the mapped tier,
- * which takes no pool, and the load phase points them at rank 0's copy. */
+ * has both model-level weights (a stem, a merger) and layer units (its blocks). */
 int Planner::pin_towers(const Config& cfg, Plan* p) const {
     if (cfg.tower_resolved != TablePlacement::Ram) return RAD_OK;
     auto tower = [](const MoveUnit& mu) {
@@ -1171,21 +1169,6 @@ int Planner::pin_towers(const Config& cfg, Plan* p) const {
         RAD_ERR("placement: --vision-tower-placement ram found no weight read once per request");
         p->notes.push_back("--vision-tower-placement ram: no encoder tower to place");
         return RAD_E_STATE;
-    }
-    if (in_.rank > 0) {
-        for (MoveUnit& mu : p->units) {
-            if (!tower(mu)) continue;
-            mu.tier = Tier::Mapped;
-            mu.site = Site::DeviceZeroCopy;
-            mu.movable = false;
-            mu.slab_class = -1;
-            mu.slot_bytes = 0;
-            mu.reason = "--vision-tower-placement ram; rank 0's pinned copy, read over the link in "
-                        "place";
-        }
-        RAD_INFO("placement: the encoder towers, %lld units (%s), read in place from rank 0's "
-                 "pinned copy (--vision-tower-placement ram)", (long long)n, humanb(need).c_str());
-        return RAD_OK;
     }
     if (need > p->host_budget) {
         RAD_ERR("placement: --vision-tower-placement ram: the encoder towers need %s of the pinned "
