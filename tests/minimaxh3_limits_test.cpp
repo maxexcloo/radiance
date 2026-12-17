@@ -598,6 +598,7 @@ TEST(h3_image_declares_a_six_step_generator_with_a_head_a_step) {
     REQUIRE_EQ(model.sigmas.size(), (size_t)6);
     CHECK_EQ(model.sigmas[3], 0.75);
     CHECK_EQ(model.op_pdd.size(), (size_t)6);
+    CHECK(model.mix.empty());
     /* Every step's row of the modulation tables, three cells a block. */
     const int64_t L = model.gd.n_layer;
     CHECK_EQ(image_buffer(builder, "lane.ada")->d.shape[0], 6);
@@ -742,6 +743,84 @@ TEST(h3_image_passes_issue_on_every_rank_and_refuse_guidance_and_long_prompts) {
         refused.rank = rank; refused.world = world;
         minimaxh3::step(&refused, &cb);
         CHECK(refused.step_fail.find("4096 tokens") != std::string::npos);
+    }
+}
+
+/* A pipeline whose schedule is not its heads' grid (a two-step distillation merged in, flow shift
+ * 12): each step reads the dt-weighted mean of the heads its sigmas span on the grid. */
+TEST(h3_image_steps_another_schedule_on_the_mean_of_its_spanned_heads) {
+    using namespace minimaxh3;
+    const std::vector<double> grid = { 1.0, 0.9675236940383911, 0.8875485062599182, 0.75,
+                                       0.5327739119529724, 0.23200887441635132, 0.0 };
+    for (int64_t s = 0; s < 6; ++s) {
+        const auto own = head_span(grid, grid[(size_t)s], grid[(size_t)s + 1]);
+        REQUIRE_EQ(own.size(), (size_t)1);
+        CHECK_EQ(own[0].first, s);
+        CHECK_EQ(own[0].second, 1.0);
+    }
+    const auto first = head_span(grid, 1.0, 0.9230769276618958);
+    REQUIRE_EQ(first.size(), (size_t)2);
+    CHECK_NEAR(first[0].second, (1.0 - grid[1]) / (1.0 - grid[2]), 1e-12);
+    const auto last = head_span(grid, 0.9230769276618958, 0.0);
+    REQUIRE_EQ(last.size(), (size_t)4);
+    CHECK_EQ(last[0].first, 2);
+    CHECK_NEAR(last[3].second, grid[5] / grid[2], 1e-12);
+
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+        auto meta = h3_image_fixture();
+        meta.set("pdd_config.sigmas", "[1.0,0.9675236940383911,0.8875485062599182,0.75,"
+                                      "0.5327739119529724,0.23200887441635132,0.0]")
+            .set("pipeline.sample_sigmas", "[1.0,0.9230769276618958,0.0]");
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx(rank, world); ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        REQUIRE_EQ(builder.generator.n_sigmas, 2);
+        const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+        CHECK_EQ(model.op_pdd.size(), (size_t)6);
+        REQUIRE_EQ(model.mix.size(), (size_t)6);
+        CHECK_NEAR(pflt(builder.op_of(model.mix[0].op), "alpha"), first[0].second - 1.0, 1e-12);
+        CHECK_NEAR(pflt(builder.op_of(model.mix[1].op), "alpha"), first[1].second, 1e-12);
+        CHECK_EQ(model.mix[2].step, 1);
+        CHECK_EQ(model.mix[2].head, 2);
+        CHECK(model.mix[2].first);
+
+        const int32_t T = 12, side = 512, nimg = (side / 32) * (side / 32), R = T + nimg;
+        std::vector<int32_t> tokens(T, 7), positions(T), cu = { 0, T }, step_cu = { 0, R };
+        for (int32_t i = 0; i < T; ++i) positions[(size_t)i] = i;
+        RadGenBatch cond{};
+        cond.rows = T;
+        cond.tokens_h = tokens.data();
+        RadBatch cb{};
+        cb.gen = RAD_GEN_PASS_COND; cb.gen_b = &cond;
+        cb.n_tok = T; cb.n_seq = 1;
+        cb.token_ids = tokens.data(); cb.positions = positions.data(); cb.cu_seqlens = cu.data();
+        RadCtx c0; c0.b = &builder; c0.batch = &cb; c0.rank = rank; c0.world = world;
+        minimaxh3::step(&c0, &cb);
+        CHECK(c0.step_fail.empty());
+
+        std::vector<int32_t> entry = { T, side, side, 0 }, lane = { 0 }, flags = { 1 }, step = { 1 };
+        std::vector<int32_t> img_cu = { 0, nimg };
+        std::vector<float> sigma = { 0.9230769f }, sigma_next = { 0.0f };
+        std::vector<uint32_t> seed = { 1, 0 };
+        RadGenBatch den{};
+        den.entry_h = entry.data(); den.lane = lane.data(); den.lane_dh = lane.data();
+        den.flags = flags.data(); den.step = step.data(); den.img_cu = img_cu.data();
+        den.sigma = sigma.data(); den.sigma_next = sigma_next.data(); den.seed = seed.data();
+        den.n_img = nimg;
+        RadBatch db{};
+        db.gen = RAD_GEN_PASS_DENOISE; db.gen_b = &den;
+        db.n_tok = R; db.n_seq = 1; db.cu_seqlens = step_cu.data();
+        RadCtx c1; c1.b = &builder; c1.batch = &db; c1.rank = rank; c1.world = world;
+        minimaxh3::step(&c1, &db);
+        CHECK(c1.step_fail.empty());
+        int mixed = 0;
+        for (const auto& issue : c1.issues) {
+            for (const auto& x : model.mix) mixed += issue.op == x.op;
+            if (issue.op == model.op_gpdd) CHECK_EQ(issue.opd[0].offset, 6 * model.maxV * 96);
+        }
+        CHECK_EQ(mixed, 6);
+        CHECK_LINT(builder, &c0, &c1);
     }
 }
 
