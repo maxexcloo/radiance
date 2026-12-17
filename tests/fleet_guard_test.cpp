@@ -424,9 +424,9 @@ struct FleetWaitOrderTestAccess {
         CHECK(!fleet.host_wait_ahead(*b));
     }
 
-    /* A load that could not have its host memory with every model it may take from unloaded
-     * fails at once with the figures, without giving way to an earlier waiter; what a pinned
-     * model counts on is no room for it. */
+    /* A load that could not have its host memory with every unpinned model unloaded fails at
+     * once with the figures, without giving way to an earlier waiter; what a pinned model counts
+     * on is no room for it, what one of higher priority counts on may be later. */
     static void never_fitting_load_fails_at_once() {
         FleetConfig config;
         REQUIRE_EQ(parse("models:\n  a:\n    model: /m/a.rad\n  b:\n    model: /m/b.rad\n",
@@ -443,8 +443,11 @@ struct FleetWaitOrderTestAccess {
         CHECK(!b->room_retry.load());
         CHECK_EQ(fleet.host_reserve_.load(), 0);
         CHECK(b->no_room.find("could ever be made free") != std::string::npos);
-        a->pinned.store(true);
         a->pools_held.store(too_much);
+        a->entry.priority = b->entry.priority + 1;
+        if (host_available() >= fleet.host_floor_ + ((int64_t)1 << 30))
+            CHECK(fleet.never_fits(*b, 1).empty());
+        a->pinned.store(true);
         CHECK(!fleet.never_fits(*b, 1).empty());
     }
 };

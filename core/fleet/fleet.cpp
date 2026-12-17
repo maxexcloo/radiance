@@ -2121,15 +2121,15 @@ bool Fleet::host_wait_ahead(const Model& m) {
 }
 
 /* Why a load of `m` that pins `need` in all can never start, or empty: the host's figure with all
- * this process pins given back, but what the models it may not take from (pinned, or of higher
- * priority, as in make_host_room) pin or have counted on, less the floor, is short of it. */
+ * this process pins given back, but what pinned models pin or have counted on, less the floor, is
+ * short of it. One of higher priority is not taken from (make_host_room) but leaves in time (its
+ * ttl, an unload): short for it, the load waits and fails as one that may be asked again. */
 std::string Fleet::never_fits(const Model& m, int64_t need) {
     std::lock_guard<std::recursive_mutex> room(room_mu_);
     std::lock_guard<std::mutex> lk(mu_);
     int64_t kept = 0;
     for (auto& o : models_)
-        if (o.get() != &m &&
-            (o->pinned.load(std::memory_order_acquire) || o->entry.priority > m.entry.priority))
+        if (o.get() != &m && o->pinned.load(std::memory_order_acquire))
             kept += std::max(o->engine ? o->engine->host_pinned_bytes() : 0, o->pools_held.load());
     const int64_t most =
         host_available() + host_held() - host_reserve_.load() - kept - host_floor_;
@@ -3009,7 +3009,7 @@ void Fleet::load_op(Model& m) {
              * model pinning that memory while it waits for that VRAM, would wait for each other.
              * Beside a load waiting for host memory it does not start either: two that cannot
              * both fit would wait for each other until both time out. One that could not have the
-             * room with every model it may take from unloaded fails at once, evicting nothing. */
+             * room with every unpinned model unloaded fails at once, evicting nothing. */
             if (std::string w = never_fits(m, pools); !w.empty()) {
                 room.unlock();
                 fail(m, w, "unsupported");
