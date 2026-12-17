@@ -11,6 +11,7 @@
 #include "sample/host_ref.h"
 #include "server/oai.h"
 #include "server/http.h"
+#include "server/loras.h"
 #include "diag/diag.h"
 #include "fleet/config.h"
 #include "util/kernel_list.h"
@@ -1000,6 +1001,20 @@ const std::vector<ConfigOpt>& config_opts() {
                 [](const Config& c) {
                     return std::string(c.lora.merge == LoraConfig::kMergeOn ? "on" :
                                        c.lora.merge == LoraConfig::kMergeAuto ? "auto" : "off");
+                }),
+        opt_custom("--edit-lora", "ADAPTER",
+                "image generators: NAME or NAME:SCALE, an adapter from\n"
+                "                                    --lora or --lora-dir that every /v1/images/edits request\n"
+                "                                    runs with; an edit that names adapters of its own is\n"
+                "                                    refused. Generations are unchanged",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if (server::split_lora(v, &c->lora.edit, &c->lora.edit_scale)) return true;
+                    RAD_ERR("--edit-lora wants NAME or NAME:SCALE, got '%s'", v);
+                    return false;
+                },
+                [](const Config& c) {
+                    return c.lora.edit.empty() ? std::string("none")
+                                               : c.lora.edit + ":" + fnum(c.lora.edit_scale);
                 }),
         opt_custom("--lora-target-modules", "LIST",
                 "comma-separated HF module leaf names adapters may\n"
@@ -2041,6 +2056,14 @@ int config_parse(int argc, char** argv, Config* c) {
                 RAD_ERR("--lora-dir '%s' is not a directory", L.dir.c_str());
                 return RAD_E_INVAL;
             }
+        }
+        if (!L.edit.empty() && L.adapters.empty() && L.dir.empty()) {
+            RAD_ERR("--edit-lora names an adapter, and none is served: give --lora or --lora-dir");
+            return RAD_E_INVAL;
+        }
+        if (!L.edit.empty() && !L.adapters.empty() && L.dir.empty() && !names.count(L.edit)) {
+            RAD_ERR("--edit-lora '%s' is not one of the adapters --lora names", L.edit.c_str());
+            return RAD_E_INVAL;
         }
         if (!c->kld_lora.empty() && !c->kld()) {
             RAD_ERR("--kld-lora scores through an adapter in KL mode; give --kld-record or "
