@@ -313,6 +313,9 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out) {
          * same tensor names, gated residual, n-gram layer, QSA indexer and MTP head; only the
          * geometry, which the qwen4exp plugins read from the config, differs. */
         if (out->arch == "qwen4moe") out->arch = "qwen4exp";
+        /* Matilda Quokka 1 (`quokka`) is Qwen3.5's text model with one f32 affine map on the
+         * residual stream after layer `relay_after_layer`, which the qwen35 plugins apply. */
+        if (out->arch == "quokka") out->arch = "qwen35";
         /* Ming-3.0-tts (BailingMM's dense form): `dense` names only its talker's kind, a Qwen2.5
          * language model; the flow head's config marks the speech generator around it. */
         if (out->arch == "dense") {
@@ -3039,6 +3042,10 @@ int Checkpoint::open_safetensors(const std::string& path) {
     }
     if (meta_.arch == "raon1mini") RAD_TRY(raon_mhc_fuse());
     if (meta_.arch == "ming3tts") RAD_TRY(ming3tts_tables());
+    /* Matilda Quokka 1 saves the bare text model (`model.layers.*`): read it under the names the
+     * qwen35 plugins declare, the multimodal release's. */
+    if (const char* type = meta_.get("model_type"); type && std::strcmp(type, "quokka") == 0)
+        if (const int n = rename_prefix("model.", "model.language_model."); n < 0) return n;
     detect_import();
     retag_modelopt_blocks();
     meta_.finish();
