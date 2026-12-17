@@ -491,8 +491,21 @@ int Engine::gen_lora_start() {
         for (const auto& [weight, bias] : P.lora_replacements) {
             auto& base = r.lora_base_weights[weight];
             base.resize((size_t)bias.rows);
+            const WeightInfo& wi = P.weights[weight];
+            /* A file-tier weight (--vision-tower-placement disk) has no address until a pass
+             * stages it; stored as it is, its rows are the container's. */
+            if (wi.tier == Tier::SSD && file_ && weight_file_direct(wi, cfg_.tp) &&
+                (int64_t)wi.file_offset + bias.rows * 2 <= file_->size()) {
+                std::memcpy(base.data(), file_->base() + wi.file_offset, (size_t)bias.rows * 2);
+                continue;
+            }
             const void* src = r.ctx.weight_ptr(weight);
-            if (!src) return RAD_E_STATE;
+            if (!src) {
+                RAD_ERR("lora: rank %d: '%s', a bias an adapter may replace, has no address to "
+                        "read its base rows from (it is on the %s tier)", r.index,
+                        wi.name.c_str(), tier_name(wi.tier));
+                return RAD_E_STATE;
+            }
             RAD_TRY(rad_memcpy_async(base.data(), src, bias.rows * 2, r.ctx.stream()));
             RAD_TRY(rad_stream_sync(r.ctx.stream()));
         }
