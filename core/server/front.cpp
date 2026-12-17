@@ -250,6 +250,12 @@ std::string merge_metrics(const std::vector<std::string>& texts) {
 
 /* ------------------------------------------------------------------ the Front */
 
+/* A failed model as a request sees it: once its retry hold is over the next request loads it
+ * again, so it is listed as cold, not failed. */
+Front::State Front::shown(const Entry* e) {
+    return e->state == State::Failed && rad_mono_ns() >= e->retry_ns ? State::Cold : e->state;
+}
+
 const char* Front::state_name(State s) {
     switch (s) {
     case State::Cold:    return "cold";
@@ -1565,7 +1571,7 @@ HttpResponse Front::models(const HttpRequest& q) {
                 /* A virtual card is addressed by the name asked, alias included (the open
                  * member's rewritten answer below does the same); a plain card keeps its id. */
                 json card = {{"id", isv ? id : r->name}, {"object", "model"}, {"owned_by", "radiance"},
-                             {"state", rt ? state_name(rt->state) : state_name(State::Cold)}};
+                             {"state", state_name(rt ? shown(rt) : State::Cold)}};
                 if (rt && rt->max_model_len > 0) card["max_model_len"] = rt->max_model_len;
                 const std::string caps = isv ? pool_caps_locked(r, rt)
                                              : (rt ? rt->card_caps() : std::string());
@@ -1619,7 +1625,7 @@ HttpResponse Front::models(const HttpRequest& q) {
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& p : entries_) {
             if (p->removed) continue;
-            Row r{p.get(), nullptr, p->name, p->aliases, p->state};
+            Row r{p.get(), nullptr, p->name, p->aliases, shown(p.get())};
             r.ctx = p->max_model_len;
             r.metadata = p->metadata;
             if (!p->members.empty()) {
@@ -1628,7 +1634,7 @@ HttpResponse Front::models(const HttpRequest& q) {
                 r.virt = true;
                 r.ctx = 0;
                 if (Entry* t = routed_locked(p.get())) {
-                    r.st = t->state;
+                    r.st = shown(t);
                     r.routes = t->name;
                     r.caps = pool_caps_locked(p.get(), t);
                     r.ctx = t->max_model_len;
@@ -1713,7 +1719,7 @@ HttpResponse Front::health(const HttpRequest& q) {
             asked = it->second;   /* the spelling asked for, alias included: §8.5 ties `via` to it */
             e = routed_locked(r);
             if (!e || e->state != State::Open) {
-                json j = {{"status", state_name(e ? e->state : State::Cold)},
+                json j = {{"status", state_name(e ? shown(e) : State::Cold)},
                           {"model", e ? e->name : r->name}};
                 if (via_virtual) j["via"] = asked;
                 if (e && e->state == State::Failed && caller_is_operator(q)) j["error"] = e->why;
@@ -1746,10 +1752,10 @@ HttpResponse Front::health(const HttpRequest& q) {
             if (!p->members.empty()) {
                 /* A virtual name reports the member it routes to; it is never required. */
                 Entry* t = routed_locked(p.get());
-                states[p->name] = state_name(t ? t->state : State::Cold);
+                states[p->name] = state_name(t ? shown(t) : State::Cold);
                 continue;
             }
-            states[p->name] = state_name(p->state);
+            states[p->name] = state_name(shown(p.get()));
             if (!p->required) continue;
             if (p->state == State::Open) held.emplace_back(p.get(), lease_quiet(p.get()));
             else missing += (missing.empty() ? "" : ", ") + p->name;
