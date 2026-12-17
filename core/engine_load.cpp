@@ -1832,6 +1832,28 @@ int Engine::load_weights() {
                     w.file_plane_offset[k] = file_->plane(*e, w.sel[k]).offset;
             }
             w.file_offset = w.file_plane_offset[0];
+            /* --vision-tower-placement ram: an encoder tower on any rank but 0 reads rank 0's
+             * pinned copy (Planner::pin_towers), which rank 0's walk above placed and the sweep
+             * fills. Both ranks must store the same bytes. */
+            const int32_t unit = r->plan.weight[i].unit;
+            if (r->index > 0 && w.tier == Tier::Mapped && w.site == Site::DeviceZeroCopy &&
+                unit >= 0 && r->plan.units[(size_t)unit].access == RAD_ACCESS_PER_REQUEST) {
+                const auto& r0 = ranks_.front();
+                const WeightInfo* w0 =
+                    i < r0->program.weights.size() ? &r0->program.weights[i] : nullptr;
+                const WeightSlot* s0 = w0 ? r0->mover.residency()->lookup((rad_weight)i) : nullptr;
+                if (!w0 || !s0 || !s0->ptr || w0->tier != Tier::HostPinned || w0->name != w.name ||
+                    w.decl.shard != RAD_SHARD_NONE || w0->stored_bytes != w.stored_bytes ||
+                    w0->stored_dtype != w.stored_dtype || w0->layout_tag != w.layout_tag) {
+                    RAD_ERR("rank %d: '%s' is an encoder tower weight read from rank 0's pinned "
+                            "copy (--vision-tower-placement ram), and rank 0 pins no copy stored "
+                            "as this rank stores it", r->index, w.name.c_str());
+                    return RAD_E_STATE;
+                }
+                w.ptr = s0->ptr;
+                r->mover.publish_mapped((rad_weight)i, w.ptr);
+                continue;
+            }
             const bool direct = weight_file_direct(w, cfg_.tp);
             const bool relaid = e && !se && weight_file_relaid(r->program, w, cfg_.tp);
             if (se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
