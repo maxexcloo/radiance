@@ -22,6 +22,7 @@
 #include "decision_e2e.h"
 #include "tiny_golden.h"
 #include "lfm3_golden.h"
+#include "quokka_golden.h"
 
 #include "mm/media.h"
 #include "server/oai.h"
@@ -176,6 +177,8 @@ struct World {
      * model accepts some drafts and rejects others, where the default checkpoint's text repeats
      * none and nothing is drafted. */
     std::string qwen35_spec;
+    /* qwen35 in Matilda Quokka 1's form (a relay after layer 1), and its plain container. */
+    std::string quokka, quokka_rad;
     /* Qwen3-ASR: an audio tower over a Qwen3 decoder, served from the checkpoint. */
     std::string qwen3asr;
     /* The 31B's shape at toy sizes (five sliding layers and a global one, a 64-token window) with
@@ -209,6 +212,8 @@ struct World {
         qwen35_kv = dir / "qwen35_kv";
         gemma4_kv = dir / "gemma4_kv";
         qwen35_spec = dir / "qwen35_spec";
+        quokka = dir / "quokka";
+        quokka_rad = dir / "quokka.rad";
         qwen3asr = dir / "qwen3asr";
         g31 = dir / "g31";
         g31_draft = dir / "g31_draft";
@@ -216,12 +221,15 @@ struct World {
         g31w = dir / "g31w";
         g31w_df2 = dir / "g31w_df2.rad";
         for (const std::string* d : { &qwen35, &lfm2, &lfm3, &gemma4, &llama, &qwen35_kv, &gemma4_kv,
-                                      &qwen35_spec, &qwen3asr, &llama_int4, &g31, &g31_draft, &g31w })
+                                      &qwen35_spec, &qwen3asr, &llama_int4, &g31, &g31_draft, &g31w,
+                                      &quokka })
             if (mkdir(d->c_str(), 0755) != 0) return;
         tiny::Qwen35 qkv;
         qkv.head_dim = 128;
         tiny::Qwen35 qspec;
         qspec.branch = 0.33f;
+        tiny::Qwen35 qk;
+        qk.relay_after = 1;
         tiny::Gemma4 gkv;
         gkv.kv_heads = 4;
         gkv.head_dim = 64;
@@ -243,6 +251,7 @@ struct World {
             !tiny::write_gemma4(gemma4, {}) || !tiny::write_llama(llama, {}) ||
             !tiny::write_qwen35(qwen35_kv, qkv) || !tiny::write_gemma4(gemma4_kv, gkv) ||
             !tiny::write_qwen35(qwen35_spec, qspec) || !tiny::write_qwen3asr(qwen3asr, {}) ||
+            !tiny::write_qwen35(quokka, qk) ||
             !tiny::write_text(dir / "llama.recipe", tiny::kLlamaI8Recipe) ||
             !tiny::write_text(dir / "llama_i8head.recipe",
                               std::string(tiny::kLlamaI8Recipe) + tiny::kLlamaI8HeadRule) ||
@@ -279,6 +288,12 @@ struct World {
                 fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(convert_log).c_str());
                 return;
             }
+        }
+        if (const int st = tiny::run({ RAD_E2E_CONVERT, quokka, "-o", quokka_rad }, engine_env(),
+                                     &convert_log);
+            st != 0) {
+            fprintf(stderr, "    rad-convert exited %d:\n%s\n", st, tail(convert_log).c_str());
+            return;
         }
         std::string recipes = __FILE__;
         recipes = recipes.substr(0, recipes.find_last_of('/')) + "/../data/recipes/";
@@ -1210,7 +1225,9 @@ TEST(lfm3_iq8r_container_tracks_the_bf16_one) {
  * (1 + w) norms, the gated and partial-rotary attention, LFM2's convolutions, Gemma 4's sliding and
  * K-equals-V global layers, soft cap and layer scalars; LFM3 against LiquidAI's own modelling code
  * (tests/lfm3_golden.h, from tests/gen/mklfm3golden.py), for its sandwich norms, head gates, partial
- * rotary and sliding window. bf16 activations put this engine within
+ * rotary and sliding window; Matilda Quokka 1 against Maincode's modelling code
+ * (tests/quokka_golden.h, from tests/gen/mkquokkagolden.py), from its checkpoint and from its
+ * container, for its relay. bf16 activations put this engine within
  * about 0.08 of transformers' log-probabilities; a wrong rotary width, window or epsilon moves
  * them by 0.5 or more and changes the top token at a tenth of the positions. So at every position
  * the top token must agree, unless transformers' own top two are within the bound, and the
@@ -1223,25 +1240,31 @@ TEST(each_family_computes_what_transformers_computes) {
     REQUIRE(w.ok);
     tiny::TempDir d("e2e_gold");
     REQUIRE(World::write_corpus(d / "corpus.jsonl", { kTinyGoldPrompt }));
-    std::vector<const TinyGold*> golds;
-    for (const TinyGold& g : kTinyGold) golds.push_back(&g);
-    golds.push_back(&kLfm3Gold);
-    for (const TinyGold* gp : golds) {
+    /* Each golden and what serves it: the family's checkpoint, or (named) its container. */
+    std::vector<std::pair<const TinyGold*, std::string>> golds;
+    for (const TinyGold& g : kTinyGold) golds.push_back({ &g, "" });
+    golds.push_back({ &kLfm3Gold, "" });
+    golds.push_back({ &kQuokkaGold, "" });
+    golds.push_back({ &kQuokkaGold, w.quokka_rad });
+    for (const auto& [gp, served] : golds) {
         const TinyGold& g = *gp;
         const std::string family = g.family;
         const std::string model = family == "qwen35" ? w.qwen35
                                 : family == "lfm2"   ? w.lfm2
                                 : family == "lfm3"   ? w.lfm3
+                                : family == "quokka" ? w.quokka
                                                      : w.gemma4;
         const uint64_t h = fnv1a(tiny::read_text(model + "/model.safetensors"));
         if (h != g.weights_fnv)
             fprintf(stderr, "    %s: the checkpoint is not the one the golden was made from; "
                             "regenerate tests/%s\n",
-                    g.family, family == "lfm3" ? "lfm3_golden.h with tests/gen/mklfm3golden.py"
-                                               : "tiny_golden.h with tests/gen/mktinygolden.py");
+                    g.family, family == "lfm3"     ? "lfm3_golden.h with tests/gen/mklfm3golden.py"
+                              : family == "quokka" ? "quokka_golden.h with tests/gen/mkquokkagolden.py"
+                                                   : "tiny_golden.h with tests/gen/mktinygolden.py");
         REQUIRE_EQ(h, g.weights_fnv);
-        const std::string out = d / family;
-        Ran r = radiance(model, { "--kld-record", out, "--kld-corpus", d / "corpus.jsonl" });
+        const std::string out = d / (served.empty() ? family : family + "_rad");
+        Ran r = radiance(served.empty() ? model : served,
+                         { "--kld-record", out, "--kld-corpus", d / "corpus.jsonl" });
         REQUIRE_RAN(r);
         const std::string top = tiny::read_text(out + "/top.bin");
         struct Top { int32_t id; float lp; };
