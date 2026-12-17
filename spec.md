@@ -901,7 +901,8 @@ Only an identity-layout weight can be mapped, since the mapping holds the canoni
 the file tier has the same rule (§4.3).
 
 `embedding-placement: ram` and `vision-tower-placement: ram` put the token embedding and the
-encoder towers in pinned host memory beside the host pool, read over the link in place.
+encoder towers in pinned host memory beside the host pool, read over the link in place. Under TP the
+towers are pinned once, beside rank 0's pool, and every rank reads that copy.
 
 ### 5.2 Access classes
 

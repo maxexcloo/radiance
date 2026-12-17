@@ -1212,14 +1212,18 @@ struct Config {
     int64_t embedding_host_mib = 0;
     /* --vision-tower-placement: where encoder towers live. A tower is every weight declared
      * RAD_ACCESS_PER_REQUEST (the vision tower, and an audio encoder where present). Vram, the
-     * default, keeps it on the card. Ram pins it in its own host memory, `tower_host_mib` per rank
-     * on top of host_pool_mib like the embedding; the encoder reads it over the link once per
-     * image, and its VRAM goes to the KV cache. */
+     * default, keeps it on the card. Ram pins it in its own host memory, `tower_host_mib` on top of
+     * rank 0's host_pool_mib; every rank's encoder reads that one copy over the link once per
+     * image, and its VRAM goes to the KV cache. The other ranks' own configs hold 0. */
     TablePlacement tower_placement = TablePlacement::Vram;
     TablePlacement tower_resolved  = TablePlacement::Vram;
     int64_t        tower_host_mib  = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
     int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
+    /* Every rank's pinned host pools together, the towers counted once. */
+    int64_t host_pools_all_mib() const {
+        return (int64_t)tp * (host_pool_mib + embedding_host_mib) + tower_host_mib;
+    }
     bool    deterministic = false;
     /* --control-vector off|on. Without the flag (`disabled`) no vector is loaded: the program
      * declares no projection op, an off request costs the stock model's launches, and a request
