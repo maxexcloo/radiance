@@ -902,6 +902,8 @@ the file tier has the same rule (§4.3).
 
 `embedding-placement: ram` and `vision-tower-placement: ram` put the token embedding and the
 encoder towers in pinned host memory beside the host pool, read over the link in place.
+`vision-tower-placement: disk` leaves the towers' layers on the file tier (§5.4), staged through the
+layer ring each request; only the file tier's staging slots are pinned.
 
 ### 5.2 Access classes
 

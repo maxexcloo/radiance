@@ -1834,6 +1834,7 @@ int Engine::load_weights() {
             w.file_offset = w.file_plane_offset[0];
             const bool direct = weight_file_direct(w, cfg_.tp);
             const bool relaid = e && !se && weight_file_relaid(r->program, w, cfg_.tp);
+            const bool share = e && !se && weight_file_share(r->program, w, cfg_.tp);
             if (se && (w.tier == Tier::Mapped || w.tier == Tier::SSD)) {
                 RAD_ERR("rank %d: '%s' comes from the weight sidecar %s (--weight-sidecar) and was "
                         "placed on the %s tier, which reads the container where it lies; a sidecar's "
@@ -1842,7 +1843,7 @@ int Engine::load_weights() {
                 return RAD_E_STATE;
             }
             if ((w.tier == Tier::Mapped && (!direct || !e)) ||
-                (w.tier == Tier::SSD && ((!direct && !relaid) || !e))) {
+                (w.tier == Tier::SSD && ((!direct && !relaid && !share) || !e))) {
                 RAD_ERR("rank %d: '%s' was placed on the %s tier, which reads the container where "
                         "it lies, and its stored form is not the container's (%s)", r->index,
                         w.name.c_str(), tier_name(w.tier),
@@ -1953,6 +1954,18 @@ int Engine::load_weights() {
                 continue;
             }
 
+            /* A file-tier share is read by the rows the loader would cut (format/share.h). */
+            if (w.tier == Tier::SSD && share) {
+                PlaneShare sh[RAD_ENC_MAX_PLANES];
+                std::string why;
+                if (weight_share(w, src_enc, src_rank, src_shape, cfg_.tp, r->index, sh, &why) !=
+                    RAD_OK) {
+                    RAD_ERR("rank %d: '%s' at --tp %d: %s", r->index, w.name.c_str(), cfg_.tp,
+                            why.c_str());
+                    return RAD_E_SHAPE;
+                }
+                r->mover.set_file_share((rad_weight)i, sh, w.n_sel);
+            }
             const WeightSlot* slot = r->mover.residency()->lookup((rad_weight)i);
             if (!slot || !slot->ptr) {
                 /* A file-tier unit has no address until the mover stages it (spec §5.4). */
