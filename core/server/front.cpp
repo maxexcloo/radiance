@@ -1140,6 +1140,38 @@ std::optional<HttpResponse> Front::cold_loras(const std::string& model) {
         200, json{{"object", "list"}, {"data", lora::listing(adapters)}}.dump());
 }
 
+/* The routes Server::count_tokens answers. */
+static bool counts_tokens(const std::string& path) {
+    return path == "/v1/chat/completions/input_tokens" ||
+           path == "/chat/completions/input_tokens" || path == "/v1/messages/count_tokens" ||
+           path == "/v1/responses/input_tokens" || path == "/responses/input_tokens";
+}
+
+std::optional<HttpResponse> Front::cold_count(const HttpRequest& q, const std::string& model) {
+    if (!counter_) return std::nullopt;
+    std::string name;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        /* A virtual id's members may count differently; the lease decides which one answers. */
+        const Entry* r = resolve(model);
+        if (!r || !r->members.empty() || r->state == State::Open || r->state == State::Failed)
+            return std::nullopt;
+        const json caps =
+            json::parse(r->card_caps().empty() ? "{}" : r->card_caps(), nullptr, false);
+        if (!caps.is_object() || !caps.contains("chat") || !caps.at("chat").is_boolean() ||
+            !caps.at("chat").get<bool>())
+            return std::nullopt;
+        name = r->name;
+    }
+    const std::shared_ptr<Server> s = counter_(name);
+    if (!s) return std::nullopt;
+    HttpRequest c = q;
+    serve_as(&c, model, name, false);
+    HttpResponse r = s->router().dispatch(std::move(c));
+    if (r.status != 200) return std::nullopt;
+    return r;
+}
+
 /* A re-tune or deletion of a control vector. Uploads die with the model, so a model that is not
  * open holds nothing of the caller's to change, and loading it to find that out would be paid for
  * nothing. An upload (POST on the collection) does bring it back. */
@@ -1308,6 +1340,8 @@ HttpResponse Front::forward(HttpRequest q) {
     }
     if (q.method == "GET" && canonical == "/v1/loras")
         if (std::optional<HttpResponse> listed = cold_loras(model)) return std::move(*listed);
+    if (q.method == "POST" && counts_tokens(canonical))
+        if (std::optional<HttpResponse> counted = cold_count(q, model)) return std::move(*counted);
     /* A dashboard read is not a use of the model: it does not bring one back, and it does not
      * keep one that nobody asks anything of from going idle. */
     const bool cvec_change = control_vector_change(q);

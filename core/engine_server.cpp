@@ -102,6 +102,40 @@ int Engine::chat_options(server::ServerOptions& o) {
     return RAD_OK;
 }
 
+/* The model's tokenizer and template alone, built as run_server builds them; logprobs, media,
+ * files, control vectors and the grammar engine are left out, so a request needing them is
+ * refused here and the caller asks the loaded model instead. */
+int Engine::prompt_server(const Config& cfg, std::shared_ptr<server::Server>* out) {
+    struct Held {
+        std::unique_ptr<server::TokenizerBridge> tok;
+        server::ChatTemplateBridge               chat;
+        std::unique_ptr<server::Server>          srv;
+    };
+    out->reset();
+    Engine e(cfg);
+    EngineScope es(e.owner_, cfg.served_model_name.c_str());
+    RAD_TRY(e.read_metadata());
+    RAD_TRY(e.read_vocab());
+    auto h = std::make_shared<Held>();
+    if (!e.init_chat(&h->chat)) return RAD_E_UNSUPPORTED;
+    h->tok = std::make_unique<server::TokenizerBridge>(e.vocab_);
+    server::ServerOptions o{};
+    RAD_TRY(e.chat_options(o));
+    server::Deps d{};
+    d.tok  = h->tok.get();
+    d.chat = &h->chat;
+    h->srv = std::make_unique<server::Server>(d, o);
+    /* The checks run_server stops on, and the efforts the template takes, which a render reads. */
+    std::string kw_why, eff_why;
+    h->srv->check_template_defaults(&kw_why, &eff_why);
+    h->srv->probe_reasoning_efforts();
+    if (!kw_why.empty() || !h->srv->check_reasoning_effort_map().empty() ||
+        !h->srv->check_thinking_budget().empty())
+        return RAD_E_INVAL;
+    *out = std::shared_ptr<server::Server>(h, h->srv.get());
+    return RAD_OK;
+}
+
 /* The HTTP server over the engine. `/v1/completions`, `/v1/chat/completions`, `/v1/models`,
  * `/metrics` and `/health` are live. `/v1/embeddings` answers 501 unless the program is an
  * embedding program, and so do image, video and audio content parts unless the program declared an

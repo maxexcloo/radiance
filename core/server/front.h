@@ -269,6 +269,15 @@ public:
     /* GET /v1/loras for a generator that is not open, from its adapter files; none when the
      * model is open, takes no adapters, or is not yet known to be a generator. */
     std::optional<HttpResponse> cold_loras(const std::string& model);
+    /* A chat prompt's token count (the input_tokens and count_tokens routes) for a model that is
+     * not open and whose card says it chats, from `counter_`'s server; none when there is no such
+     * server or it refuses the request, which then loads the model as before. Not a use. */
+    std::optional<HttpResponse> cold_count(const HttpRequest& q, const std::string& model);
+    /* What counts a prompt's tokens for a model that is not open (Engine::prompt_server), by its
+     * name, or null. Called outside the Front's lock. */
+    void set_counter(std::function<std::shared_ptr<Server>(const std::string&)> f) {
+        counter_ = std::move(f);
+    }
     /* The per-model routes whose handlers answer the local operator keyless (the lora admin,
      * /diagnostics, /reset_prefix_cache, DELETE /sessions, /admin/control-vector). A refused
      * request that woke its model first churned the fleet for nothing -- wake, HF fetch,
@@ -396,6 +405,7 @@ private:
     std::function<bool(const HttpRequest&)>        operator_rule_;
     std::function<std::string(const std::string&)> describe_;
     std::function<std::string()>                   fleet_metrics_;
+    std::function<std::shared_ptr<Server>(const std::string&)> counter_;
 
     mutable std::mutex      mu_;
     /* Finished jobs, oldest first; their own lock, since one is answered without a model. */

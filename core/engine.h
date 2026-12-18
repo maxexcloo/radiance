@@ -240,6 +240,12 @@ public:
      * or the first kept card. With `all_arches` true, enumerates all readable cards (discrete and
      * integrated) across architectures so a fleet process can place engines on heterogeneous GPUs. */
     static int usable_cards(std::vector<int>* out, int prefer = -1, bool all_arches = false);
+    /* What a fleet counts a chat prompt's tokens with while the model is not loaded
+     * (Front::set_counter): a server holding only the model's tokenizer and chat template, read
+     * from its file as start() reads them, under the options its loaded server parses with. No
+     * card, plugin or weight is touched. Negative when the file does not read or carries no chat
+     * template. */
+    static int prompt_server(const Config& cfg, std::shared_ptr<server::Server>* out);
 
     /* --proceed-with-incompatible-configuration's banner (diag::unsupported_banner) on W lines;
      * main prints it before anything else, so it heads the log. */
@@ -1316,7 +1322,7 @@ private:
     int  repin_host_spare(std::string* why);
     int  run_server();
     /* run_server's chat template (false: no chat endpoint) and the chat options the
-     * configuration and the container decide. */
+     * configuration and the container decide, which prompt_server shares. */
     bool init_chat(server::ChatTemplateBridge* chat);
     int  chat_options(server::ServerOptions& o);
     /* KL mode (core/kld.h), replacing run_server: submits the corpus documents as scoring

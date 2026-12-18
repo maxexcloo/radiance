@@ -3994,7 +3994,7 @@ int Engine::load_vocab() {
     return build_vocab_view();
 }
 
-/* load_vocab without the sampler's view and the grammar index. */
+/* load_vocab without the sampler's view and the grammar index (prompt_server). */
 int Engine::read_vocab() {
     VocabBuild vb;
     if (file_) {
