@@ -327,9 +327,9 @@ Files make_files() {
         place(&f.d2, B1 + "attn.to_v", kQ, d, 2 * kQ, kQ, 0);
         ts.insert(ts.end(), { w1, w2a, w2b, scalar(k + "alpha", 8.0f) });
     }
-    {   /* bare keys, rank 8: qkv of block 0, stacked on file 1's */
-        TW a = tensor("blocks.0.attn.qkv.lora_A.weight", "BF16", { 8, kD }, 18);
-        TW b = tensor("blocks.0.attn.qkv.lora_B.weight", "BF16", { 3 * kQ, 8 }, 19);
+    {   /* bare keys without `.weight`, rank 8: qkv of block 0, stacked on file 1's */
+        TW a = tensor("blocks.0.attn.qkv.lora_A", "BF16", { 8, kD }, 18);
+        TW b = tensor("blocks.0.attn.qkv.lora_B", "BF16", { 3 * kQ, 8 }, 19);
         const Dense d = mul(b.v, a.v, 3 * kQ, 8, kD, 1.0);
         place(&f.d2, B0 + "attn.to_q", kQ, d, 0, kQ, 0);
         place(&f.d2, B0 + "attn.to_k", kQ, d, kQ, kQ, 0);
