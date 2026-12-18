@@ -288,7 +288,7 @@ RUN set -e; R=/rootfs; L=$R/usr/lib/x86_64-linux-gnu; \
     elves=$(find $R/opt/radiance -type f -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print); \
     strip --strip-unneeded $elves; \
     libs=$(for f in $elves /usr/bin/curl /usr/bin/jq /opt/rocm/lib/libamd_comgr.so.3; do ldd "$f"; done \
-           | awk '/=> \//{print $3} /^\t\/lib64\//{print $1}' | sort -u); \
+           | awk '/=> \//{print $3} /^\t\/lib64\//{print $1}' | grep -v "^$R/" | sort -u); \
     if echo "$libs" | grep /opt/rocm-repeatable/; then \
       echo "these resolve through the compiler's shadow ROCm tree, not /opt/rocm" >&2; exit 1; fi; \
     for lib in $libs; do \
