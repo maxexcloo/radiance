@@ -82,7 +82,8 @@
  *   Another schedule: a pipeline whose sample_sigmas are not its heads' grid (pdd_config.json's
  *   sigmas) -- the release with a few-step distillation merged in -- steps on its own sigmas, and
  *   a step reads the dt-weighted mean of the heads whose grid intervals it spans, the grid points
- *   nearest its two sigmas bounding them, as ComfyUI's MiniMax-H3-Image does.
+ *   nearest its two sigmas bounding them, as ComfyUI's MiniMax-H3-Image does. The `heads`
+ *   option `step` instead has step i read head i, as diffusers' pipeline does.
  *
  *   Decoder: the video decoder's ViT over one frame, 24 layers of 1024, 16 x 16-latent tiles with
  *   a 2D rotary over row and column, run kImgDecTiles tiles at a time and stitched as the video's
@@ -655,6 +656,7 @@ struct Model {
     int64_t H = 0;
     struct HeadMix { int64_t step, head; bool first; rad_op op; };
     std::vector<HeadMix> mix;
+    bool head_by_step = false;   /* the `heads` option: step i reads head i */
     int64_t max_refs = 0;
     int32_t vis_start = 0, vis_end = 0;   /* the vision block's marker tokens */
     std::vector<rad_weight> w_pdd, b_pdd;
@@ -1529,6 +1531,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                          s + 1 < S ? m.sigmas[(size_t)s + 1] : 0.0);
             own = own && spans[(size_t)s].size() == 1 && spans[(size_t)s][0].first == s;
         }
+        own = own || m.head_by_step;
         m.b_pdd_out = decl_b(b, nm.f("dit.pdd"), RAD_F32, { (H + (own ? 0 : S)) * m.maxV,
                                                             kPatchVals });
         for (int64_t s = 0; s < S && !own; ++s)
@@ -3038,6 +3041,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.S = (int64_t)m.sigmas.size();
         m.grid = head_grid(meta);
         m.H = (int64_t)m.grid.size() - 1;
+        const char* heads = rad_param_gets(meta->options, meta->n_options, "heads", "span");
+        m.head_by_step = heads && std::strcmp(heads, "step") == 0;
+        if (m.head_by_step && m.S > m.H) {
+            fprintf(stderr, "radiance: minimaxh3: heads: step needs a head for each of the %lld "
+                            "steps, and there are %lld\n", (long long)m.S, (long long)m.H);
+            return RAD_E_INVAL;
+        }
         m.lanes = 1;
         m.segs = kImgCells;
         m.max_refs = img_refs(ctx->gen_max_refs);
@@ -4548,6 +4558,16 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     return RAD_OK;
 }
 
+/* The plugin's options (rad_abi.h, "plugin options"): `plugin-options: { minimaxh3: { ... } }`
+ * in radiance.yaml, server-wide or a model's own. */
+static const char* const kHeadsValues[] = { "span", "step" };
+static const RadOptionSpec kOptions[] = {
+    { "heads", RAD_OPT_ENUM, "span", kHeadsValues, 2,
+      "MiniMax-H3-Image on sample_sigmas apart from its heads' grid: span, a step reads the "
+      "dt-weighted mean of the heads whose grid intervals it spans (ComfyUI's rule); step, step i "
+      "reads head i (diffusers' rule)" },
+};
+
 }  /* namespace minimaxh3 */
 
 #ifndef RAD_ARCH_NO_EXPORTS
@@ -4613,5 +4633,11 @@ extern "C" int64_t rad_arch_video_pack(const RadVideoGeom* g, const int32_t* ref
     if (n_seg) *n_seg = ns;
     if (n_mod) *n_mod = nm;
     return p.rows;
+}
+extern "C" int rad_plugin_option_count(void) {
+    return (int)(sizeof(minimaxh3::kOptions) / sizeof(minimaxh3::kOptions[0]));
+}
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return i >= 0 && i < rad_plugin_option_count() ? &minimaxh3::kOptions[i] : nullptr;
 }
 #endif
