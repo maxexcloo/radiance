@@ -315,9 +315,9 @@ private:
         std::string              caps;              /* what it does, from when it last opened */
         std::string              declared_caps;     /* capabilities configured before first load */
         std::string              cached_caps;       /* remembered from an earlier process */
-        const std::string& card_caps() const {
-            return !caps.empty() ? caps : !declared_caps.empty() ? declared_caps : cached_caps;
-        }
+        /* What its card says: the open engine's, else the cached ones with the declared ones
+         * over them. */
+        std::string card_caps() const;
         LoraConfig               lora;              /* --lora, --lora-dir: listed while not open */
         std::string              metadata;          /* add's metadata */
         uint64_t                 retry_ns = 0;      /* State::Failed: when a request may ask again */

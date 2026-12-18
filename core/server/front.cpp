@@ -457,6 +457,17 @@ void Front::fail(const std::string& name, const std::string& why, const char* co
     changed_.notify_all();
 }
 
+std::string Front::Entry::card_caps() const {
+    if (!caps.empty()) return caps;
+    if (declared_caps.empty() || cached_caps.empty()) return !declared_caps.empty() ? declared_caps
+                                                                                : cached_caps;
+    json c = json::parse(cached_caps, nullptr, false);
+    const json d = json::parse(declared_caps, nullptr, false);
+    if (!c.is_object() || !d.is_object()) return declared_caps;
+    c.update(d);
+    return c.dump();
+}
+
 void Front::seed_caps(const std::string& name, const std::string& caps) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& p : entries_)

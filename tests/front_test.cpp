@@ -522,6 +522,8 @@ TEST(model_cards_report_declared_and_learnt_capabilities_without_waking_models) 
     const json replacement = {{"embedding", true}};
     front.update("test-model", {"alias"}, 100, false, false, 0, replacement.dump(), true);
     check_cold(replacement);
+    front.seed_caps("test-model", R"({"chat":true,"embedding":false})");
+    check_cold({{"chat", true}, {"embedding", true}});
 }
 
 /* Exercise the public routes: both cards and collection reads retain the server while they
