@@ -713,6 +713,10 @@ private:
     void   history_loop();
     json   placement(const std::string& name);
     std::string describe(const std::string& name);
+    /* Front::set_counter's server for a model not loaded (Engine::prompt_server), built once per
+     * identity of its entry (CapsCache::identity: its flags, cards and file). A model that has
+     * none is remembered as such, so its file is read once. */
+    std::shared_ptr<server::Server> counter(const std::string& name);
     /* Adapters a resident model serves from memory: the names /v1/models lists as its cards. */
     std::vector<std::string> adapters_of(const std::string& name);
     std::string metrics();
@@ -743,6 +747,14 @@ private:
     const OperatorView op_;
     /* What each model did when it last opened, across restarts (server.capabilities-cache). */
     CapsCache          caps_cache_;
+    /* counter()'s servers, the few last asked; each holds a vocabulary and a compiled template. */
+    struct Counter {
+        std::string                     identity;
+        std::shared_ptr<server::Server> srv;
+        uint64_t                        used_ns = 0;
+    };
+    std::mutex                     counters_mu_;
+    std::map<std::string, Counter> counters_;
     /* Startup-immutable (reload refuses card-headroom-mib changes), read locklessly from engines
      * and background threads so `fc_ = std::move(nf)` in reload() cannot race on it. */
     const std::map<int, int64_t> card_headroom_mib_;
@@ -3859,6 +3871,36 @@ std::string Fleet::reload() {
     return "";
 }
 
+std::shared_ptr<server::Server> Fleet::counter(const std::string& name) {
+    ModelEntry e;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const Model* m = find(name);
+        if (!m) return nullptr;
+        e = m->entry;
+    }
+    /* Empty when the file is not there to read (a repository not fetched yet). */
+    const std::string id = CapsCache::identity(e);
+    if (id.empty()) return nullptr;
+    std::lock_guard<std::mutex> lk(counters_mu_);
+    Counter& c = counters_[name];
+    if (c.identity != id) {
+        c.identity = id;
+        if (Engine::prompt_server(e.cfg, &c.srv) == RAD_OK)
+            RAD_INFO("model %s: prompt token counts come from its tokenizer while it is not loaded",
+                     name.c_str());
+    }
+    c.used_ns = rad_mono_ns();
+    const std::shared_ptr<server::Server> s = c.srv;
+    constexpr size_t kKeep = 4;
+    while (counters_.size() > kKeep)
+        counters_.erase(std::min_element(counters_.begin(), counters_.end(),
+                                         [](const auto& a, const auto& b) {
+                                             return a.second.used_ns < b.second.used_ns;
+                                         }));
+    return s;
+}
+
 std::string Fleet::describe(const std::string& name) {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto& mp : models_) {
@@ -4705,6 +4747,7 @@ int Fleet::run() {
      * operator_ok predicate add_routes' guard reads, keyed deployments always. */
     front_.set_operator_rule([this](const server::HttpRequest& q) { return operator_ok(q); });
     front_.set_describe([this](const std::string& n) { return describe(n); });
+    front_.set_counter([this](const std::string& n) { return counter(n); });
     front_.set_metrics([this] { return metrics(); });
     add_routes();
     const std::vector<int> qcards = startup_queue_cards();

@@ -4011,6 +4011,12 @@ int Engine::dump() {
  * tokenizer.json beside a checkpoint. A missing one is refused here rather than at the first
  * request (spec §4.2, §12). */
 int Engine::load_vocab() {
+    RAD_TRY(read_vocab());
+    return build_vocab_view();
+}
+
+/* load_vocab without the sampler's view and the grammar index (prompt_server). */
+int Engine::read_vocab() {
     VocabBuild vb;
     if (file_) {
         VocabSection vs = file_->vocab();
@@ -4094,7 +4100,7 @@ int Engine::load_vocab() {
 
     RAD_INFO("vocab: %d tokens, bos=%d eos=%d%s", vocab_->n_tokens(), vocab_->bos(), vocab_->eos(),
              vocab_->chat_template().empty() ? ", no chat template" : "");
-    return build_vocab_view();
+    return RAD_OK;
 }
 
 /* The sampler's view of the vocabulary and the grammar engine's index over it. The index sorts
