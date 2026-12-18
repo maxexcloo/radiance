@@ -186,6 +186,14 @@ RUN set -e; R=/opt/rocm; D=/opt/rocm-repeatable; L=lib/llvm; \
 # ------------------------------------------------------------------------------------------ build
 FROM toolchain AS build
 
+# bblanchon/pdfium-binaries' plain build (no V8, no XFA) for rad-pdf, which reads PDF parts in chat
+# messages; its top-level LICENSE goes into licenses/, which the install ships.
+ADD --checksum=sha256:d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89 \
+    https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8206/pdfium-linux-x64.tgz \
+    /tmp/pdfium.tgz
+RUN mkdir -p /opt/pdfium && tar -xzf /tmp/pdfium.tgz -C /opt/pdfium \
+ && cp /opt/pdfium/LICENSE /opt/pdfium/licenses/LICENSE && rm /tmp/pdfium.tgz
+
 WORKDIR /src
 COPY . .
 
@@ -208,7 +216,7 @@ RUN --mount=type=cache,id=radiance-ccache,target=/ccache \
     ccache -z > /dev/null \
  && cmake -S . -B /build -G Ninja \
       -DCMAKE_INSTALL_PREFIX=/opt/radiance \
-      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON \
+      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON -DRAD_PDFIUM_DIR=/opt/pdfium \
       "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
       -DCMAKE_HIP_COMPILER=/opt/rocm-repeatable/lib/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
       -DCMAKE_HIP_FLAGS=--rocm-path=/opt/rocm \
