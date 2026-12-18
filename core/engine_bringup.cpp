@@ -634,51 +634,38 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     cfg_.embedding_resolved = emb;
     cfg_.embedding_host_mib = emb == TablePlacement::Ram ? align_up(emb_max, MiB) / MiB : 0;
 
-    /* Encoder towers: on the card unless ram or disk was named; then placed or the server stops.
-     * Ram pins every rank's tower (its shard where the architecture splits it); disk pins only the
-     * file tier's staging. Decided before the n-gram table, whose tests need the final statics and
-     * the pools still to be allocated. A rank's tower bytes leave out the lookup tables the
-     * embedding pins (tower_pin_bytes); the pin, the card test below and the split in Engine::plan
-     * all read tower_off_card and tower_host_need. */
-    const TablePlacement tw = cfg_.tower_placement;
+    /* Encoder towers: on the card unless ram was named; then pinned or the server stops. Every rank
+     * pins a whole tower (encoders are not sharded). Decided before the n-gram table, whose tests
+     * need the final statics and the pools still to be allocated. A rank's tower bytes leave out
+     * the lookup tables the embedding pins (tower_pin_bytes); the pin, the card test below and
+     * the split in Engine::plan all read that figure. */
     std::vector<int64_t> tower_bytes;
-    int64_t tower_max = 0, tower_pin = 0;
-    for (const WeightFootprint& wf : wfs) {
-        tower_bytes.push_back(tower_off_card(wf, tw, emb));
-        tower_max = std::max(tower_max, tower_pin_bytes(wf, emb));
-        tower_pin = std::max(tower_pin, tower_host_need(wf, tw, emb));
-    }
-    if (tw == TablePlacement::Ram || tw == TablePlacement::Disk) {
-        const char* flag = table_placement_name(tw);
+    for (const WeightFootprint& wf : wfs) tower_bytes.push_back(tower_pin_bytes(wf, emb));
+    int64_t tower_max = 0;
+    for (int64_t b : tower_bytes) tower_max = std::max(tower_max, b);
+    const TablePlacement tw = cfg_.tower_placement;
+    if (tw == TablePlacement::Ram) {
         if (tower_max == 0) {
             if (cfg_.mm_max_patches == 0)
-                RAD_ERR("--vision-tower-placement %s: --mm-max-patches 0 asked for no media, so "
-                        "this server declares no encoder tower to place", flag);
+                RAD_ERR("--vision-tower-placement ram: --mm-max-patches 0 asked for no media, so "
+                        "this server declares no encoder tower to place");
             else
-                RAD_ERR("--vision-tower-placement %s: this model has no encoder tower (no weight "
-                        "its architecture reads once per request)", flag);
-            return RAD_E_INVAL;
-        }
-        if (tw == TablePlacement::Disk && tower_pin == 0) {
-            RAD_ERR("--vision-tower-placement disk: %s. Use ram or vram.",
-                    file_ ? "no layer of the encoder towers is one the file tier can read"
-                          : "the file tier reads a container, and this model is served from a "
-                            "checkpoint");
+                RAD_ERR("--vision-tower-placement ram: this model has no encoder tower (no weight "
+                        "its architecture reads once per request)");
             return RAD_E_INVAL;
         }
         std::string why;
-        const int64_t pin = (int64_t)cfg_.tp * align_up(tower_pin, (int64_t)MiB);
+        const int64_t pin = (int64_t)cfg_.tp * align_up(tower_max, (int64_t)MiB);
         if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
                            host_margin_bytes(), false, &why)) {
-            RAD_ERR("--vision-tower-placement %s: the encoder towers' %s (%s a rank, pinned on "
-                    "every rank) cannot be held in host memory: %s. Use vram.", flag,
-                    tw == TablePlacement::Ram ? "weights" : "file staging",
-                    humanb(tower_pin).c_str(), why.c_str());
+            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s a rank, pinned on every "
+                    "rank) cannot be held in host memory: %s. Use vram.", humanb(tower_max).c_str(),
+                    why.c_str());
             return RAD_E_NOMEM;
         }
     }
     cfg_.tower_resolved = tw;
-    cfg_.tower_host_mib = align_up(tower_pin, MiB) / MiB;
+    cfg_.tower_host_mib = tw == TablePlacement::Ram ? align_up(tower_max, MiB) / MiB : 0;
 
     TablePlacement ng = cfg_.ngram_placement;
     std::string ng_why;
@@ -733,7 +720,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             VramFacts& f = with[i];
             f.statics += ngram_bytes;
             if (emb == TablePlacement::Ram) f.statics -= emb_bytes[i];
-            f.statics -= tower_bytes[i];
+            if (tw == TablePlacement::Ram) f.statics -= tower_bytes[i];
             fixed = std::max(fixed, f.statics);
         }
         /* Use `fixed`, not the trial's statics: the split clamps those to the card and would
@@ -839,12 +826,7 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
                  table_placement_name(tw),
                  tw == TablePlacement::Ram ? ": pinned in host memory, read over the link once an "
                                              "image, their VRAM the KV cache's"
-                 : tw == TablePlacement::Disk
-                     ? fmt(": %s a rank read from the container each request, through %s of "
-                           "pinned staging and a VRAM ring of %s",
-                           humanb(wfs.front().tower_file).c_str(), humanb(tower_pin).c_str(),
-                           humanb(wfs.front().tower_ring).c_str()).c_str()
-                     : " (default)");
+                                           : " (default)");
     decide("--vision-tower-placement", tower_max > 0 ? table_placement_name(tw) : "n/a",
            tower_max > 0 ? fmt("the towers are %s a rank", humanb(tower_max).c_str())
                          : std::string("this server declares no encoder tower"));
@@ -2634,7 +2616,7 @@ int Engine::plan() {
                 int64_t pin = late;
                 for (size_t i = 0; i < wfs.size(); ++i) {
                     if (emb) pin += emb_bytes[i];
-                    pin += tower_host_need(wfs[i], cfg_.tower_placement, at);
+                    if (cfg_.tower_placement == TablePlacement::Ram) pin += tower_pin_bytes(wfs[i], at);
                 }
                 return pin;
             };
@@ -2643,8 +2625,7 @@ int Engine::plan() {
                 if (emb_wanted && !cfg_.embedding_placement_given && broker_->host_room(pin_for(false))) {
                     cfg_.embedding_placement = TablePlacement::Vram;
                     emb_on_card_why_ = "the host cannot pin it beside what the fleet holds";
-                } else if (emb_wanted || cfg_.tower_placement == TablePlacement::Ram ||
-                           cfg_.tower_placement == TablePlacement::Disk) {
+                } else if (emb_wanted || cfg_.tower_placement == TablePlacement::Ram) {
                     /* The fleet's line before this one gives the figures its check saw. */
                     RAD_ERR("model %s: the tables placed in host memory cannot be pinned beside what "
                             "the fleet holds", cfg_.served_model_name.c_str());
@@ -2661,7 +2642,8 @@ int Engine::plan() {
             const TablePlacement emb_at = emb_ram ? TablePlacement::Ram : TablePlacement::Vram;
             for (size_t i = 0; i < on_card.size(); ++i) {
                 if (emb_ram) on_card[i].statics -= emb_bytes[i];
-                on_card[i].statics -= tower_off_card(wfs[i], cfg_.tower_placement, emb_at);
+                if (cfg_.tower_placement == TablePlacement::Ram)
+                    on_card[i].statics -= tower_pin_bytes(wfs[i], emb_at);
             }
             vram_budget_need(on_card, &ask.need, &ask.want);
             for (const VramFacts& f : facts) {
@@ -2765,8 +2747,9 @@ int Engine::plan() {
             for (VramFacts& f : facts) f.statics += ngram_bytes;
         if (cfg_.embedding_resolved == TablePlacement::Ram)
             for (size_t i = 0; i < facts.size(); ++i) facts[i].statics -= emb_bytes[i];
-        for (size_t i = 0; i < facts.size(); ++i)
-            facts[i].statics -= tower_off_card(wfs[i], cfg_.tower_resolved, cfg_.embedding_resolved);
+        if (cfg_.tower_resolved == TablePlacement::Ram)
+            for (size_t i = 0; i < facts.size(); ++i)
+                facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
         VramBudget vb;
         RAD_TRY(vram_budget_resolve(cfg_, facts, &vb));
         xflex_claimed_ = vb.experts;
@@ -3517,12 +3500,8 @@ int Engine::start() {
         d.slot        = slot_base_ + r->index;
         d.world_size  = cfg_.tp;
         d.device      = r->device;
-        /* Null for all-in-VRAM with nothing on the file tier: the mover never runs and lookup uses
-         * WeightInfo::ptr. */
-        d.residency   = r->plan.strategy == Strategy::AllVram &&
-                                r->plan.totals.bytes[(int)Tier::SSD] == 0
-                            ? nullptr
-                            : r->mover.residency();
+        /* Null for all-in-VRAM: the mover never runs and lookup uses WeightInfo::ptr. */
+        d.residency   = r->plan.strategy == Strategy::AllVram ? nullptr : r->mover.residency();
         d.arch_step   = arch_step_;
         d.arch_pass_key = arch_pass_key_;
         d.profile_ops = cfg_.profile_ops;

@@ -669,9 +669,7 @@ int Mover::relayout_weight(rad_weight wi, const uint8_t* const* planes, void* ou
     if (!prog_ || !wi || (size_t)wi >= prog_->weights.size() || !planes || !out)
         return RAD_E_INVAL;
     const WeightInfo& w = prog_->weights[wi];
-    if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size) &&
-        !weight_file_share(*prog_, w, prog_->ctx.world_size))
-        return RAD_E_STATE;
+    if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size)) return RAD_E_STATE;
     const RadKernelInfo* ki = weight_layout_kernel(*prog_, w);
     const OpInfo& op = prog_->ops[(size_t)w.lay_op];
     const Resolved& res = op.bands[(size_t)w.lay_band].dom[w.lay_dom];
@@ -718,14 +716,8 @@ int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
                                    stage_stride_ - mu.offset[k]));
                 continue;
             }
-            const bool share = weight_file_share(*prog_, w, prog_->ctx.world_size);
-            if (!share && !weight_file_relaid(*prog_, w, prog_->ctx.world_size)) return RAD_E_STATE;
+            if (!weight_file_relaid(*prog_, w, prog_->ctx.world_size)) return RAD_E_STATE;
             if (w.stored_bytes > stage_stride_ - mu.offset[k]) return RAD_E_SCRATCH;
-            /* A share stored as it is: its one plane is the weight. */
-            if (share && w.identity) {
-                RAD_TRY(read_share(wi, 0, (uint8_t*)stage + mu.offset[k]));
-                continue;
-            }
             int64_t total_raw = 0;
             int64_t pb[RAD_ENC_MAX_PLANES] = {0}, poff[RAD_ENC_MAX_PLANES] = {0};
             for (int m = 0; m < w.n_sel; ++m) {
@@ -738,10 +730,7 @@ int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
             const uint8_t* ptrs[RAD_ENC_MAX_PLANES] = {nullptr};
             for (int m = 0; m < w.n_sel; ++m) {
                 const int64_t cap = FileTier::direct_align(pb[m]);
-                if (share)
-                    RAD_TRY(read_share(wi, m, fraw_.data() + poff[m]));
-                else
-                    RAD_TRY(file_.read(w.file_plane_offset[m], pb[m], fraw_.data() + poff[m], cap));
+                RAD_TRY(file_.read(w.file_plane_offset[m], pb[m], fraw_.data() + poff[m], cap));
                 ptrs[m] = fraw_.data() + poff[m];
             }
             RAD_TRY(relayout_weight(wi, ptrs, stage + mu.offset[k]));
@@ -752,36 +741,6 @@ int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
     }
     if (!src) return RAD_E_STATE;
     *src_out = src;
-    return RAD_OK;
-}
-
-void Mover::set_file_share(rad_weight w, const PlaneShare* sh, int n_planes) {
-    if (share_.size() <= (size_t)w) share_.resize((size_t)w + 1);
-    share_[(size_t)w].assign(sh, sh + n_planes);
-}
-
-/* Plane `plane` of this rank's share of `wi`, dense, into `dst`. A rectangle of whole rows is one
- * read; one of part rows (a column shard) reads the rows whole and keeps this rank's bytes of
- * each, as the load phase's sweep does. */
-int Mover::read_share(rad_weight wi, int plane, uint8_t* dst) {
-    if ((size_t)wi >= share_.size() || (size_t)plane >= share_[(size_t)wi].size())
-        return RAD_E_STATE;
-    const PlaneShare& sh = share_[(size_t)wi][(size_t)plane];
-    const uint64_t base = prog_->weights[wi].file_plane_offset[plane];
-    for (const PlaneShare::Rect& q : sh.rects) {
-        if (q.rows <= 0) continue;
-        const uint64_t at = base + (uint64_t)(q.row0 * sh.row_bytes);
-        if (q.byte0 == 0 && q.bytes == sh.row_bytes) {
-            RAD_TRY(file_.read_exact(at, q.rows * q.bytes, dst));
-        } else {
-            frow_.resize((size_t)(q.rows * sh.row_bytes));
-            RAD_TRY(file_.read_exact(at, q.rows * sh.row_bytes, frow_.data()));
-            for (int64_t r = 0; r < q.rows; ++r)
-                std::memcpy(dst + r * q.bytes, frow_.data() + r * sh.row_bytes + q.byte0,
-                            (size_t)q.bytes);
-        }
-        dst += q.rows * q.bytes;
-    }
     return RAD_OK;
 }
 

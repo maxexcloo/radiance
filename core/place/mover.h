@@ -32,7 +32,6 @@
 #pragma once
 #include "../device/device.h"
 #include "../device/directio.h"
-#include "../format/share.h"
 #include "../mem/pools.h"
 #include "heat.h"
 #include "planner.h"
@@ -238,16 +237,11 @@ public:
      * file-tier unit stalls until the read returns. This is the cost the plan accepted by putting
      * the cold tail on disk; frequent reads call for a different plan, not a change here. */
     int  read(uint64_t offset, int64_t bytes, void* pinned_dst, int64_t dst_cap);
-    /* Exactly [offset, offset + bytes) into `dst`, at any alignment (a share's rows). */
-    int  read_exact(uint64_t offset, int64_t bytes, void* dst) {
-        return f_.read_at(dst, (int64_t)offset, bytes);
-    }
 
     /* RadFileEntry offsets are RAD_ALIGN_UNIT-aligned (rad_format.h), which is DirectFile's
      * alignment, so the mover's reads need no bounce buffer -- except the container's final unit,
      * whose bytes can end at an unaligned EOF (the MTP head layer's last expert); that read is
-     * clamped to the file end and takes read_at's bounce path, which tolerates an EOF short read,
-     * and read_exact's rows of a share, which start wherever the rank's rows do. */
+     * clamped to the file end and takes read_at's bounce path, which tolerates an EOF short read. */
     static int64_t direct_align(int64_t v) { return align_up(v, DirectFile::alignment()); }
 
 private:
@@ -517,9 +511,6 @@ public:
      * one address the mover does not own, recorded so the residency table stays the only record
      * of weight addresses. A mapped unit has no slab class, so nothing republishes over it. */
     void publish_mapped(rad_weight w, void* p) { res_.publish(w, p); }
-    /* This rank's share of a file-tier weight the file tier reads as one (weight_file_share), cut
-     * by the load phase from the container's entry: each plane's rows to read. */
-    void set_file_share(rad_weight w, const PlaneShare* sh, int n_planes);
 
     /* ---- the run phase, in the order a layer dispatch calls it -----------------------------
      *
@@ -983,8 +974,6 @@ private:
     std::vector<char*>      fbase_;        /* the hot-cache units' slot bases */
     std::vector<int32_t>    frec_;         /* move records whose copies this read issues */
     std::vector<uint8_t>    fraw_;         /* reusable scratch buffer for relayout_weight() */
-    std::vector<uint8_t>    frow_;         /* a share's partial rows, read whole (read_share) */
-    std::vector<std::vector<PlaneShare>> share_;   /* by rad_weight: set_file_share */
     /* The file tier's cache cycle. `file_ok_`: by unit, the file stager reads it back when it is
      * on the file tier (cover_file_units). `layer_file_`: by plan layer, the bytes of its units
      * that are on the file tier or in the hot VRAM cache (which hands them back to the file tier
@@ -1023,7 +1012,6 @@ private:
     int  relayout_weight(rad_weight wi, const uint8_t* const* planes, void* out) const;
     int  start_stage(int32_t unit, int64_t slab_slot);
     int  resolve_stage_source(int32_t unit, const void** src_out);
-    int  read_share(rad_weight wi, int plane, uint8_t* dst);
     void release_slot(int32_t unit);
     bool unit_in_flight(int32_t unit) const;
     /* Whether stage_units would copy `unit`: pooled, with no slab slot and no copy in flight. */

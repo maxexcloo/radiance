@@ -725,10 +725,6 @@ int LayerStager::init(const Program& prog, const Plan& plan, Mover* mover) {
 
 bool LayerStager::begin_pass(const RadBatch* b) {
     armed_ = enabled() && b != nullptr;
-    if (armed_ && tape_key_) {
-        const auto t = tape_uses_.find(tape_key_);
-        if (t != tape_uses_.end() && !t->second) armed_ = false;
-    }
     if (!armed_) return false;
     holds_[0] = holds_[1] = -1;
     pending_[0] = pending_[1] = false;
@@ -839,7 +835,6 @@ int LayerStager::end_pass(RadStream s) {
     if (!armed_) return RAD_OK;
     armed_ = false;
     pass_uses_[pass_key_] = hit_;
-    if (tape_key_) tape_uses_[tape_key_] = hit_;
     int rc = RAD_OK;
     for (int b = 0; b < 2; ++b)
         if (holds_[b] >= 0) {

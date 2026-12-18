@@ -24,10 +24,6 @@ public:
      * weights it published ahead for it (see end_pass). */
     virtual bool begin_pass(const RadBatch* b) = 0;
 
-    /* Before begin_pass: the pass's tape key (Ctx::pass_key), 0 for a pass no tape replays. Two
-     * passes with one key issue the same ops. */
-    virtual void set_tape_key(uint64_t) {}
-
     /* Before op `h` is issued on stream `s`. `*resync` is set when the residency table changed,
      * so the run phase brings the op's weight tables up to date before resolving them. */
     virtual int before_op(rad_op h, RadStream s, bool* resync) = 0;
@@ -53,10 +49,6 @@ public:
         s_[2] = c;
     }
 
-    void set_tape_key(uint64_t key) override {
-        for (OpStager* s : s_)
-            if (s) s->set_tape_key(key);
-    }
     bool begin_pass(const RadBatch* b) override {
         bool any = false;
         for (int i = 0; i < kMax; ++i) {

@@ -362,7 +362,6 @@ public:
     bool   enabled() const { return !layers_.empty(); }
     size_t n_layers() const { return layers_.size(); }
 
-    void set_tape_key(uint64_t key) override { tape_key_ = key; }
     bool begin_pass(const RadBatch* b) override;
     int  before_op(rad_op h, RadStream s, bool* resync) override;
     int  after_op(rad_op h, RadStream s) override;
@@ -390,10 +389,6 @@ private:
     bool     may_use_ = true;
     uint64_t pass_key_ = 0;
     std::map<uint64_t, bool> pass_uses_;
-    /* By tape key: whether a pass reached a staged layer. One that did not is declined, so its
-     * tape records and plays. */
-    uint64_t tape_key_ = 0;
-    std::map<uint64_t, bool> tape_uses_;
 
     int start(int32_t li, bool* resync);
     int release_slot(int b, RadStream s, bool* resync);

@@ -1625,7 +1625,6 @@ int Ctx::run_step(const RadBatch* b) {
 
     /* Before the residency sync, which carries any weights a declining stager gave back into the
      * tables (runtime/stager.h). */
-    if (stager_) stager_->set_tape_key(tape_on_ ? pass_key(b) : 0);
     staging_ = stager_ != nullptr && stager_->begin_pass(b);
 
     sync_residency();
