@@ -13,6 +13,8 @@
 #   ffmpeg   FFmpeg with only the demuxers core/mm/media.cpp admits, the decoders their streams
 #            need (pictures, video, audio with swresample) and the three encoders the images API
 #            writes (png, mjpeg, libwebp); the distribution's build pulls ~200 unused packages
+#   pdfium   bblanchon/pdfium-binaries' plain build (no V8, no XFA) for rad-pdf, which reads PDF
+#            parts in chat messages; checked against its release digest
 #   llvm     ROCm's libLLVM rebuilt from ROCm's llvm-project at the commit the image's clang
 #            reports, with docker/llvm-vopd-pairing.patch, which makes LLVM 24's device code
 #            repeatable across builds (cmake/RadAddPlugin.cmake, rad_hip_repeatable)
@@ -45,6 +47,21 @@ ARG ROCM_VERSION=10.1.0-full
 ARG UBUNTU_VERSION=24.04
 ARG FFMPEG_VERSION=8.1.3
 ARG FFMPEG_SHA256=7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3
+ARG PDFIUM_VERSION=8206
+ARG PDFIUM_SHA256=d9a0530e58ba813240eb699ad47c1c699e4dd6f967941b4a76ca1e9e61f38d89
+
+# ----------------------------------------------------------------------------------------- pdfium
+FROM docker.io/ubuntu:${UBUNTU_VERSION} AS pdfium
+ARG PDFIUM_VERSION
+ARG PDFIUM_SHA256
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates \
+ && curl -fsSL -o /tmp/pdfium.tgz \
+      "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F${PDFIUM_VERSION}/pdfium-linux-x64.tgz" \
+ && echo "${PDFIUM_SHA256}  /tmp/pdfium.tgz" | sha256sum -c - \
+ && mkdir -p /opt/pdfium && tar -xzf /tmp/pdfium.tgz -C /opt/pdfium \
+ && cp /opt/pdfium/LICENSE /opt/pdfium/licenses/LICENSE \
+ && rm /tmp/pdfium.tgz
 
 # ----------------------------------------------------------------------------------------- ffmpeg
 FROM docker.io/ubuntu:${UBUNTU_VERSION} AS ffmpeg
@@ -182,6 +199,7 @@ RUN set -e; R=/opt/rocm; D=/opt/rocm-repeatable; L=lib/llvm; \
     done; \
     rm -rf /tmp/llvm-out
 
+COPY --from=pdfium /opt/pdfium /opt/pdfium
 WORKDIR /src
 COPY . .
 
@@ -204,7 +222,7 @@ RUN --mount=type=cache,id=radiance-ccache,target=/ccache \
     ccache -z > /dev/null \
  && cmake -S . -B /build -G Ninja \
       -DCMAKE_INSTALL_PREFIX=/opt/radiance \
-      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON \
+      -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON -DRAD_PDFIUM_DIR=/opt/pdfium \
       "-DRAD_GPU_TARGETS=${GPU_TARGETS}" \
       -DCMAKE_HIP_COMPILER=/opt/rocm-repeatable/lib/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
       -DCMAKE_HIP_FLAGS=--rocm-path=/opt/rocm \
