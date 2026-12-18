@@ -74,9 +74,10 @@
  *
  *   Another schedule: a pipeline whose sample_sigmas are not its heads' grid (pdd_config.json's
  *   sigmas) -- the release with a few-step distillation merged in -- steps on its own sigmas, and
- *   a step reads the dt-weighted mean of the heads whose grid intervals it spans, the grid points
- *   nearest its two sigmas bounding them, as ComfyUI's MiniMax-H3-Image does. The `heads`
- *   option `step` instead has step i read head i, as diffusers' pipeline does.
+ *   step i reads head i, as diffusers' pipeline does and the two-step pDMD LoRA was trained. The
+ *   `heads` option `span` instead has a step read the dt-weighted mean of the heads whose grid
+ *   intervals it spans, the grid points nearest its two sigmas bounding them, as ComfyUI's
+ *   MiniMax-H3-Image does.
  *
  *   Decoder: the video decoder's ViT over one frame, 24 layers of 1024, 16 x 16-latent tiles with
  *   a 2D rotary over row and column, run kImgDecTiles tiles at a time and stitched as the video's
@@ -3022,8 +3023,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.S = (int64_t)m.sigmas.size();
         m.grid = head_grid(meta);
         m.H = (int64_t)m.grid.size() - 1;
-        const char* heads = rad_param_gets(meta->options, meta->n_options, "heads", "span");
-        m.head_by_step = heads && std::strcmp(heads, "step") == 0;
+        const char* heads = rad_param_gets(meta->options, meta->n_options, "heads", "step");
+        m.head_by_step = std::strcmp(heads, "span") != 0;
         if (m.head_by_step && m.S > m.H) {
             fprintf(stderr, "radiance: minimaxh3: heads: step needs a head for each of the %lld "
                             "steps, and there are %lld\n", (long long)m.S, (long long)m.H);
@@ -4537,10 +4538,10 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
  * in radiance.yaml, server-wide or a model's own. */
 static const char* const kHeadsValues[] = { "span", "step" };
 static const RadOptionSpec kOptions[] = {
-    { "heads", RAD_OPT_ENUM, "span", kHeadsValues, 2,
-      "MiniMax-H3-Image on sample_sigmas apart from its heads' grid: span, a step reads the "
-      "dt-weighted mean of the heads whose grid intervals it spans (ComfyUI's rule); step, step i "
-      "reads head i (diffusers' rule)" },
+    { "heads", RAD_OPT_ENUM, "step", kHeadsValues, 2,
+      "MiniMax-H3-Image on sample_sigmas apart from its heads' grid: step, step i reads head i "
+      "(diffusers' rule, the two-step pDMD LoRA's); span, a step reads the dt-weighted mean of "
+      "the heads whose grid intervals it spans (ComfyUI's rule)" },
 };
 
 }  /* namespace minimaxh3 */

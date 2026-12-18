@@ -739,8 +739,9 @@ TEST(h3_image_passes_issue_on_every_rank_and_refuse_guidance_and_long_prompts) {
 }
 
 /* A pipeline whose schedule is not its heads' grid (a two-step distillation merged in, flow shift
- * 12): each step reads the dt-weighted mean of the heads its sigmas span on the grid. */
-TEST(h3_image_steps_another_schedule_on_the_mean_of_its_spanned_heads) {
+ * 12): step i reads head i, or with `heads: span` the dt-weighted mean of the heads its sigmas
+ * span on the grid. */
+TEST(h3_image_steps_another_schedule_on_its_own_or_its_spanned_heads) {
     using namespace minimaxh3;
     const std::vector<double> grid = { 1.0, 0.9675236940383911, 0.8875485062599182, 0.75,
                                        0.5327739119529724, 0.23200887441635132, 0.0 };
@@ -758,15 +759,35 @@ TEST(h3_image_steps_another_schedule_on_the_mean_of_its_spanned_heads) {
     CHECK_EQ(last[0].first, 2);
     CHECK_NEAR(last[3].second, grid[5] / grid[2], 1e-12);
 
-    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+    auto two_step = [] {
         auto meta = h3_image_fixture();
         meta.set("pdd_config.sigmas", "[1.0,0.9675236940383911,0.8875485062599182,0.75,"
                                       "0.5327739119529724,0.23200887441635132,0.0]")
             .set("pipeline.sample_sigmas", "[1.0,0.9230769276618958,0.0]");
+        return meta;
+    };
+    {
+        auto meta = two_step();
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx(0, 1); ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        REQUIRE_EQ(builder.generator.n_sigmas, 2);
+        const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
+        CHECK_EQ(model.op_pdd.size(), (size_t)6);
+        CHECK(model.mix.empty());
+    }
+
+    const RadParam span[] = { RAD_STR("heads", "span") };
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+        auto meta = two_step();
         RadBuilder builder;
         h3_encodings(builder);
         auto ctx = build_ctx(rank, world); ctx.max_tok = 1000000;
-        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const RadModelMeta* mm = meta.meta();
+        meta.m.options = span;
+        meta.m.n_options = 1;
+        REQUIRE_EQ(minimaxh3::declare(&builder, mm, &ctx), RAD_OK);
         REQUIRE_EQ(builder.generator.n_sigmas, 2);
         const auto& model = minimaxh3::g_model[rad_build_slot(&ctx)];
         CHECK_EQ(model.op_pdd.size(), (size_t)6);
