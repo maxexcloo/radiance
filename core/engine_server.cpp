@@ -42,6 +42,66 @@
 namespace rad {
 
 
+/* The template loader warns on its own about a missing or broken template; this only decides
+ * whether the chat endpoint exists. The reply format is the architecture plugin's when it declares
+ * one, else derived from the template. */
+bool Engine::init_chat(server::ChatTemplateBridge* chat) {
+    if (!vocab_ || vocab_->chat_template().empty() ||
+        chat->init(*vocab_, rad_tools_chat_format(plugins_, meta_), plugins_.arch_plugin) < 0 ||
+        !chat->ready())
+        return false;
+    if (!cfg_.keep_tokens.empty()) chat->set_keep_tokens(*vocab_, cfg_.keep_tokens);
+    return true;
+}
+
+/* What a chat request is parsed under that the configuration and the container decide. */
+int Engine::chat_options(server::ServerOptions& o) {
+    o.model_id = !cfg_.served_model_name.empty() ? cfg_.served_model_name
+               : meta_.name && *meta_.name       ? meta_.name : "radiance";
+    if (cfg_.served_model_name.empty())
+        decide("--served-model-name", o.model_id,
+               meta_.name && *meta_.name ? "the name the container states"
+                                         : "the container states no name");
+    o.max_seqs = cfg_.max_seqs;
+    /* `n` fans one request out over the batch, so the default scales with --max-num-seqs; the
+     * floor of 8 keeps a small batch from refusing what it would queue. */
+    o.max_n    = cfg_.max_n > 0 ? (int)cfg_.max_n : (int)std::max<int64_t>(o.max_n, cfg_.max_seqs);
+    if (cfg_.max_n <= 0)
+        decide("--max-n", std::to_string(o.max_n), "the larger of 8 and --max-num-seqs");
+    o.max_ctx  = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
+    o.default_reasoning_effort = cfg_.reasoning_effort;
+    o.reasoning_effort_map = cfg_.reasoning_effort_map;
+    o.default_thinking_budget = cfg_.thinking_token_budget;
+    o.reasoning_effort_budgets = cfg_.reasoning_effort_budgets;
+    if (!gen_) {
+        /* The four sampler defaults a file can state: the served value and, per field, its
+         * source. A generator samples by its own rules and serves no text requests. */
+        GenSampling stated;
+        std::string src;
+        o.default_sampling =
+            resolve_sampling_defaults(meta_, file_ != nullptr, cfg_, &stated, &src);
+        for (const GenFieldSource& f : gen_sampling_sources(stated, src, o.default_sampling, cfg_))
+            decide(f.flag, f.value, f.why);
+    }
+    o.default_dry_breakers_set = cfg_.sample_dry_seq_breakers.has_value();
+    /* -1 keeps ServerOptions' default, `auto` (0), resolved per request against the context, so
+     * it needs a known context. */
+    if (cfg_.default_max_tokens >= 0) o.default_max_tokens = cfg_.default_max_tokens;
+    if (o.default_max_tokens == 0 && o.max_ctx <= 0) {
+        RAD_ERR("a request that names no max_tokens gets what the context leaves after its prompt "
+                "(--default-max-tokens auto), and this model states no context; pass "
+                "--max-model-len, or --default-max-tokens N");
+        return RAD_E_INVAL;
+    }
+    o.max_tokens_cap  = cfg_.max_tokens_cap;
+    o.queue_depth     = cfg_.max_queued_requests;      /* 0: the server's 8 x max_seqs */
+    o.max_stops       = cfg_.max_stop_strings;
+    o.max_stop_bytes  = cfg_.max_stop_bytes;
+    o.default_template_kwargs = cfg_.chat_template_kwargs;
+    o.reasoning_format = cfg_.reasoning_format;
+    return RAD_OK;
+}
+
 /* The HTTP server over the engine. `/v1/completions`, `/v1/chat/completions`, `/v1/models`,
  * `/metrics` and `/health` are live. `/v1/embeddings` answers 501 unless the program is an
  * embedding program, and so do image, video and audio content parts unless the program declared an
@@ -413,15 +473,8 @@ int Engine::run_server() {
         return embed_rc;
     }
 
-    /* The template loader warns on its own about a missing or broken template; this only decides
-     * whether the chat endpoint exists. The reply format is the architecture plugin's when it
-     * declares one, else derived from the template. */
-    const RadChatFormat* declared_format = rad_tools_chat_format(plugins_, meta_);
     /* An image model's template is its conditioning network's; nothing is served as chat. */
-    const bool have_tpl = !gen_ && vocab_ && !vocab_->chat_template().empty() &&
-                          chat_bridge.init(*vocab_, declared_format, plugins_.arch_plugin) >= 0 &&
-                          chat_bridge.ready();
-    if (have_tpl && !cfg_.keep_tokens.empty()) chat_bridge.set_keep_tokens(*vocab_, cfg_.keep_tokens);
+    const bool have_tpl = !gen_ && init_chat(&chat_bridge);
     if (embedding_) {
         /* No chat endpoint: the model's template, when it has one, renders a `messages` input. */
         if (have_tpl) embed_info.tpl = &chat_bridge;
@@ -557,8 +610,7 @@ int Engine::run_server() {
                      "will read as that token");
     }
     o.plugin_words = ranks_.empty() ? 0 : ranks_[0]->program.plugin_words;
-    o.model_id = !cfg_.served_model_name.empty() ? cfg_.served_model_name
-               : meta_.name && *meta_.name       ? meta_.name : "radiance";
+    RAD_TRY(chat_options(o));
     o.control_vector_variant = cfg_.control_vector_variant;
     if (!o.control_vector_variant.empty() && o.control_vector_variant == o.model_id) {
         RAD_ERR("--control-vector-variant '%s' is the served model's own name, so a request "
@@ -572,13 +624,6 @@ int Engine::run_server() {
     o.local_hosts = cfg_.allow_hosts;
     o.keyless_remote_access = cfg_.keyless_remote_access;
     o.trusted_proxies = cfg_.trusted_proxies;
-    o.max_seqs = cfg_.max_seqs;
-    /* `n` fans one request out over the batch, so the default scales with --max-num-seqs; the
-     * floor of 8 keeps a small batch from refusing what it would queue. */
-    o.max_n    = cfg_.max_n > 0 ? (int)cfg_.max_n : (int)std::max<int64_t>(o.max_n, cfg_.max_seqs);
-    if (cfg_.max_n <= 0)
-        decide("--max-n", std::to_string(o.max_n), "the larger of 8 and --max-num-seqs");
-    o.max_ctx  = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
     if (!gen_ && !ranks_.empty()) {
         o.kv_cache_dtype = cfg_.kv_cache_dtype;
         for (const KVGroupInfo& kg : ranks_[0]->program.kv_groups)
@@ -587,42 +632,8 @@ int Engine::run_server() {
         o.prefix_cache_mib = cfg_.prefix_cache_mib;
     }
     o.model_path = cfg_.model;
-    o.default_reasoning_effort = cfg_.reasoning_effort;
-    o.reasoning_effort_map = cfg_.reasoning_effort_map;
-    o.default_thinking_budget = cfg_.thinking_token_budget;
-    o.reasoning_effort_budgets = cfg_.reasoning_effort_budgets;
-    if (!gen_) {
-        /* The four sampler defaults a file can state: the served value and, per field, its
-         * source. A generator samples by its own rules and serves no text requests. */
-        GenSampling stated;
-        std::string src;
-        o.default_sampling =
-            resolve_sampling_defaults(meta_, file_ != nullptr, cfg_, &stated, &src);
-        for (const GenFieldSource& f : gen_sampling_sources(stated, src, o.default_sampling, cfg_))
-            decide(f.flag, f.value, f.why);
-    }
-    if (cfg_.served_model_name.empty())
-        decide("--served-model-name", o.model_id,
-               meta_.name && *meta_.name ? "the name the container states"
-                                         : "the container states no name");
-    o.default_dry_breakers_set = cfg_.sample_dry_seq_breakers.has_value();
     /* An embedding model samples nothing, so it has no logprobs to give. */
     o.supports_logprobs = !embedding_ && ranks_[0]->sampler.has_logprobs();
-    /* -1 keeps ServerOptions' default, `auto` (0), resolved per request against the context, so
-     * it needs a known context. */
-    if (cfg_.default_max_tokens >= 0) o.default_max_tokens = cfg_.default_max_tokens;
-    if (o.default_max_tokens == 0 && o.max_ctx <= 0) {
-        RAD_ERR("a request that names no max_tokens gets what the context leaves after its prompt "
-                "(--default-max-tokens auto), and this model states no context; pass "
-                "--max-model-len, or --default-max-tokens N");
-        return RAD_E_INVAL;
-    }
-    o.max_tokens_cap  = cfg_.max_tokens_cap;
-    o.queue_depth     = cfg_.max_queued_requests;      /* 0: the server's 8 x max_seqs */
-    o.max_stops       = cfg_.max_stop_strings;
-    o.max_stop_bytes  = cfg_.max_stop_bytes;
-    o.default_template_kwargs = cfg_.chat_template_kwargs;
-    o.reasoning_format = cfg_.reasoning_format;
     o.n_threads       = server::idle_workers(cfg_.http_threads);
     if (cfg_.http_threads <= 0)
         decide("--http-threads", std::to_string(o.n_threads),
